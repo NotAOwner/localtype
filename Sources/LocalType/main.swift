@@ -4,47 +4,67 @@ import Vision
 
 AppPaths.migrateLegacyData()
 
-// Headless check of the embedded engine: LocalType --selftest <model.gguf> "<prompt>"
-if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--selftest" {
-    let path = CommandLine.arguments[2], prompt = CommandLine.arguments[3]
-    let sem = DispatchSemaphore(value: 0)
-    for round in 1...2 {   // second round exercises the KV-cache reuse path
-        let t0 = Date()
-        LlamaEngine.shared.complete(path: path, prompt: prompt + (round == 2 ? " and" : ""), maxTokens: 24) { out in
-            let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            print("round \(round) [\(ms) ms]: \(out.map { "\"\($0)\"" } ?? "nil")")
-            sem.signal()
+// Exercises the same in-process model and autocomplete filters without Accessibility.
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest" {
+    let args = Array(CommandLine.arguments.dropFirst(2))
+    guard args.count >= 2 else { print("Usage: --selftest <model.litertlm> <text> [<text> …]"); exit(2) }
+    let url = URL(fileURLWithPath: args[0])
+    let texts = args.dropFirst()
+    let started = Date()
+    CoreAIEngine.shared.preload(url) { error in
+        DispatchQueue.main.async {
+            if let error { print(error.localizedDescription); exit(1) }
+            print("Apple Neural Engine model loaded in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+            var missing = 0
+            func run(_ index: Int) {
+                guard index < texts.endIndex else {
+                    CoreAIEngine.shared.shutdown()
+                    exit(missing == 0 ? 0 : 1)
+                }
+                let prefix = texts[index]
+                let context = "[Writing in Notes]\n" + (ChatCompletion.unfinishedWordHint(prefix) ?? "") + "\n"
+                let start = Date()
+                LLM.complete(url: url, context: context, prefix: prefix, maxTokens: Settings.effectiveMaxTokens, preview: { word in
+                    print("[\(Int(Date().timeIntervalSince(start) * 1000)) ms preview] \(word.debugDescription)")
+                }) { output in
+                    DispatchQueue.main.async {
+                        if output?.isEmpty != false { missing += 1 }
+                        print("[\(Int(Date().timeIntervalSince(start) * 1000)) ms] \(prefix.debugDescription) + \(output?.debugDescription ?? "nil")")
+                        run(index + 1)
+                    }
+                }
+            }
+            run(texts.startIndex)
         }
-        sem.wait()
     }
-    LlamaEngine.shared.shutdown()
-    exit(0)
+    RunLoop.main.run()
 }
 
-// MLX-Serve check: LocalType --selftest-mlx "text one" "text two" … (uses the configured or a loaded model)
-if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-mlx" {
-    // Texts to complete; "-mlxModel <id>" (argument-domain default) picks a model without saving it.
-    var texts: [String] = []
-    var args = Array(CommandLine.arguments.dropFirst(2))
-    while !args.isEmpty {
-        let a = args.removeFirst()
-        if a.hasPrefix("-"), !a.hasPrefix("--"), !args.isEmpty { args.removeFirst() } else { texts.append(a) }
-    }
-    let llm = LLM()
-    if UserDefaults.standard.string(forKey: "backend") != "mlxserve" { Settings.backend = "mlxserve" }
-    func run(_ i: Int) {
-        guard i < texts.count else { exit(0) }
-        let t0 = Date()
-        llm.complete(prefix: texts[i], appName: "Notes") { out in
-            DispatchQueue.main.async {
-                print("[\(Int(Date().timeIntervalSince(t0) * 1000)) ms] \(texts[i].debugDescription) + \(out.map { $0.debugDescription } ?? "nil")")
-                run(i + 1)
+// Stops an active long request, then checks the next request can use the engine.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--selftest-cancel" {
+    let url = URL(fileURLWithPath: CommandLine.arguments[2])
+    let engine = CoreAIEngine.shared
+    engine.preload(url) { error in
+        DispatchQueue.main.async {
+            if let error { print(error.localizedDescription); exit(1) }
+            var invalidated = false
+            let messages = [["role": "user", "content": "Write a long story about a day at the beach."]]
+            engine.generate(url: url, messages: messages, maxTokens: 512, request: .completion) { result in
+                DispatchQueue.main.async { invalidated = result == nil }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
+                let start = Date()
+                engine.generate(url: url, messages: [["role": "user", "content": "Say hello."]], maxTokens: 6, request: .completion) { result in
+                    DispatchQueue.main.async {
+                        let reply = try? result?.get()
+                        let ok = invalidated && reply?.isEmpty == false
+                        print("Previous request cancelled: \(invalidated); replacement [\(Int(Date().timeIntervalSince(start) * 1000)) ms]: \(reply ?? "no reply")")
+                        engine.shutdown()
+                        exit(ok ? 0 : 1)
+                    }
+                }
             }
         }
-    }
-    MLXServeStore.shared.prepare { problem in
-        if let problem { print(problem); exit(1) }
-        MLXServeStore.shared.autoSelect { print("model: \(Settings.mlxModel)"); run(0) }
     }
     RunLoop.main.run()
 }
@@ -103,11 +123,9 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-fie
             print("── screen [\(Int(Date().timeIntervalSince(t0) * 1000)) ms], whole window:\n\(whole ?? "none")\n── for this field:\n\(screen ?? "none")\n──")
         }
         let t1 = Date()
-        MLXServeStore.shared.prepare { _ in
-            LLM().complete(prefix: prefix, appName: place, screen: screen) { out in
-                print("suggestion [\(Int(Date().timeIntervalSince(t1) * 1000)) ms]: \(out.map { $0.debugDescription } ?? "nil")")
-                exit(0)
-            }
+        LLM().complete(prefix: prefix, appName: place, screen: screen) { out in
+            print("suggestion [\(Int(Date().timeIntervalSince(t1) * 1000)) ms]: \(out.map { $0.debugDescription } ?? "nil")")
+            DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(out == nil ? 1 : 0) }
         }
     }
     RunLoop.main.run()
@@ -156,17 +174,15 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-syn
 // Labs check: LocalType --selftest-labs — alternatives and synonyms from the configured chat model.
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-labs" {
     let llm = LLM()
-    MLXServeStore.shared.prepare { _ in
-        let prefix = "Thanks for the update. I think we should"
-        llm.list(system: Controller.alternativesPrompt, user: "[Writing in Mail]\n\n" + prefix + "‸", count: 5) { alts in
-            print("alternatives after \"\(prefix)\": " + alts.map { ChatCompletion.join(Controller.continuingCase($0, after: prefix), after: prefix).debugDescription }.joined(separator: ", "))
-            print("case: \(Controller.continuingCase("Moving forward", after: "we should")) / \(Controller.continuingCase("I agree", after: "and")) / \(Controller.continuingCase("Laura said", after: "and")) / \(Controller.continuingCase("Great idea", after: "Done."))")
-            let user = "Passage: …The results were «good», but the second test took much longer than expected.…\n\nReplace: good"
-            llm.list(system: Controller.synonymsPrompt, user: user, count: 5) { syns in
-                print("synonyms for «good»: " + syns.joined(separator: ", "))
-                print("case matching: \(Controller.matchCase("excellent", to: "Good")) / \(Controller.matchCase("great", to: "GOOD"))")
-                exit(0)
-            }
+    let prefix = "Thanks for the update. I think we should"
+    llm.list(system: Controller.alternativesPrompt, user: "[Writing in Mail]\n\n" + prefix + "‸", count: 5) { alts in
+        print("alternatives after \"\(prefix)\": " + alts.map { ChatCompletion.join(Controller.continuingCase($0, after: prefix), after: prefix).debugDescription }.joined(separator: ", "))
+        print("case: \(Controller.continuingCase("Moving forward", after: "we should")) / \(Controller.continuingCase("I agree", after: "and")) / \(Controller.continuingCase("Laura said", after: "and")) / \(Controller.continuingCase("Great idea", after: "Done."))")
+        let user = "Passage: …The results were «good», but the second test took much longer than expected.…\n\nReplace: good"
+        llm.list(system: Controller.synonymsPrompt, user: user, count: 5) { syns in
+            print("synonyms for «good»: " + syns.joined(separator: ", "))
+            print("case matching: \(Controller.matchCase("excellent", to: "Good")) / \(Controller.matchCase("great", to: "GOOD"))")
+            DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(alts.isEmpty || syns.isEmpty ? 1 : 0) }
         }
     }
     RunLoop.main.run()
@@ -195,8 +211,9 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pra
     let t0 = Date()
     guard let ctx = AX.ownContext(tv) else { print("practice context: nil"); exit(1) }
     print("practice context in \(Int(Date().timeIntervalSince(t0) * 1000)) ms: prefix \(ctx.prefix.debugDescription), caret \(ctx.caretRect), font \(ctx.style?.font.pointSize ?? 0), isPractice \(ctx.isPractice)")
-    MLXServeStore.shared.prepare { _ in
-        LLM().complete(prefix: ctx.prefix, appName: ctx.place) { out in print("suggestion: \(out.map { $0.debugDescription } ?? "nil")"); exit(0) }
+    LLM().complete(prefix: ctx.prefix, appName: ctx.place) { out in
+        print("suggestion: \(out.map { $0.debugDescription } ?? "nil")")
+        DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(out == nil ? 1 : 0) }
     }
     RunLoop.main.run()
 }
@@ -315,6 +332,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
         guard i < cases.count else {
             // Showing nothing is a miss, not a wrong suggestion: counted apart.
             print("\n\(clean)/\(cases.count) clean" + (empty > 0 ? ", \(empty) without a suggestion, \(cases.count - clean - empty) wrong" : ""))
+            CoreAIEngine.shared.shutdown()
             exit(clean + empty == cases.count ? 0 : 1)
         }
         let c = cases[i]
@@ -329,7 +347,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
             }
         }
     }
-    MLXServeStore.shared.prepare { _ in run(0) }
+    run(0)
     RunLoop.main.run()
 }
 
@@ -396,7 +414,11 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-hal
         print("typo check \(word.debugDescription) in \(Spelling.language(of: text) ?? "?"): \(t == nil ? "not a typo" : "typo, fix \((t! ?? "none").debugDescription)")")
     }
     func run(_ i: Int) {
-        guard i < texts.count else { print("\n\(texts.count + joins.count - bad)/\(texts.count + joins.count) clean"); exit(bad == 0 ? 0 : 1) }
+        guard i < texts.count else {
+            print("\n\(texts.count + joins.count - bad)/\(texts.count + joins.count) clean")
+            CoreAIEngine.shared.shutdown()
+            exit(bad == 0 ? 0 : 1)
+        }
         let prefix = texts[i]
         func report(_ kind: String, _ inserted: String, deleting: Int = 0) {
             let result = String(prefix.dropLast(deleting)) + inserted
@@ -412,24 +434,17 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-hal
             if let fix = typo { report("fix", fix, deleting: word.count) } else { print("· no suggestion (typo, no fix): …\(prefix.suffix(28))") }
             return run(i + 1)
         }
-        // Same path as LLM.complete, keeping the raw reply to show next to the result.
-        let hint = ChatCompletion.unfinishedWordHint(prefix)
-        let context = "[Writing in \(ProcessInfo.processInfo.environment["LT_PLACE"] ?? "Mail")]\n" + (hint ?? "") + "\n"
-        guard let req = ChatCompletion.request(context: context, text: prefix, maxTokens: Settings.effectiveMaxTokens) else { exit(1) }
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            let reply = data.flatMap(ChatCompletion.parse)
-            let joined = reply.map { ChatCompletion.join($0.text, after: prefix, cut: $0.cut) } ?? ""
-            let out = ChatCompletion.dropAssistantReply(ChatCompletion.dropLanguageSwitch(
-                ChatCompletion.dropInventedFigures(joined, context: context + prefix), prefix: prefix), prefix: prefix)
+        let place = ProcessInfo.processInfo.environment["LT_PLACE"] ?? "Mail"
+        LLM().complete(prefix: prefix, appName: place) { out in
             DispatchQueue.main.async {
-                let text = Controller.clean(out, prefix: prefix)
-                if text.isEmpty { print("· no suggestion: …\(prefix.suffix(28))") } else { report("model", Controller.splitWord(text).word) }
-                print("    raw reply \((reply?.text ?? "nil").debugDescription)\(hint.map { "  hint " + $0.trimmingCharacters(in: .newlines) } ?? "")")
+                let text = Controller.clean(out ?? "", prefix: prefix)
+                if text.isEmpty { print("· no suggestion: …\(prefix.suffix(28))") }
+                else { report("model", Controller.splitWord(text).word) }
                 run(i + 1)
             }
-        }.resume()
+        }
     }
-    MLXServeStore.shared.prepare { _ in run(0) }
+    run(0)
     RunLoop.main.run()
 }
 
@@ -613,8 +628,8 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-scr
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1].hasPrefix("--selftest") {
     print("""
         Usage (all print results and exit; "-key value" pairs override settings without saving them):
-          --selftest <model.gguf> <prompt>     built-in engine, two rounds (cache reuse)
-          --selftest-mlx "text" …              suggestions from MLX-Serve for each text
+          --selftest <model.litertlm> <text> …   in-process Neural Engine suggestions
+          --selftest-cancel <model.litertlm>     replace a running Neural Engine request
           --selftest-prompts                   prompt test set through the configured engine
           --selftest-halfwords ["text" …]      half-typed words: join rules and live suggestions (LT_PLACE sets the app)
           --selftest-speed                     local work per keystroke besides the model

@@ -519,16 +519,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                 button("Source code", "The project, its issues and its releases.", "Open GitHub") { NSWorkspace.shared.open(Updates.repoURL) },
             ]),
             section("Third-Party Acknowledgments", [
-                credit("llama.cpp", "Built-in engine. MIT License, by the ggml authors.", "https://github.com/ggml-org/llama.cpp"),
-                row("Models", "Each model has its own license: Gemma under the Gemma Terms of Use (Gemma 4: Apache 2.0), Qwen and others under Apache 2.0 or their own terms.", nil),
-                row("MLX-Serve", "A separate app that LocalType talks to on this Mac; not bundled.", nil),
+                credit("LiteRT-LM", "Runs text generation on the Apple Neural Engine.", "https://github.com/google-ai-edge/LiteRT-LM"),
+                credit("Gemma 4 E2B Skyfall", "An Apache 2.0 Core AI model prepared by Kamil Pyc.", "https://huggingface.co/KamilPyc/gemma-4-E2B-skyfall-coreai"),
             ]),
         ]
     }
 
     private func labs() -> [NSView] {
-        let chatNote = LLM.supportsLists ? nil
-            : "Needs MLX-Serve or Ollama (Models…): the built-in engine only continues text."
         let syncStatus = NSTextField(wrappingLabelWithString: "")
         syncStatus.font = .systemFont(ofSize: 11)
         syncStatus.textColor = .secondaryLabelColor
@@ -550,7 +547,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         return [
             section("Alternative Words", [
                 popup("Show alternative suggestions",
-                      "Offers other ways to continue under the cursor, either after a short pause on a suggestion or when you press the shortcut. Press 1–5 to insert one. Meant for the occasional wording hiccup, not for every word." + (chatNote.map { " " + $0 } ?? ""),
+                      "Offers other ways to continue under the cursor, either after a short pause on a suggestion or when you press the shortcut. Press 1–5 to insert one. Meant for the occasional wording hiccup, not for every word.",
                       items: ["Don't show", "After a short pause", "Only with the shortcut"],
                       selected: Settings.alternativesMode, set: { Settings.alternativesMode = $0 }),
                 recorder("Show alternatives now", "Opens the list for the suggestion on screen.",
@@ -558,7 +555,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             ]),
             section("Synonyms", [
                 popup("Suggest synonyms for selected words",
-                      "Select a word or short phrase to see synonyms that fit the sentence, either after a moment or when you press the shortcut. Press 1–5 to replace the selection." + (chatNote.map { " " + $0 } ?? ""),
+                      "Select a word or short phrase to see synonyms that fit the sentence, either after a moment or when you press the shortcut. Press 1–5 to replace the selection.",
                       items: ["Off", "Automatically", "Only with the shortcut"],
                       selected: Settings.synonymsMode, set: { Settings.synonymsMode = $0 }),
                 recorder("Show synonyms now", "Looks up synonyms for the current selection.",
@@ -601,20 +598,17 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func setup() -> [NSView] {
         let ax = AX.trusted(prompt: false)
         let screen = ScreenContext.permitted
-        let modelStatus = NSTextField(labelWithString: "Checking…")
-        let store = currentStore()
-        store.list { list in
-            let have = list?.contains { store.isActive($0.name) } ?? false
-            modelStatus.stringValue = have ? "✓ " + store.activeName : "No model selected"
-            modelStatus.textColor = have ? .systemGreen : .systemOrange
-            modelStatus.lineBreakMode = .byTruncatingMiddle
-            modelStatus.widthAnchor.constraint(lessThanOrEqualToConstant: 260).isActive = true
-        }
+        let active = ModelStore.shared.activeName
+        let haveModel = ModelStore.installedURL(for: active) != nil
+        let modelStatus = NSTextField(labelWithString: haveModel ? "✓ " + active : "No model selected")
+        modelStatus.textColor = haveModel ? .systemGreen : .systemOrange
+        modelStatus.lineBreakMode = .byTruncatingMiddle
+        modelStatus.widthAnchor.constraint(lessThanOrEqualToConstant: 260).isActive = true
         let manage = NSButton(title: "Manage…", target: action { _ in ModelsWindow.shared.show() }, action: #selector(Trampoline.fire(_:)))
         manage.bezelStyle = .rounded
         let modelRow = NSStackView(views: [modelStatus, manage]); modelRow.spacing = 8
         let predictionOn = SettingsWindow.inlinePredictionOn
-        let ready = ax && !predictionOn
+        let ready = ax && haveModel && !predictionOn
         return [
             section(nil, [
                 row(ready ? "All set" : "Almost there",
@@ -648,40 +642,17 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     private func general() -> [NSView] {
-        let store = currentStore()
+        let store = ModelStore.shared
         let modelPopup = styledPopup()
-        let fill = { (list: [InstalledModel]?) in
-            modelPopup.removeAllItems()
-            let names = (list ?? []).map { $0.name }
-            modelPopup.addItems(withTitles: names)
-            if let i = names.firstIndex(where: { store.isActive($0) }) { modelPopup.selectItem(at: i) }
-            modelPopup.menu?.addItem(.separator())
-            let m = NSMenuItem(title: "Manage models…", action: nil, keyEquivalent: "")
-            modelPopup.menu?.addItem(m)
+        let names = store.list().map(\.name)
+        modelPopup.addItems(withTitles: names)
+        if let selected = names.firstIndex(of: store.activeName) {
+            modelPopup.selectItem(at: selected)
+        } else {
+            modelPopup.select(nil)
         }
-        store.list(fill)
-        let recommendation = NSTextField(wrappingLabelWithString: "")
-        recommendation.font = .systemFont(ofSize: 11)
-        recommendation.textColor = .secondaryLabelColor
-        let useRecommended = NSButton(title: "Use", target: nil, action: nil)
-        useRecommended.bezelStyle = .rounded
-        useRecommended.isHidden = true
-        store.list { list in
-            guard let rec = recommendedModel(list ?? [], backend: Settings.backend) else { return }
-            let active = store.isActive(rec)
-            recommendation.stringValue = active ? "You're using the model recommended for your Mac." : "Recommended for your Mac: \(rec)"
-            useRecommended.isHidden = active
-            useRecommended.target = self.action { _ in store.activeName = rec; self.reload() }
-            useRecommended.action = #selector(Trampoline.fire(_:))
-        }
-        let star = NSImageView(image: NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil) ?? NSImage())
-        star.contentTintColor = .systemYellow
-        star.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
-        recommendation.stringValue = recommendation.stringValue.replacingOccurrences(of: "★ ", with: "")
-        recommendation.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let recRow = NSStackView(views: [star, recommendation, NSView(), useRecommended])
-        recRow.spacing = 6
-        recRow.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        if !names.isEmpty { modelPopup.menu?.addItem(.separator()) }
+        modelPopup.addItem(withTitle: "Manage models…")
         modelPopup.target = action { [weak modelPopup] _ in
             guard let p = modelPopup, let title = p.titleOfSelectedItem else { return }
             if title == "Manage models…" { ModelsWindow.shared.show(); return }
@@ -706,14 +677,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                 previewRow(),
             ]),
             section("AI Settings", [
-                row("AI model", Settings.backend == "embedded" ? "Built-in engine — runs entirely inside the app."
-                    : Settings.backend == "mlxserve" ? "MLX-Serve at \(Settings.mlxEndpoint). Smaller models answer faster."
-                    : "Using Ollama at \(Settings.endpoint).", modelPopup),
-                recRow,
+                row("AI model", "Generates suggestions on the Apple Neural Engine.", modelPopup),
                 button("Model files", "Open the folder containing downloaded models.", "Reveal in Finder") {
-                    NSWorkspace.shared.open(GGUFStore.directory)
+                    NSWorkspace.shared.open(ModelStore.directory)
                 },
-                button("Models", "Switch between MLX-Serve, the built-in engine and Ollama, or download a model.", "Manage…") {
+                button("Models", "Download, import, or switch your Core AI model.", "Manage…") {
                     ModelsWindow.shared.show()
                 },
             ]),
@@ -731,7 +699,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                       set: { Settings.maxTokens = self.lengths[$0].1 }),
             ]),
             section("Privacy", [
-                row("Nothing leaves your Mac", "Completions run on the built-in engine. There are no analytics, crash reports or accounts. Only a model download or an Ollama server you configure uses the network.", nil),
+                row("Nothing leaves your Mac", "The model processes your text on this Mac. Model downloads and update checks use the network.", nil),
             ]),
             section("Autocorrect", [
                 toggle("Don't show completions when typo suspected",
@@ -864,12 +832,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func battery() -> [NSView] {
         let modelPopup = styledPopup()
         modelPopup.addItem(withTitle: "Same as usual")
-        currentStore().list { list in
-            for m in list ?? [] { modelPopup.addItem(withTitle: m.name) }
-            if !Settings.batteryModel.isEmpty {
-                if modelPopup.item(withTitle: Settings.batteryModel) == nil { modelPopup.addItem(withTitle: Settings.batteryModel) }
-                modelPopup.selectItem(withTitle: Settings.batteryModel)
-            }
+        for model in ModelStore.shared.list() { modelPopup.addItem(withTitle: model.name) }
+        if modelPopup.item(withTitle: Settings.batteryModel) != nil {
+            modelPopup.selectItem(withTitle: Settings.batteryModel)
         }
         modelPopup.target = action { [weak modelPopup] _ in
             guard let p = modelPopup else { return }

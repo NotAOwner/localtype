@@ -197,13 +197,7 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         return l
     }
 
-    private static var modelHint: String {
-        switch Settings.backend {
-        case "mlxserve": return "Uses a chat model from MLX-Serve; nothing is downloaded. Smaller models answer faster."
-        case "ollama": return "Uses a model from your Ollama server."
-        default: return "Runs on this Mac with the built-in engine. Qwen2.5 3B is a good start (2.1 GB)."
-        }
-    }
+    private static let modelHint = "Download Gemma 4 E2B once to generate suggestions on the Apple Neural Engine."
 
     private func step(_ symbol: String, _ color: NSColor, _ title: String, _ desc: String, _ status: NSTextField?, _ control: NSView) -> NSView {
         let tile = NSImageView(image: iconTile(symbol, color, size: 28))
@@ -234,15 +228,11 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         axStatus.textColor = trusted ? .systemGreen : .systemOrange
         axButton.isHidden = trusted
 
-        let store = currentStore()
-        let active = store.activeName
-        store.list { [weak self] list in
-            guard let self else { return }
-            let have = list?.contains { store.isActive($0.name) } ?? false
-            self.modelStatus.stringValue = have ? "✓ Using \(active)" : "No model selected yet"
-            self.modelStatus.textColor = have ? .systemGreen : .systemOrange
-            self.modelButton.title = have ? "Change…" : "Choose a Model…"
-        }
+        let active = ModelStore.shared.activeName
+        let have = ModelStore.installedURL(for: active) != nil
+        modelStatus.stringValue = have ? "✓ Using \(active)" : "No model selected yet"
+        modelStatus.textColor = have ? .systemGreen : .systemOrange
+        modelButton.title = have ? "Change…" : "Choose a Model…"
 
         screenSwitch.state = Settings.useScreen ? .on : .off
         let permitted = ScreenContext.permitted

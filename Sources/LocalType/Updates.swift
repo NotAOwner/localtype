@@ -224,11 +224,3 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
         return p.terminationStatus
     }
 }
-
-/// The model that suits this Mac best among the installed ones: a ~4B model is fast enough to keep up with typing
-/// and good enough to be useful; tiny ones are too rough and big ones too slow.
-func recommendedModel(_ list: [InstalledModel], backend: String) -> String? {
-    let preferred = backend == "mlxserve" ? ["gemma-4-e4b", "qwen3.5-4b", "gemma-4-e2b"] : ["qwen2.5-3b", "llama-3.2-3b", "gemma-3-4b"]
-    for p in preferred { if let m = list.first(where: { $0.name.lowercased().contains(p) }) { return m.name } }
-    return list.filter { $0.size > 1_500_000_000 }.min { $0.size < $1.size }?.name
-}

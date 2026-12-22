@@ -2,18 +2,19 @@
 # Builds LocalType.app (menu-bar only, ad-hoc signed).
 set -e
 cd "$(dirname "$0")"
+./scripts/fetch-coreai.sh
 swift build -c release
-APP=LocalType.app
+APP="${LOCALTYPE_APP_PATH:-LocalType.app}"
 VERSION=$(cat VERSION)
 BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS"
 cp .build/release/LocalType "$APP/Contents/MacOS/"
 mkdir -p "$APP/Contents/Frameworks"
-cp -R Vendor/build-apple/llama.xcframework/macos-arm64_x86_64/llama.framework "$APP/Contents/Frameworks/"
+cp Vendor/coreai/*.dylib "$APP/Contents/Frameworks/"
 mkdir -p "$APP/Contents/Resources"
 cp LICENSE "$APP/Contents/Resources/LICENSE"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-[ -f Vendor/LICENSE-llama.cpp ] && cp Vendor/LICENSE-llama.cpp "$APP/Contents/Resources/LICENSE-llama.cpp"
+cp Vendor/coreai/LICENSE "$APP/Contents/Resources/LICENSE-LiteRT-LM"
 cat > "$APP/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -30,7 +31,7 @@ cat > "$APP/Contents/Info.plist" <<PL
   <key>CFBundleURLSchemes</key><array><string>localtype</string></array>
 </dict></array>
 <key>LSUIElement</key><true/>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSMinimumSystemVersion</key><string>27.0</string>
 <key>NSAppleEventsUsageDescription</key><string>Needed to insert suggestions.</string>
 </dict></plist>
 PL

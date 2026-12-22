@@ -4,30 +4,26 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
     static let shared = ModelsWindow()
 
     private var window: NSWindow?
-    private static let backends = ["mlxserve", "embedded", "ollama"]
-    private let source = NSSegmentedControl(labels: ["MLX-Serve", "Built-in engine", "Ollama"], trackingMode: .selectOne, target: nil, action: nil)
-    private var downloadViews: [NSView] = []
     private let table = NSTableView()
-    private let picker = NSComboBox()
+    private let picker = NSPopUpButton()
     private let download = NSButton(title: "Download", target: nil, action: nil)
     private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
     private let useBtn = NSButton(title: "Use selected", target: nil, action: nil)
     private let delBtn = NSButton(title: "Delete selected", target: nil, action: nil)
-    private let importBtn = NSButton(title: "Import .gguf…", target: nil, action: nil)
+    private let importBtn = NSButton(title: "Import Model…", target: nil, action: nil)
     private let bar = NSProgressIndicator()
     private let status = NSTextField(labelWithString: "")
     private var models: [InstalledModel] = []
-    private var store: ModelStore { currentStore() }
+    private let store = ModelStore.shared
 
     /// Called whenever the model list or active model may have changed.
     var onChange: (() -> Void)?
 
     func show() {
         if window == nil { build() }
-        source.selectedSegment = ModelsWindow.backends.firstIndex(of: Settings.backend) ?? 0
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
-        reloadSource()
+        refresh()
     }
 
     private func build() {
@@ -47,14 +43,10 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         tile.heightAnchor.constraint(equalToConstant: 38).isActive = true
         let title = NSTextField(labelWithString: "Models")
         title.font = .systemFont(ofSize: 20, weight: .bold)
-        let blurb = NSTextField(wrappingLabelWithString: "Where LocalType's suggestions come from. Smaller models answer faster.")
+        let blurb = NSTextField(wrappingLabelWithString: "Models run on the Apple Neural Engine.")
         blurb.font = .systemFont(ofSize: 12); blurb.textColor = .secondaryLabelColor
         let titles = NSStackView(views: [title, blurb]); titles.orientation = .vertical; titles.alignment = .leading; titles.spacing = 2
         let header = NSStackView(views: [tile, titles]); header.alignment = .centerY; header.spacing = 12
-
-        source.target = self; source.action = #selector(sourceChanged)
-        source.segmentDistribution = .fillEqually
-        source.controlSize = .large
 
         // Installed models: a borderless table inside a card.
         for (id, title, width) in [("active", "", 26.0), ("name", "Model", 380.0), ("size", "Size", 80.0)] {
@@ -87,7 +79,7 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         rowBtns.spacing = 8
 
         // Download
-        picker.isEditable = true
+        picker.addItems(withTitles: ModelStore.catalog.map(\.title))
         picker.font = .systemFont(ofSize: 13)
         download.target = self; download.action = #selector(startDownload)
         download.bezelStyle = .push
@@ -116,14 +108,12 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
             let w = NSStackView(views: [l]); w.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0); return w
         }
         let dlHeader = heading("Download a model")
-        downloadViews = [dlHeader, dlCard]
-        let views: [NSView] = [header, source, heading("Installed"), installed, rowBtns, dlHeader, dlCard, status]
+        let views: [NSView] = [header, heading("Installed"), installed, rowBtns, dlHeader, dlCard, status]
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         stack.setCustomSpacing(18, after: header)
-        stack.setCustomSpacing(18, after: source)
         stack.setCustomSpacing(18, after: rowBtns)
         stack.edgeInsets = NSEdgeInsets(top: 40, left: 28, bottom: 22, right: 28)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -155,41 +145,11 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         return c
     }
 
-    @objc private func sourceChanged() {
-        Settings.backend = ModelsWindow.backends[max(0, source.selectedSegment)]
-        if Settings.backend != "embedded" { LlamaEngine.shared.unload() }
-        reloadSource()
-    }
-
-    private func reloadSource() {
-        picker.removeAllItems()
-        picker.addItems(withObjectValues: store.catalog.map { "\($0.id)   \($0.note)" })
-        picker.stringValue = ""
-        picker.placeholderString = store.placeholder
-        importBtn.isHidden = !store.canImport
-        delBtn.isHidden = !store.canDelete
-        for v in downloadViews { v.isHidden = !store.canDownload }
-        window?.setContentSize((window?.contentView?.subviews.first?.fittingSize) ?? .zero)
-        refresh()
-    }
-
-    // MARK: Data
-
-    func refresh() {
-        status.stringValue = "Loading…"
-        store.prepare { [weak self] problem in
-            guard let self else { return }
-            if let problem {
-                self.status.stringValue = problem
-                self.models = []; self.table.reloadData(); return
-            }
-            self.store.list { list in
-                self.models = list ?? []
-                self.table.reloadData()
-                if !self.store.isBusy { self.status.stringValue = self.models.isEmpty ? "No models installed yet" : "" }
-                self.onChange?()
-            }
-        }
+    private func refresh(_ message: String? = nil) {
+        models = store.list()
+        table.reloadData()
+        if let message { status.stringValue = message }
+        else if !store.isBusy { status.stringValue = models.isEmpty ? "Download or import a Core AI model." : "" }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { models.count }
@@ -198,7 +158,7 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         let m = models[row]
         switch col?.identifier.rawValue {
         case "active":
-            guard store.isActive(m.name) else { return NSView() }
+            guard (store.activeName == m.name) else { return NSView() }
             let img = NSImageView(image: NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Active") ?? NSImage())
             img.contentTintColor = .systemGreen
             return img
@@ -209,7 +169,7 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
             return l
         default:
             let l = NSTextField(labelWithString: m.name)
-            l.font = .systemFont(ofSize: 13, weight: store.isActive(m.name) ? .semibold : .regular)
+            l.font = .systemFont(ofSize: 13, weight: (store.activeName == m.name) ? .semibold : .regular)
             l.lineBreakMode = .byTruncatingMiddle
             return l
         }
@@ -225,7 +185,6 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         guard let m = selected else { return }
         store.activeName = m.name
         table.reloadData()
-        onChange?()
     }
 
     @objc private func deleteSelected() {
@@ -235,9 +194,12 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         a.informativeText = "This removes the model files from disk. You can download it again later."
         a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        store.delete(m.name) { [weak self] ok in
-            self?.status.stringValue = ok ? "Deleted \(m.name)" : "Couldn't delete \(m.name)"
-            self?.refresh()
+        do {
+            try store.delete(m.name)
+            refresh("Deleted \(m.name)")
+            onChange?()
+        } catch {
+            status.stringValue = error.localizedDescription
         }
     }
 
@@ -245,47 +207,53 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         let p = NSOpenPanel()
         p.allowsMultipleSelection = false
         p.canChooseDirectories = false
-        p.message = "Choose a .gguf model file"
+        p.message = "Choose a Core AI .litertlm model file"
         guard p.runModal() == .OK, let url = p.url else { return }
-        guard url.pathExtension.lowercased() == "gguf" else { status.stringValue = "That isn't a .gguf file"; return }
+        guard url.pathExtension.lowercased() == "litertlm" else { status.stringValue = "Choose a .litertlm model."; return }
+        guard !store.isBusy, importBtn.isEnabled else { return }
+        importBtn.isEnabled = false
+        download.isEnabled = false
         status.stringValue = "Copying \(url.lastPathComponent)…"
         DispatchQueue.global().async {
-            let err = GGUFStore.shared.importFile(url)
+            let err = ModelStore.shared.importFile(url)
             DispatchQueue.main.async {
+                self.importBtn.isEnabled = true
+                self.download.isEnabled = true
                 if let err { self.status.stringValue = err; return }
-                if self.store.activeName.isEmpty { self.store.activeName = url.lastPathComponent }
-                self.refresh()
+                if ModelStore.installedURL(for: self.store.activeName) == nil { self.store.activeName = url.lastPathComponent }
+                self.refresh("Imported \(url.lastPathComponent)")
+                self.onChange?()
             }
         }
     }
 
     @objc private func startDownload() {
-        // Combo items look like "name   note"; take the first token.
-        let raw = picker.stringValue.trimmingCharacters(in: .whitespaces)
-        guard let name = raw.split(separator: " ").first.map(String.init), !name.isEmpty else { return }
-        download.isEnabled = false; cancel.isHidden = false
-        bar.isHidden = false; bar.doubleValue = 0
-        status.stringValue = "Starting…"
-        let store = self.store
-        store.prepare { [weak self] problem in
+        let index = picker.indexOfSelectedItem
+        guard ModelStore.catalog.indices.contains(index), !store.isBusy, download.isEnabled else { return }
+        let entry = ModelStore.catalog[index]
+        importBtn.isEnabled = false
+        download.isEnabled = false
+        cancel.isHidden = false
+        bar.isHidden = false
+        bar.doubleValue = 0
+        status.stringValue = "Starting download…"
+        store.download(entry) { [weak self] message, fraction in
             guard let self else { return }
-            if let problem { self.endDownload(problem); return }
-            store.download(name, progress: { st, frac in
-                if let f = frac { self.bar.doubleValue = f }
-                self.status.stringValue = st
-            }, done: { err in
-                if let err { self.endDownload(err); return }
-                let installed = name.hasPrefix("http") ? (URL(string: name)?.lastPathComponent ?? name) : name
-                self.endDownload("Downloaded \(installed)")
-                if store.activeName.isEmpty || !self.models.contains(where: { store.isActive($0.name) }) {
-                    store.activeName = installed.contains(":") || installed.hasSuffix(".gguf") ? installed : installed + ":latest"
-                }
-                self.refresh()
-            })
+            if let fraction { self.bar.doubleValue = fraction }
+            self.cancel.isHidden = self.store.isInstalling
+            self.status.stringValue = message
+        } done: { [weak self] error in
+            guard let self else { return }
+            if let error { self.endDownload(error); return }
+            if ModelStore.installedURL(for: self.store.activeName) == nil { self.store.activeName = entry.file }
+            self.endDownload("Downloaded \(entry.title)")
+            self.refresh(self.status.stringValue)
+            self.onChange?()
         }
     }
 
     private func endDownload(_ message: String) {
+        importBtn.isEnabled = true
         download.isEnabled = true; cancel.isHidden = true; bar.isHidden = true
         status.stringValue = message
     }

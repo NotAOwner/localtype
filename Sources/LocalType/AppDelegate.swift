@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let setup = NSMenuItem(title: "Setup…", action: #selector(openSetup), keyEquivalent: "")
     private let update = NSMenuItem(title: "", action: #selector(openUpdate), keyEquivalent: "")
     private let today = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var accessibilityReady = false
     private var permissionTimer: Timer?
     private var frontmostID: String?
 
@@ -47,17 +48,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.popUp(positioning: nil, at: point, in: nil)
         }
         AccessoryButton.shared.update()
-        ModelsWindow.shared.onChange = { [weak self] in self?.checkModelStatusOnly() }
-        // A suggestion failed (problem) or works again (nil, after a failure).
-        Controller.shared.onStatus = { [weak self] problem in
-            guard let self else { return }
-            if let problem { self.setStatus(problem, ok: false, fix: ("Reconnect", #selector(self.reconnect))) } else { self.checkModelStatusOnly() }
+        ModelsWindow.shared.onChange = { [weak self] in self?.checkModel() }
+        NotificationCenter.default.addObserver(forName: .localModelChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.checkModel()
         }
         let firstRun = !Settings.onboardingDone || CommandLine.arguments.contains("--setup")
+        checkModel()
         Sync.update()
         // After sleep the model may have been unloaded: warm it up before the first suggestion.
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { LLM.warmUp() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.checkModel()
         }
         startWhenTrusted(prompt: !firstRun)
         ScreenContext.shared.prewarm()
@@ -74,10 +74,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func applicationWillTerminate(_ n: Notification) { LlamaEngine.shared.shutdown() }
+    func applicationWillTerminate(_ n: Notification) { CoreAIEngine.shared.shutdown() }
 
     private func startWhenTrusted(prompt: Bool) {
         if AX.trusted(prompt: prompt), Controller.shared.start() {
+            accessibilityReady = true
             checkModel()
             return
         }
@@ -85,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
             if AX.trusted(prompt: false), Controller.shared.start() {
                 t.invalidate()
+                self?.accessibilityReady = true
                 self?.checkModel()
             }
         }
@@ -160,55 +162,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    private func checkModelStatusOnly() {
-        let store = currentStore()
-        store.list { [weak self] list in
-            let have = list?.contains { store.isActive($0.name) } ?? false
-            let name = store.activeName
-            if have { self?.setStatus("Ready · \(name.split(separator: "/").last.map(String.init) ?? name)", ok: true) }
-            else { self?.setStatus("No model selected", ok: false, fix: ("Choose…", #selector(AppDelegate.openModels))) }
-        }
-    }
-
     @objc private func openModels() { ModelsWindow.shared.show() }
 
-    /// Reports model readiness; warms up the embedded model or starts Ollama as needed.
     private func checkModel() {
-        if Settings.backend == "mlxserve" {
-            setStatus("Connecting to MLX-Serve…", ok: nil)
-            MLXServeStore.shared.prepare { [weak self] problem in
-                if let problem {
-                    // First sentence only: the button replaces "Open it and try again".
-                    let short = problem.components(separatedBy: ". ").first.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 } ?? problem
-                    self?.setStatus(short, ok: false, fix: ("Try Again", #selector(AppDelegate.reconnect)))
-                    return
+        let store = ModelStore.shared
+        if ModelStore.installedURL(for: store.activeName) == nil, let model = store.list().first {
+            store.activeName = model.name
+            return
+        }
+        guard let url = ModelStore.inferenceURL else {
+            if accessibilityReady {
+                setStatus("Choose a Core AI model", ok: false, fix: ("Models…", #selector(openModels)))
+            }
+            return
+        }
+        if accessibilityReady {
+            setStatus("Preparing \(url.deletingPathExtension().lastPathComponent) on the Neural Engine…", ok: nil)
+        }
+        CoreAIEngine.shared.preload(url) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, self.accessibilityReady, ModelStore.inferenceURL == url else { return }
+                if let error {
+                    NSLog("LocalType Core AI load failed: %@", error.localizedDescription)
+                    self.setStatus("Neural Engine model failed to load", ok: false, fix: ("Try Again", #selector(self.reconnect)))
+                } else {
+                    self.setStatus("Ready · Apple Neural Engine", ok: true)
                 }
-                MLXServeStore.shared.autoSelect { self?.checkModelStatusOnly(); LLM.warmUp() }
-            }
-            return
-        }
-        if Settings.backend == "embedded" {
-            if GGUFStore.activePath == nil, let first = GGUFStore.shared.list().first {
-                Settings.embeddedModel = first.name   // auto-select an installed model
-            }
-            if let p = GGUFStore.activePath {
-                LlamaEngine.shared.preload(path: p)
-            } else if GGUFStore.shared.list().isEmpty, Settings.onboardingDone {
-                ModelsWindow.shared.show()
-            }
-            checkModelStatusOnly()
-            return
-        }
-        ModelManager.shared.ensureServer { [weak self] up in
-            guard let self else { return }
-            guard up else {
-                if ModelManager.ollamaBinary == nil { self.setStatus("Ollama not installed", ok: false) }
-                else { self.setStatus("Ollama unreachable", ok: false, fix: ("Try Again", #selector(self.reconnect))) }
-                return
-            }
-            ModelManager.shared.list { list in
-                if list?.isEmpty == true, Settings.onboardingDone { ModelsWindow.shared.show() }
-                self.checkModelStatusOnly()
             }
         }
     }
@@ -232,7 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusLine.action = fix?.action
     }
 
-    /// Reconnects to the engine: reopens MLX-Serve or starts Ollama if needed, then warms the model up.
+    /// Retries model preparation on the Neural Engine.
     @objc private func reconnect() { checkModel() }
 
     private func refreshUpdateItem() {

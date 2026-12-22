@@ -12,33 +12,10 @@ enum Settings {
         get { (d.object(forKey: "enabled") == nil ? true : d.bool(forKey: "enabled")) }
         set { d.set(newValue, forKey: "enabled"); notify() }
     }
-    static var model: String {
-        get { d.string(forKey: "model") ?? "qwen2.5:3b" }
-        set { d.set(newValue, forKey: "model"); notify() }
-    }
-    /// "mlxserve" = MLX-Serve app (default when installed), "embedded" = built-in llama.cpp engine,
-    /// "ollama" = external Ollama server.
-    static var backend: String {
-        get { d.string(forKey: "backend") ?? (MLXServeStore.installed ? "mlxserve" : "embedded") }
-        set { d.set(newValue, forKey: "backend"); notify() }
-    }
-    static var mlxEndpoint: String {
-        get { d.string(forKey: "mlxEndpoint") ?? "http://127.0.0.1:11234" }
-        set { d.set(newValue, forKey: "mlxEndpoint") }
-    }
-    /// Model id in MLX-Serve (as listed by /v1/models).
-    static var mlxModel: String {
-        get { d.string(forKey: "mlxModel") ?? "" }
-        set { d.set(newValue, forKey: "mlxModel"); notify() }
-    }
-    /// GGUF file name (inside ~/Library/Application Support/LocalType/Models) for the embedded engine.
-    static var embeddedModel: String {
-        get { d.string(forKey: "embeddedModel") ?? "" }
-        set { d.set(newValue, forKey: "embeddedModel"); notify() }
-    }
-    static var endpoint: String {
-        get { d.string(forKey: "endpoint") ?? "http://localhost:11434" }
-        set { d.set(newValue, forKey: "endpoint") }
+    /// The selected Core AI model file in LocalType's model directory.
+    static var coreAIModel: String {
+        get { d.string(forKey: "coreAIModel") ?? "" }
+        set { d.set(newValue, forKey: "coreAIModel"); notify() }
     }
     /// Token budget for a completion; 0 = "current word only" (finish the word being typed, never the next one).
     static var maxTokens: Int {
@@ -73,7 +50,7 @@ enum Settings {
         !batteryModel.isEmpty && Controller.onBattery ? batteryModel : nil
     }
     static var debounceMs: Int {
-        get { (d.object(forKey: "debounceMs") == nil ? 250 : d.integer(forKey: "debounceMs")) }
+        get { (d.object(forKey: "debounceMs") == nil ? 150 : d.integer(forKey: "debounceMs")) }
         set { d.set(newValue, forKey: "debounceMs") }
     }
     /// Free-form writing-style / language hint prepended to the prompt.

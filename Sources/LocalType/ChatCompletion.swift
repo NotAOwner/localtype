@@ -1,116 +1,6 @@
 import AppKit
 import NaturalLanguage
 
-/// Model source backed by a running MLX-Serve app (OpenAI-compatible server, default 127.0.0.1:11234).
-/// MLX-Serve owns the models: LocalType lists its chat models, asks it to load the chosen one,
-/// and never downloads or deletes anything itself.
-final class MLXServeStore: ModelStore {
-    static let shared = MLXServeStore()
-    static let appURL = URL(fileURLWithPath: "/Applications/MLX-Serve.app")
-    static var installed: Bool { FileManager.default.fileExists(atPath: appURL.path) }
-
-    let catalog: [(id: String, note: String)] = []
-    let placeholder = "Add models in the MLX-Serve app"
-    let canImport = false
-    let canDownload = false
-    let canDelete = false
-    let isBusy = false
-
-    /// Chat models from the last listing, and which of them are loaded in memory.
-    private(set) var loaded: Set<String> = []
-
-    var activeName: String {
-        get { Settings.mlxModel }
-        set {
-            Settings.mlxModel = newValue
-            if !loaded.contains(newValue) { load(newValue) }
-        }
-    }
-
-    private func url(_ path: String) -> URL? { URL(string: Settings.mlxEndpoint + path) }
-
-    private func ping(_ done: @escaping (Bool) -> Void) {
-        guard let u = url("/v1/models") else { return done(false) }
-        var r = URLRequest(url: u); r.timeoutInterval = 2
-        URLSession.shared.dataTask(with: r) { _, resp, err in
-            DispatchQueue.main.async { done(err == nil && (resp as? HTTPURLResponse)?.statusCode == 200) }
-        }.resume()
-    }
-
-    /// Makes sure the server answers, opening the MLX-Serve app (never closing it) if it isn't running.
-    func prepare(_ done: @escaping (String?) -> Void) {
-        ping { up in
-            if up { return done(nil) }
-            guard MLXServeStore.installed, Settings.mlxEndpoint.contains("127.0.0.1") || Settings.mlxEndpoint.contains("localhost") else {
-                return done("MLX-Serve isn't reachable at \(Settings.mlxEndpoint).")
-            }
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = false
-            NSWorkspace.shared.openApplication(at: MLXServeStore.appURL, configuration: cfg) { _, _ in }
-            var tries = 0
-            func retry() {
-                self.ping { up in
-                    if up { return done(nil) }
-                    tries += 1
-                    if tries > 30 { return done("MLX-Serve didn't start. Open it and try again.") }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: retry)
-                }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: retry)
-        }
-    }
-
-    func list(_ done: @escaping ([InstalledModel]?) -> Void) {
-        guard let u = url("/v1/models") else { return done(nil) }
-        URLSession.shared.dataTask(with: u) { data, _, _ in
-            guard let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let arr = obj["data"] as? [[String: Any]] else { return DispatchQueue.main.async { done(nil) } }
-            var models: [InstalledModel] = [], loaded = Set<String>()
-            for m in arr {
-                guard let id = m["id"] as? String, (m["capabilities"] as? [String])?.contains("chat") == true else { continue }
-                models.append(InstalledModel(name: id, size: (m["bytes_on_disk"] as? NSNumber)?.int64Value ?? 0))
-                if m["loaded"] as? Bool == true { loaded.insert(id) }
-            }
-            DispatchQueue.main.async {
-                self.loaded = loaded
-                // Loaded models first: they answer immediately.
-                done(models.sorted { (loaded.contains($0.name) ? 0 : 1, $0.name) < (loaded.contains($1.name) ? 0 : 1, $1.name) })
-            }
-        }.resume()
-    }
-
-    /// Picks a model when none is set (or the saved one is gone): a loaded one if possible.
-    func autoSelect(_ done: @escaping () -> Void) {
-        list { models in
-            let names = (models ?? []).map(\.name)
-            if !names.contains(Settings.mlxModel), let pick = names.first(where: { self.loaded.contains($0) }) ?? names.first {
-                Settings.mlxModel = pick
-            }
-            done()
-        }
-    }
-
-    func isActive(_ installed: String) -> Bool { installed == Settings.mlxModel }
-
-    private func load(_ id: String) {
-        guard let u = url("/v1/load-model") else { return }
-        var r = URLRequest(url: u)
-        r.httpMethod = "POST"
-        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.httpBody = try? JSONSerialization.data(withJSONObject: ["model": id])
-        r.timeoutInterval = 600
-        URLSession.shared.dataTask(with: r) { _, _, _ in }.resume()
-    }
-
-    func download(_ id: String, progress: @escaping (String, Double?) -> Void, done: @escaping (String?) -> Void) {
-        done("Add models from the MLX-Serve app.")
-    }
-    func cancelDownload() {}
-    func delete(_ name: String, _ done: @escaping (Bool) -> Void) { done(false) }
-}
-
-/// Completion through a chat endpoint: MLX-Serve's OpenAI-style one or Ollama's /api/chat. Instruct models
-/// degenerate on raw continuation ("la la la…"), but follow a short "continue this text" instruction well.
 enum ChatCompletion {
     /// Chosen by scoring variants on a 22-case set (English/Spanish, mail, chat, lists, half-typed words, sign-offs,
     /// replies with screen context, invented-number traps) against gemma-4-E4B: this one plus the examples below
@@ -154,33 +44,6 @@ enum ChatCompletion {
         let shown = text.last.map { ".!?…".contains($0) } == true ? text + " " : text
         m.append(["role": "user", "content": context + shown + "‸"])
         return m
-    }
-
-    /// Set when Ollama refuses the `think` switch (older versions or models without thinking); later requests leave it out.
-    static var ollamaRejectsThink = false
-
-    static func request(context: String, text: String, maxTokens: Int) -> URLRequest? {
-        let ollama = Settings.backend == "ollama"
-        let model = Settings.batteryModelNow ?? (ollama ? Settings.model : Settings.mlxModel)
-        let endpoint = ollama ? Settings.endpoint + "/api/chat" : Settings.mlxEndpoint + "/v1/chat/completions"
-        guard let u = URL(string: endpoint), !model.isEmpty else { return nil }
-        var r = URLRequest(url: u)
-        r.httpMethod = "POST"
-        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body: [String: Any] = ["model": model, "messages": messages(context: context, text: text), "stream": false]
-        if ollama {
-            body["keep_alive"] = "30m"
-            body["options"] = ["num_predict": maxTokens, "temperature": 0.2, "top_p": 0.9, "stop": ["\n"]]
-            if !ollamaRejectsThink { body["think"] = false }
-        } else {
-            body["max_tokens"] = maxTokens
-            body["temperature"] = 0.2
-            body["top_p"] = 0.9
-            body["stop"] = ["\n"]
-            body["chat_template_kwargs"] = ["enable_thinking": false]
-        }
-        r.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        return r
     }
 
     /// A chat model's reply turned into the suggestion: re-joined to the text, then the checks for made-up figures,
@@ -371,19 +234,6 @@ enum ChatCompletion {
         guard let textLang, textLang != sugLang.rawValue else { return suggestion }
         let finish = String(suggestion.prefix { $0.isLetter })   // the part that completes a half-typed word
         return prefix.last?.isLetter == true && !suggestion.hasPrefix(" ") ? finish : ""
-    }
-
-    /// The reply text, and whether it was cut off by the token limit.
-    static func parse(_ data: Data) -> (text: String, cut: Bool)? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        if let choice = (obj["choices"] as? [[String: Any]])?.first,           // OpenAI style (MLX-Serve)
-           let msg = (choice["message"] as? [String: Any])?["content"] as? String {
-            return (msg, choice["finish_reason"] as? String == "length")
-        }
-        if let msg = (obj["message"] as? [String: Any])?["content"] as? String {  // Ollama
-            return (msg, obj["done_reason"] as? String == "length")
-        }
-        return nil
     }
 
     /// Chat models reply as a separate message, so they drop the joining space, sometimes echo the end of

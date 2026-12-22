@@ -5,7 +5,7 @@ A macOS menu-bar app that suggests how to finish your sentence in **any app**, u
 <p align="center"><img src="docs/suggestion.png" width="720" alt="A suggestion as faded text at the cursor in TextEdit, with the alternative-words list below it and the accessory button in the corner"></p>
 
 - Ghost-text suggestion at the caret · each **Tab** accepts one word · **⌥Tab** accepts it all · **Esc** dismisses
-- Models: MLX-Serve (default when installed; uses any chat model it has, nothing downloaded), a built-in [llama.cpp](https://github.com/ggml-org/llama.cpp) engine (Metal, download / import GGUF in-app), or Ollama
+- Models run inside LocalType on the Apple Neural Engine through LiteRT-LM. Download Gemma 4 E2B or import a Core AI `.litertlm` model from **Models…**.
 - Screen context: reads the window you're typing in (ScreenCaptureKit + on-device Vision OCR) so replies fit the conversation. Only the column of the field you're in counts (not a chat list or sidebar beside it), and after a click, another tab or chat, or a sent message it reads the window again before suggesting
 - Emoji: `:fire` → 🔥, `:thumbs_up:`, a lone ` :` for your most-used, emoticons (`:-)` → 🙂, `<3` → ❤️), preferred skin tone and gender (↓/↑ for other matches)
 - Inline ghost text in the field's own font (read via Accessibility), or a bubble; typo fixes strike through the typo
@@ -29,25 +29,26 @@ Get `LocalType-<version>.zip` from [Releases](https://github.com/ramirobuisan/lo
 
 ## Build
 
-Requires macOS 14+, Apple Silicon, Swift 5.9+ (Command Line Tools are enough).
+Requires an Apple silicon Mac with macOS 27+, the Xcode 27 toolchain, and `uv` to fetch the pinned runtime libraries at build time.
 
 ```bash
-./scripts/fetch-llama.sh   # downloads the prebuilt llama.cpp framework into Vendor/
 ./build.sh                 # builds and signs LocalType.app (ad-hoc; use SIGN_ID="My Cert" ./build.sh to sign with your own certificate)
 open LocalType.app
 ```
 
-On first launch a setup window walks through **Accessibility** permission (required), the model, and the optional extras (screen context needs **Screen Recording**). With MLX-Serve running, LocalType picks a loaded chat model automatically; pick a small one for speed. Measured on an M5 Max: `mlx-community/gemma-4-e4b-it-4bit` (5.2 GB) answers in ~30–130 ms (recommended: best phrasing, uses your name from the style instructions), `mlx-community/Qwen3.5-4B-MLX-4bit` (3.1 GB) is as fast but rougher, a dense 31B model takes ~1–1.5 s. Add one with `mlx-serve pull <id>` and `curl -X POST http://127.0.0.1:11234/v1/models/rescan`. Without it, open *Models…* and download a GGUF (e.g. Qwen2.5 3B).
+On first launch, grant **Accessibility** permission and open **Models…** to download a model. Choose [Gemma 4 E2B Skyfall](https://huggingface.co/KamilPyc/gemma-4-E2B-skyfall-coreai) or the stock [Gemma 4 E2B Instruct Core AI model](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm). Each is about 3.2 GB. LocalType starts preparing the selected model as soon as the app opens. Core AI compiles it on first use and caches the result locally. Import an existing Core AI `.litertlm` file with **Import Model…**. LocalType uses Core AI for text generation and reports failures to load or prepare the model.
+
+Screen context is optional and requires **Screen Recording**. The app feeds recognized text to the model. The build bundles the LiteRT-LM and Apple Core AI dispatch libraries. Model weights are stored separately so updates can reuse them.
 
 Releasing: `scripts/release.sh <version> <notes.md>` bumps the version, builds an ad-hoc-signed app, checks it contains nothing from your Mac, and publishes the zip with its SHA-256 (the app's built-in updater verifies downloads against it). `scripts/make-icon.swift` regenerates the app icon.
 
-Self-tests: `--selftest model.gguf "text"` (built-in engine), `--selftest-mlx "text"` (MLX-Serve), `--selftest-emoji ":fir"`, `--selftest-screen <pid>`, `--selftest-screen-layout` (which screen text a reply box gets, on a mock chat window), `--selftest-field <bundle ID>` (reads an app's focused field, with its screen text), `--selftest-labs`, `--selftest-update`, and `LOCALTYPE_SUPPORT_DIR=/tmp/x --selftest-sync` (two simulated Macs in a scratch folder).
+Self-tests: `--selftest model.litertlm "text"` (bundled Neural Engine runtime), `--selftest-emoji ":fir"`, `--selftest-screen <pid>`, `--selftest-screen-layout` (which screen text a reply box gets, on a mock chat window), `--selftest-field <bundle ID>` (reads an app's focused field, with its screen text), `--selftest-labs`, `--selftest-update`, and `LOCALTYPE_SUPPORT_DIR=/tmp/x --selftest-sync` (two simulated Macs in a scratch folder).
 
-Headless engine check: `LocalType.app/Contents/MacOS/LocalType --selftest model.gguf "Some text to continue"`
+Headless engine check: `LocalType.app/Contents/MacOS/LocalType --selftest model.litertlm "Some text to continue"`
 
 ## How it works
 
-An event tap watches keystrokes; after a short pause the Accessibility API reads the text before the caret, the model continues it, and a click-through panel shows the result at the caret. Tab is swallowed only while a suggestion is visible. Accepted text is typed back with synthetic key events. Instruct models are asked to continue the text at a ‸ cursor marker (raw continuation makes them degenerate): through the chat endpoint with MLX-Serve and Ollama, and through the model's own chat template in the built-in engine (models without one get the text to continue). The prompt carries the app and website, and for a half-typed word the dictionary's likely words. The reply is re-joined to the text (spacing, mid-word, echoes) and checked for made-up figures, a switch of language, placeholders, run-on sentences, repeats and replies addressed to the user.
+After a brief typing pause, LocalType reads the text before the caret and shows the first complete word when available. It then extends the suggestion as the Neural Engine finishes generating. If you type again, LocalType cancels the outdated request. Tab is swallowed only while a suggestion is visible. Accepted text is typed back with synthetic key events. The app passes a text completion prompt with a ‸ cursor marker to Gemma's chat template through the bundled LiteRT-LM C API. The prompt carries the app and website, and for a half-typed word the dictionary's likely words. The reply is re-joined to the text (spacing, mid-word, echoes) and checked for made-up figures, a switch of language, placeholders, run-on sentences, repeats and replies addressed to the user.
 
 ## Limits
 
@@ -55,4 +56,4 @@ Apps that don't expose caret bounds via Accessibility (some Electron apps, termi
 
 ## License
 
-MIT. llama.cpp is MIT-licensed; downloaded models carry their own licenses.
+MIT. LiteRT-LM and the Core AI dispatch library are Apache 2.0. The in-process integration follows the approach documented by [Skyfall](https://github.com/PycKamil/skyfall). Downloaded models carry their own licenses.

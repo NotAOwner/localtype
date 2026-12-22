@@ -1,80 +1,198 @@
+import CryptoKit
+import Darwin
 import Foundation
 
-/// What the Models window needs from a model source (built-in GGUF library or Ollama).
-protocol ModelStore: AnyObject {
-    var catalog: [(id: String, note: String)] { get }
-    var placeholder: String { get }
-    var canImport: Bool { get }
-    var canDownload: Bool { get }
-    var canDelete: Bool { get }
-    var isBusy: Bool { get }
-    var activeName: String { get set }
-    func prepare(_ done: @escaping (String?) -> Void)          // nil = ready, else message
-    func list(_ done: @escaping ([InstalledModel]?) -> Void)
-    func isActive(_ installed: String) -> Bool
-    func download(_ id: String, progress: @escaping (String, Double?) -> Void, done: @escaping (String?) -> Void)
-    func cancelDownload()
-    func delete(_ name: String, _ done: @escaping (Bool) -> Void)
+extension Notification.Name {
+    static let localModelChanged = Notification.Name("LocalTypeLocalModelChanged")
 }
 
-final class EmbeddedStore: ModelStore {
-    static let shared = EmbeddedStore()
-    var catalog: [(id: String, note: String)] { GGUFStore.catalog.map { ($0.file, $0.note) } }
-    let placeholder = "Pick a model, or paste an https://…/model.gguf URL"
-    let canImport = true
-    let canDownload = true
-    let canDelete = true
-    var isBusy: Bool { GGUFStore.shared.isBusy }
-    var activeName: String {
-        get { Settings.embeddedModel }
-        set { Settings.embeddedModel = newValue; if let p = GGUFStore.activePath { LlamaEngine.shared.preload(path: p) } }
-    }
-    func prepare(_ done: @escaping (String?) -> Void) { done(nil) }
-    func list(_ done: @escaping ([InstalledModel]?) -> Void) { done(GGUFStore.shared.list()) }
-    func isActive(_ installed: String) -> Bool { installed == Settings.embeddedModel }
-    func download(_ id: String, progress: @escaping (String, Double?) -> Void, done: @escaping (String?) -> Void) {
-        GGUFStore.shared.download(id, progress: progress, done: done)
-    }
-    func cancelDownload() { GGUFStore.shared.cancelDownload() }
-    func delete(_ name: String, _ done: @escaping (Bool) -> Void) {
-        let ok = GGUFStore.shared.delete(name)
-        if ok, name == Settings.embeddedModel { Settings.embeddedModel = "" }
-        done(ok)
-    }
+struct InstalledModel {
+    let name: String
+    let size: Int64
 }
 
-final class OllamaStore: ModelStore {
-    static let shared = OllamaStore()
-    var catalog: [(id: String, note: String)] { ModelManager.recommended.map { ($0.name, $0.note) } }
-    let placeholder = "Pick or type a model, e.g. qwen2.5:3b"
-    let canImport = false
-    let canDownload = true
-    let canDelete = true
-    var isBusy: Bool { ModelManager.shared.pulling != nil }
-    var activeName: String {
-        get { Settings.model }
-        set { Settings.model = newValue }
+/// Downloads and imports Core AI models into LocalType's own application support directory.
+final class ModelStore: NSObject, URLSessionDownloadDelegate {
+    static let shared = ModelStore()
+
+    struct Entry {
+        let file: String
+        let title: String
+        let url: URL
+        let sha256: String
     }
-    func prepare(_ done: @escaping (String?) -> Void) {
-        ModelManager.shared.ensureServer { up in
-            done(up ? nil : (ModelManager.ollamaBinary == nil
-                ? "Ollama isn't installed. Install it with: brew install ollama"
-                : "Couldn't start Ollama at \(Settings.endpoint)"))
+
+    static let catalog = [
+        Entry(file: "gemma-4-E2B-skyfall_coreai_4k.litertlm", title: "Gemma 4 E2B Skyfall · 3.2 GB",
+              url: URL(string: "https://huggingface.co/KamilPyc/gemma-4-E2B-skyfall-coreai/resolve/3b011f7cc4efee7ea2b7d17cc629ec04f8060104/gemma-4-E2B-skyfall_coreai_4k.litertlm")!,
+              sha256: "205e18aeb786ebbc435af080a42545948f90e974969baae90482993c3fc57278"),
+        Entry(file: "gemma-4-E2B-it_coreai_4k.litertlm", title: "Gemma 4 E2B Instruct · 3.2 GB",
+              url: URL(string: "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/b195f9cce7ee203dba06292ca739576276371861/gemma-4-E2B-it_coreai_4k.litertlm")!,
+              sha256: "b2fd0e7f8e1c13ff99b4046b1d6184595e8ad607c71ad8dba1b46f08c858293e"),
+    ]
+
+    static var directory: URL {
+        let dir = AppPaths.support.appendingPathComponent("Models", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func url(for name: String) -> URL? {
+        guard name.lowercased().hasSuffix(".litertlm"), !name.contains("/") else { return nil }
+        return directory.appendingPathComponent(name)
+    }
+
+    static func installedURL(for name: String) -> URL? {
+        guard let url = url(for: name), FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
+    static var inferenceURL: URL? {
+        Settings.batteryModelNow.flatMap(installedURL) ?? installedURL(for: Settings.coreAIModel)
+    }
+
+    var activeName: String {
+        get { Settings.coreAIModel }
+        set {
+            guard newValue != activeName else { return }
+            CoreAIEngine.shared.unload()
+            Settings.coreAIModel = newValue
+            NotificationCenter.default.post(name: .localModelChanged, object: nil)
         }
     }
-    func list(_ done: @escaping ([InstalledModel]?) -> Void) { ModelManager.shared.list(done) }
-    func isActive(_ installed: String) -> Bool { ModelManager.matches(installed, Settings.model) }
-    func download(_ id: String, progress: @escaping (String, Double?) -> Void, done: @escaping (String?) -> Void) {
-        ModelManager.shared.pull(id, progress: progress, done: done)
-    }
-    func cancelDownload() { ModelManager.shared.cancelPull() }
-    func delete(_ name: String, _ done: @escaping (Bool) -> Void) { ModelManager.shared.delete(name, done) }
-}
 
-func currentStore() -> ModelStore {
-    switch Settings.backend {
-    case "embedded": return EmbeddedStore.shared
-    case "mlxserve": return MLXServeStore.shared
-    default: return OllamaStore.shared
+    func list() -> [InstalledModel] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: Self.directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return files.filter { $0.pathExtension.lowercased() == "litertlm" }.map {
+            InstalledModel(name: $0.lastPathComponent,
+                           size: Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))
+        }.sorted { $0.name < $1.name }
+    }
+
+    func delete(_ file: String) throws {
+        guard let url = Self.installedURL(for: file) else { return }
+        try FileManager.default.removeItem(at: url)
+        CoreAIEngine.shared.unload()
+        if activeName == file { activeName = "" }
+        if Settings.batteryModel == file { Settings.batteryModel = "" }
+    }
+
+    private static func verify(_ url: URL, entry: Entry?) -> String? {
+        do {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            guard try file.read(upToCount: 8) == Data("LITERTLM".utf8) else {
+                return "This isn’t a LiteRT-LM model."
+            }
+            if let entry {
+                try file.seek(toOffset: 0)
+                var hash = SHA256()
+                while let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty { hash.update(data: data) }
+                let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+                guard actual == entry.sha256 else { return "The model checksum didn’t match. Download it again." }
+            }
+            try CoreAIEngine.shared.validateModel(url)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Imports keep their source. A downloaded temporary file can move straight to staging.
+    /// Stage beside the destination so the final rename is atomic even for imports from other volumes.
+    static func install(_ source: URL, at destination: URL, moving: Bool = false, validate: (URL) -> String?) -> String? {
+        let fm = FileManager.default
+        let source = source.resolvingSymlinksInPath()
+        var src = stat(), dest = stat()
+        guard stat(source.path, &src) == 0, src.st_mode & S_IFMT == S_IFREG else { return "Couldn’t read the model file." }
+        if stat(destination.path, &dest) == 0, src.st_dev == dest.st_dev, src.st_ino == dest.st_ino { return nil }
+
+        let directory = destination.deletingLastPathComponent()
+        let staged = directory.appendingPathComponent(".\(UUID().uuidString).staging")
+        defer { try? fm.removeItem(at: staged) }
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            if moving { try fm.moveItem(at: source, to: staged) }
+            else { try fm.copyItem(at: source, to: staged) }
+            if let problem = validate(staged) { return problem }
+            guard rename(staged.path, destination.path) == 0 else { return String(cString: strerror(errno)) }
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    func importFile(_ source: URL) -> String? {
+        let name = source.lastPathComponent
+        guard let dest = Self.url(for: name) else { return "Choose a Core AI .litertlm model." }
+        let entry = Self.catalog.first { $0.file == name }
+        let problem = Self.install(source, at: dest) { Self.verify($0, entry: entry) }
+        if problem == nil { CoreAIEngine.shared.unload() }
+        return problem
+    }
+
+    private lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+    private var task: URLSessionDownloadTask?
+    private var installing = false
+    private var entry: Entry?
+    private var onProgress: ((String, Double?) -> Void)?
+    private var onDone: ((String?) -> Void)?
+    var isInstalling: Bool { installing }
+    var isBusy: Bool { task != nil || installing }
+
+    func download(_ entry: Entry, progress: @escaping (String, Double?) -> Void, done: @escaping (String?) -> Void) {
+        guard !isBusy else { return done("A model is already downloading or installing.") }
+        self.entry = entry
+        onProgress = progress
+        onDone = done
+        task = session.downloadTask(with: entry.url)
+        task?.resume()
+    }
+
+    func cancelDownload() { task?.cancel() }
+
+    private func finish(_ error: String?) {
+        let done = onDone
+        task = nil
+        installing = false
+        entry = nil
+        onProgress = nil
+        onDone = nil
+        done?(error)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData written: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite total: Int64) {
+        guard downloadTask === task else { return }
+        let bytes = ByteCountFormatter.string(fromByteCount: totalBytesWritten, countStyle: .file)
+        onProgress?("Downloaded \(bytes)", total > 0 ? Double(totalBytesWritten) / Double(total) : nil)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard downloadTask === task, let entry else { return }
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+            return finish("Model download returned HTTP \(http.statusCode).")
+        }
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.moveItem(at: location, to: temporary)
+        } catch {
+            return finish(error.localizedDescription)
+        }
+        task = nil
+        installing = true
+        onProgress?("Verifying model…", 1)
+        let dest = Self.directory.appendingPathComponent(entry.file)
+        DispatchQueue.global(qos: .utility).async {
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            let problem = Self.install(temporary, at: dest, moving: true) { Self.verify($0, entry: entry) }
+            DispatchQueue.main.async {
+                if problem == nil { CoreAIEngine.shared.unload() }
+                self.finish(problem)
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard task === self.task, let error = error as NSError? else { return }
+        finish(error.code == NSURLErrorCancelled ? "Download cancelled." : error.localizedDescription)
     }
 }

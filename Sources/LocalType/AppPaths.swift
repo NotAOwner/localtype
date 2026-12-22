@@ -11,8 +11,8 @@ enum AppPaths {
         return dir
     }()
 
-    /// Moves only files this app created (history.json, Models/*.gguf) out of the pre-rename folder,
-    /// and copies preferences from the pre-rename defaults domain. Safe to call on every launch.
+    /// Moves history out of the pre-rename folder and copies old preferences.
+    /// Safe to call on every launch.
     static func migrateLegacyData() {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -22,17 +22,6 @@ enum AppPaths {
             let newHistory = support.appendingPathComponent("history.json")
             if fm.fileExists(atPath: oldHistory.path), !fm.fileExists(atPath: newHistory.path) {
                 try? fm.moveItem(at: oldHistory, to: newHistory)
-            }
-            let oldModels = old.appendingPathComponent("Models", isDirectory: true)
-            let newModels = support.appendingPathComponent("Models", isDirectory: true)
-            try? fm.createDirectory(at: newModels, withIntermediateDirectories: true)
-            for f in (try? fm.contentsOfDirectory(at: oldModels, includingPropertiesForKeys: nil)) ?? []
-            where f.pathExtension.lowercased() == "gguf" {
-                let dest = newModels.appendingPathComponent(f.lastPathComponent)
-                if !fm.fileExists(atPath: dest.path) { try? fm.moveItem(at: f, to: dest) }
-            }
-            for dir in [oldModels, old] where ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? ["x"]).isEmpty {
-                try? fm.removeItem(at: dir)
             }
         }
 

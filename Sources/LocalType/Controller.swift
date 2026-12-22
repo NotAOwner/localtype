@@ -17,9 +17,7 @@ final class Controller {
     private var fixDelete: Int?
     /// Set while an emoji suggestion is showing: matches, the selected one, and how many characters ":query" spans.
     private var emoji: (items: [Emoji.Item], index: Int, delete: Int, caret: NSRect)?
-    private var lastError: Bool = false
     /// A suggestion failed (the problem), or works again after failing (nil).
-    var onStatus: ((String?) -> Void)?
 
     // MARK: Event tap
 
@@ -260,28 +258,36 @@ final class Controller {
     }
 
     private func suggest(_ ctx: FieldContext, screen: String?, generation gen: Int) {
-        llm.complete(prefix: ctx.prefix, appName: ctx.place, screen: screen) { [weak self] raw in
-            DispatchQueue.main.async {
-                guard let self, gen == self.generation else { return }
-                guard let raw else {
-                    if Settings.backend != "embedded", !self.lastError {
-                        self.lastError = true
-                        self.onStatus?(Settings.backend == "mlxserve" ? "MLX-Serve unreachable" : "Ollama unreachable")
-                    }
-                    return
-                }
-                if self.lastError { self.lastError = false; self.onStatus?(nil) }
-                var text = Controller.clean(raw, prefix: ctx.prefix)
-                if Settings.currentWordOnly { text = Controller.restOfWord(text, after: ctx.prefix) }
-                guard !text.isEmpty else { return }
-                // Caret may have moved while we waited.
-                guard let now = AX.readContext(), now.prefix == ctx.prefix else { return }
-                self.suggestion = text
-                if Settings.alternativesMode == 1 { self.scheduleAlternatives(for: text) }
-                Settings.shown += 1
-                self.overlay.fieldStyle = now.style
-                self.overlay.show(text, at: now.caretRect)
+        var displayed = false
+        var finished = false
+        func show(_ raw: String?, final: Bool) {
+            guard gen == generation, !finished else { return }
+            finished = final
+            var text = raw.map { Controller.clean($0, prefix: ctx.prefix) } ?? ""
+            if Settings.currentWordOnly { text = Controller.restOfWord(text, after: ctx.prefix) }
+            guard !text.isEmpty, Settings.enabled, let now = AX.readContext(),
+                  now.pid == ctx.pid, now.domain == ctx.domain, now.caretIndex == ctx.caretIndex,
+                  now.prefix == ctx.prefix, CFEqual(now.element, ctx.element),
+                  isAllowed(now.bundleID, domain: now.domain) else {
+                if final && displayed { dismiss() }
+                return
             }
+            if suggestion != text {
+                suggestion = text
+                overlay.fieldStyle = now.style
+                overlay.show(text, at: now.caretRect)
+            }
+            if !displayed {
+                displayed = true
+                Settings.shown += 1
+            }
+            if final && Settings.alternativesMode == 1 { scheduleAlternatives(for: text) }
+        }
+        let preview: ((String) -> Void)? = Settings.currentWordOnly ? nil : { text in
+            DispatchQueue.main.async { show(text, final: false) }
+        }
+        llm.complete(prefix: ctx.prefix, appName: ctx.place, screen: screen, preview: preview) { raw in
+            DispatchQueue.main.async { show(raw, final: true) }
         }
     }
 
@@ -342,7 +348,7 @@ final class Controller {
     }
 
     private func showAlternatives() {
-        guard LLM.supportsLists, let current = suggestion, emoji == nil, fixDelete == nil, let ctx = AX.readContext() else { return }
+        guard let current = suggestion, emoji == nil, fixDelete == nil, let ctx = AX.readContext() else { return }
         let system = Controller.alternativesPrompt
         let user = "[Writing in \(ctx.place ?? "an app")]\n\n" + ctx.prefix + "‸"
         choiceKind = .alternatives
@@ -367,7 +373,7 @@ final class Controller {
     }
 
     private func showSynonyms() {
-        guard Settings.synonymsMode != 0, LLM.supportsLists, let sel = AX.readSelection() else { return }
+        guard Settings.synonymsMode != 0, let sel = AX.readSelection() else { return }
         var pid: pid_t = 0
         AXUIElementGetPid(sel.element, &pid)
         guard isAllowed(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, domain: AX.webDomain(of: sel.element)) else { return }
