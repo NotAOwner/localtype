@@ -1,7 +1,16 @@
 #!/bin/bash
-# Builds LocalType.app (menu-bar only, ad-hoc signed).
+# Builds and signs LocalType.app.
 set -e
 cd "$(dirname "$0")"
+identity="${SIGN_ID:--}"
+signing=(--force --sign "$identity")
+if [[ "${LOCALTYPE_DISTRIBUTION_SIGNING:-0}" == 1 ]]; then
+  if [[ "$identity" == - ]]; then
+    echo "Set SIGN_ID to a Developer ID Application identity for distribution." >&2
+    exit 1
+  fi
+  signing+=(--options runtime --timestamp)
+fi
 ./scripts/fetch-coreai.sh
 swift build -c release
 APP="${LOCALTYPE_APP_PATH:-LocalType.app}"
@@ -37,6 +46,8 @@ cat > "$APP/Contents/Info.plist" <<PL
 PL
 # Drop debug symbols (they list build paths) before signing.
 strip -S -x "$APP/Contents/MacOS/LocalType"
-# SIGN_ID: name of a code-signing certificate (keeps the Accessibility grant across rebuilds); "-" = ad-hoc
-codesign --force --deep --sign "${SIGN_ID:--}" "$APP"
+for library in "$APP/Contents/Frameworks/"*.dylib; do
+  codesign "${signing[@]}" "$library"
+done
+codesign "${signing[@]}" "$APP"
 echo "Built $APP"

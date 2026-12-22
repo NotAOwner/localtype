@@ -25,7 +25,7 @@ A macOS menu-bar app that suggests how to finish your sentence in **any app**, u
 
 ## Download
 
-Get `LocalType-<version>.zip` from [Releases](https://github.com/ramirobuisan/localtype/releases), unzip it and move LocalType.app to Applications. The app isn't notarized, so the first time macOS blocks it: open System Settings → Privacy & Security and click "Open Anyway". The setup window then walks you through permissions and the model.
+Get `LocalType-<version>.zip` from [Releases](https://github.com/ramirobuisan/localtype/releases), unzip it and move LocalType.app to Applications. The setup window walks you through permissions and the model. If macOS blocks an older ad hoc build, open System Settings → Privacy & Security and click "Open Anyway".
 
 ## Build
 
@@ -40,7 +40,9 @@ On first launch, grant **Accessibility** permission and open **Models…** to do
 
 Screen context is optional and requires **Screen Recording**. The app feeds recognized text to the model. The build bundles the LiteRT-LM and Apple Core AI dispatch libraries. Model weights are stored separately so updates can reuse them.
 
-Releasing: `scripts/release.sh <version> <notes.md>` bumps the version, builds an ad-hoc-signed app, checks it contains nothing from your Mac, and publishes the zip with its SHA-256 (the app's built-in updater verifies downloads against it). `scripts/make-icon.swift` regenerates the app icon.
+To publish a release, run `SIGN_ID="Developer ID Application: …" NOTARY_PROFILE=localtype scripts/release.sh <version> <notes.md>` with the publisher’s Developer ID Application certificate and a `notarytool` Keychain profile. The script signs and notarizes the app and publishes the ZIP with a SHA-256 checksum for the updater. Use the same Apple Developer team for subsequent releases so macOS can keep Accessibility and Screen Recording grants. macOS may ask users of an ad hoc build to grant them again when moving to the first Developer ID release.
+
+`scripts/make-icon.swift` regenerates the app icon.
 
 Self-tests: `--selftest model.litertlm "text"` (bundled Neural Engine runtime), `--selftest-emoji ":fir"`, `--selftest-screen <pid>`, `--selftest-screen-layout` (which screen text a reply box gets, on a mock chat window), `--selftest-field <bundle ID>` (reads an app's focused field, with its screen text), `--selftest-labs`, `--selftest-update`, and `LOCALTYPE_SUPPORT_DIR=/tmp/x --selftest-sync` (two simulated Macs in a scratch folder).
 

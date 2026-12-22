@@ -101,7 +101,10 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
     private func fill() {
         guard let r = release else { return }
         heading.stringValue = "LocalType \(r.version) is available"
-        subheading.stringValue = "You have \(Updates.current). The update installs in place and LocalType reopens by itself; your settings and permissions stay."
+        let permissions = Updater.runningAppHasSigningCertificate
+            ? "LocalType checks that the update uses your existing signing identity."
+            : "macOS may ask you to grant Accessibility or Screen Recording again after updating this ad hoc build."
+        subheading.stringValue = "You have \(Updates.current). Your settings and models carry over. \(permissions)"
         // Release notes as rendered Markdown (bold, code, links), keeping their line structure; headings become
         // bold lines and list dashes become bullets.
         let text = r.notes.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n").map { line -> String in

@@ -10,6 +10,7 @@ final class Overlay {
     private let keycap = NSView()
     private let hint = NSTextField(labelWithString: "")
     private let strike = NSView()
+    private static let textMetrics = NSLayoutManager()
 
     /// Font and color of the field the suggestion belongs to (set before each show).
     var fieldStyle: TextStyle?
@@ -151,11 +152,33 @@ final class Overlay {
         let length = labelOffset + labelWidth
         var width = length + gap + keyWidth + pad
         let keyHeight = hint.frame.height + 2
-        let h = max(label.frame.height, caret.height, hintText == nil ? 0 : keyHeight) + (useBubble ? 6 : 0)
+        let labelHeight = label.frame.height
+        let h: CGFloat
+        let bottom: CGFloat
+        let labelY: CGFloat
+        let keyY: CGFloat
+        if useBubble {
+            h = max(labelHeight, caret.height, hintText == nil ? 0 : keyHeight) + 6
+            bottom = caret.minY - h - 4
+            labelY = (h - labelHeight) / 2
+            keyY = (h - keyHeight) / 2
+        } else {
+            // Accessibility reports the line's bottom. Its baseline is one font descent above it,
+            // even when paragraph spacing gives the line a taller rectangle.
+            let f = font(caret)
+            let descent = Self.textMetrics.defaultLineHeight(for: f) - Self.textMetrics.defaultBaselineOffset(for: f)
+            let labelBottom = caret.minY + descent - label.lastBaselineOffsetFromBottom
+            let keyBottom = caret.midY - keyHeight / 2
+            bottom = min(caret.minY, labelBottom, hintText == nil ? caret.minY : keyBottom)
+            let top = max(caret.maxY, labelBottom + labelHeight, hintText == nil ? caret.maxY : keyBottom + keyHeight)
+            h = top - bottom
+            labelY = labelBottom - bottom
+            keyY = keyBottom - bottom
+        }
         label.lineBreakMode = useBubble ? .byTruncatingTail : .byClipping
-        label.frame = NSRect(x: labelOffset, y: (h - label.frame.height) / 2, width: labelWidth, height: label.frame.height)
-        hint.frame.origin = NSPoint(x: length + gap + keyPad, y: (h - hint.frame.height) / 2)
-        keycap.frame = NSRect(x: length + gap, y: (h - keyHeight) / 2, width: keyWidth, height: keyHeight)
+        label.frame = NSRect(x: labelOffset, y: labelY, width: labelWidth, height: labelHeight)
+        hint.frame.origin = NSPoint(x: length + gap + keyPad, y: keyY + 1)
+        keycap.frame = NSRect(x: length + gap, y: keyY, width: keyWidth, height: keyHeight)
         hint.isHidden = hintText == nil
         keycap.isHidden = hint.isHidden
         panel.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -171,15 +194,14 @@ final class Overlay {
         container.layer?.backgroundColor = solid ? backdrop?.cgColor : nil
         strike.isHidden = useBubble || typo == nil
         if let typo, !useBubble {
-            strike.frame = NSRect(x: 0, y: (h / 2).rounded(), width: typo.width, height: 1.5)
+            strike.frame = NSRect(x: 0, y: (typo.midY - bottom).rounded(), width: typo.width, height: 1.5)
         }
 
-        var origin = NSPoint(x: caret.maxX - lead, y: caret.midY - h / 2)
+        var origin = NSPoint(x: caret.maxX - lead, y: bottom)
         if solid, let frame, let end = coverUntilX, end > origin.x + width {
             width = max(width, min(end + 2, frame.maxX) - origin.x)
         }
         if useBubble {
-            origin.y = caret.minY - h - 4
             if let frame {
                 origin.x = max(frame.minX + margin, min(origin.x, frame.maxX - width - margin))
                 if origin.y < frame.minY + margin { origin.y = caret.maxY + 4 }

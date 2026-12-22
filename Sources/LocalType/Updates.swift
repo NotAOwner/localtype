@@ -83,12 +83,7 @@ enum Updates {
     }
 }
 
-/// Downloads, verifies and installs an update, then relaunches LocalType.
-///
-/// Safety: the zip must match the published SHA-256; the app inside must be LocalType (same bundle ID) at the
-/// expected version with a valid signature. Before installing, the new copy is re-signed with the certificate the
-/// running copy was signed with, when this Mac has it, so macOS keeps the Accessibility and Screen Recording
-/// permissions (they're tied to the signature). Copies signed ad hoc stay ad hoc.
+/// Downloads a verified release and installs it without changing a certificate-backed app identity.
 final class Updater: NSObject, URLSessionDownloadDelegate {
     enum Step { case downloading(Double?), verifying, installing, relaunching, failed(String) }
 
@@ -148,24 +143,22 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
 
         // 2. Unpack and check what's inside
         let unpacked = work.appendingPathComponent("unpacked")
-        guard run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]) == 0,
+        guard Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]) == 0,
               let app = (try? FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil))?
                 .first(where: { $0.pathExtension == "app" }),
               let info = Bundle(url: app)?.infoDictionary else { return fail("The download doesn't contain the app.") }
         guard info["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier else { return fail("The download isn't LocalType.") }
         guard info["CFBundleShortVersionString"] as? String == release.version else { return fail("The download has an unexpected version.") }
-        guard run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) == 0 else { return fail("The download's signature is invalid.") }
+        guard Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) == 0 else { return fail("The download's signature is invalid.") }
 
-        // 3. Sign it like the running copy, so macOS keeps this Mac's permissions.
-        step(.installing)
-        if let identity = Updater.runningSigningIdentity() {
-            if run("/usr/bin/codesign", ["--force", "--deep", "--sign", identity, app.path]) != 0 {
-                NSLog("LocalType update: re-signing with the current certificate failed; keeping the release signature")
-            }
+        let target = Bundle.main.bundleURL
+        do {
+            try Self.prepareSigningIdentity(of: app, replacing: target)
+        } catch {
+            return fail(error.localizedDescription)
         }
 
-        // 4. Replace this copy and relaunch.
-        let target = Bundle.main.bundleURL
+        step(.installing)
         do {
             _ = try FileManager.default.replaceItemAt(target, withItemAt: app, backupItemName: nil, options: [])
         } catch {
@@ -179,27 +172,80 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
 
     private var installedApp: URL?
 
-    /// SHA-1 of the certificate this copy is signed with, if it's a real certificate (not ad hoc) whose private key
-    /// is in this Mac's keychain; nil otherwise.
-    static func runningSigningIdentity() -> String? {
+    private struct SigningFailure: LocalizedError {
+        var errorDescription: String?
+    }
+
+    private static func staticCode(_ app: URL) throws -> SecStaticCode {
         var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess, let code else { return nil }
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else {
+            throw SigningFailure(errorDescription: "Couldn’t read the app’s code signature.")
+        }
+        return code
+    }
+
+    private static func signingInformation(_ code: SecStaticCode) throws -> [String: Any] {
         var info: CFDictionary?
-        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let dict = info as? [String: Any], let leaf = (dict[kSecCodeInfoCertificates as String] as? [SecCertificate])?.first
-        else { return nil }
-        let sha1 = Insecure.SHA1.hash(data: SecCertificateCopyData(leaf) as Data).map { String(format: "%02X", $0) }.joined()
-        // Only if this Mac can actually sign with it.
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(code, flags, &info) == errSecSuccess, let dict = info as? [String: Any] else {
+            throw SigningFailure(errorDescription: "Couldn’t identify the app’s signing certificate.")
+        }
+        return dict
+    }
+
+    private static func certificate(in info: [String: Any]) -> SecCertificate? {
+        (info[kSecCodeInfoCertificates as String] as? [SecCertificate])?.first
+    }
+
+    static var runningAppHasSigningCertificate: Bool {
+        guard let info = try? signingInformation(staticCode(Bundle.main.bundleURL)) else { return false }
+        return certificate(in: info) != nil
+    }
+
+    /// Keep a signed release intact if it satisfies the running app’s designated requirement.
+    /// A locally signed app can also install an ad hoc release if its own signing key is available.
+    static func prepareSigningIdentity(of update: URL, replacing installed: URL) throws {
+        let current = try staticCode(installed)
+        let currentInfo = try signingInformation(current)
+        guard let leaf = certificate(in: currentInfo) else { return }  // Ad hoc privacy grants are specific to the installed build.
+        var designated: SecRequirement?
+        guard SecCodeCopyDesignatedRequirement(current, [], &designated) == errSecSuccess, let designated else {
+            throw SigningFailure(errorDescription: "Couldn’t verify the installed app’s signing identity.")
+        }
+
+        let candidate = try staticCode(update)
+        let flags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate))
+        if SecStaticCodeCheckValidity(candidate, flags, designated) == errSecSuccess { return }
+
+        guard let currentFlags = currentInfo[kSecCodeInfoFlags as String] as? UInt32,
+              !SecCodeSignatureFlags(rawValue: currentFlags).contains(.runtime),
+              certificate(in: try signingInformation(candidate)) == nil else {
+            throw SigningFailure(errorDescription: "The update needs a signature that matches your installed copy.")
+        }
+        let fingerprint = Insecure.SHA1.hash(data: SecCertificateCopyData(leaf) as Data)
+            .map { String(format: "%02X", $0) }.joined()
+        let identities = Process()
         let out = Pipe()
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-identity", "-v", "-p", "codesigning"]
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        p.waitUntilExit()
-        let list = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return list.uppercased().contains(sha1) ? sha1 : nil
+        identities.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        identities.arguments = ["find-identity", "-v", "-p", "codesigning"]
+        identities.standardOutput = out
+        identities.standardError = FileHandle.nullDevice
+        try identities.run()
+        let list = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        identities.waitUntilExit()
+        guard identities.terminationStatus == 0,
+              list.split(whereSeparator: \.isNewline).contains(where: {
+                  let words = $0.split(whereSeparator: \.isWhitespace)
+                  return words.count > 1 && words[1] == fingerprint
+              }) else {
+            throw SigningFailure(errorDescription: "The update needs a signature that matches your installed copy.")
+        }
+
+        // Re-sign only the staged copy. Verify it against the original identity before replacing the app.
+        guard run("/usr/bin/codesign", ["--force", "--deep", "--sign", fingerprint, update.path]) == 0,
+              SecStaticCodeCheckValidity(try staticCode(update), flags, designated) == errSecSuccess else {
+            throw SigningFailure(errorDescription: "Couldn’t preserve the installed app’s signing identity.")
+        }
     }
 
     /// Waits for this process to exit, then opens the (new) app.
@@ -213,7 +259,7 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
     }
 
     @discardableResult
-    private func run(_ tool: String, _ args: [String]) -> Int32 {
+    private static func run(_ tool: String, _ args: [String]) -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tool)
         p.arguments = args
