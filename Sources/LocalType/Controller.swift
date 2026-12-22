@@ -272,10 +272,10 @@ final class Controller {
                 if final && displayed { dismiss() }
                 return
             }
-            if suggestion != text {
+            if suggestion != text || final {
                 suggestion = text
                 overlay.fieldStyle = now.style
-                overlay.show(text, at: now.caretRect)
+                overlay.show(text, at: now.caretRect, provisional: !final)
             }
             if !displayed {
                 displayed = true

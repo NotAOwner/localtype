@@ -37,11 +37,12 @@ final class Divider: NSView {
 
 /// Settings → Appearance: what a suggestion looks like in the chosen style, on a sample sentence.
 final class SuggestionPreview: NSView {
-    var bubble = false { didSet { needsDisplay = true } }
-    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 36) }
+    var bubble = false {
+        didSet { invalidateIntrinsicContentSize(); needsDisplay = true }
+    }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: bubble ? 61 : 36) }
 
     override func draw(_ dirty: NSRect) {
-        // A text-field-like backdrop.
         let field = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
         NSColor.textBackgroundColor.setFill(); field.fill()
         NSColor.separatorColor.setStroke(); field.lineWidth = 0.5; field.stroke()
@@ -49,27 +50,45 @@ final class SuggestionPreview: NSView {
         let font = NSFont.systemFont(ofSize: 13)
         let typed = NSAttributedString(string: "Thanks for the update, I'll", attributes: [.font: font, .foregroundColor: NSColor.labelColor])
         let h = typed.size().height
-        let y = (bounds.height - h) / 2, x0: CGFloat = 10
+        let y = bubble ? bounds.height - h - 8 : (bounds.height - h) / 2
+        let x0: CGFloat = 10
         typed.draw(at: NSPoint(x: x0, y: y))
         let x = x0 + typed.size().width + 1
         NSColor.controlAccentColor.setFill()
         NSRect(x: x, y: y + 1, width: 1.5, height: h - 2).fill()
 
-        let hintAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10, weight: .semibold), .foregroundColor: NSColor.tertiaryLabelColor]
-        let hint = NSAttributedString(string: "⇥", attributes: hintAttrs)
+        let hint = (Settings.keyAcceptWord ?? Settings.keyAcceptAll).map {
+            NSAttributedString(string: $0.display, attributes: [
+                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ])
+        }
+        let ghost = NSAttributedString(string: bubble ? "send it over this afternoon." : " send it over this afternoon.", attributes: [
+            .font: font,
+            .foregroundColor: bubble ? NSColor.labelColor : NSColor.labelColor.withAlphaComponent(Overlay.ghostOpacity),
+        ])
+        let keyWidth = hint.map { $0.size().width + 8 } ?? 0
+        let keyGap: CGFloat = hint == nil ? 0 : 5
+        let ghostWidth = ghost.size().width
+        let textOrigin: NSPoint
         if bubble {
-            let g = NSAttributedString(string: "send it over this afternoon.", attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor])
-            let box = NSRect(x: x + 5, y: y - 3, width: g.size().width + hint.size().width + 18, height: h + 6)
-            let path = NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5)
-            (NSColor.windowBackgroundColor.blended(withFraction: 0.08, of: .labelColor) ?? .windowBackgroundColor).setFill(); path.fill()
+            let width = ghostWidth + keyGap + keyWidth + 14
+            let box = NSRect(x: max(x0, min(x, bounds.maxX - width - x0)), y: 7, width: width, height: h + 6)
+            let path = NSBezierPath(roundedRect: box, xRadius: 8, yRadius: 8)
+            NSColor.windowBackgroundColor.setFill(); path.fill()
             NSColor.separatorColor.setStroke(); path.lineWidth = 0.5; path.stroke()
-            g.draw(at: NSPoint(x: box.minX + 6, y: y))
-            hint.draw(at: NSPoint(x: box.minX + 6 + g.size().width + 6, y: y + (h - hint.size().height) / 2))
+            textOrigin = NSPoint(x: box.minX + 7, y: box.minY + 3)
         } else {
-            let g = NSAttributedString(string: " send it over this afternoon.",
-                                       attributes: [.font: font, .foregroundColor: NSColor.labelColor.withAlphaComponent(0.42)])
-            g.draw(at: NSPoint(x: x + 1, y: y))
-            hint.draw(at: NSPoint(x: x + 1 + g.size().width + 6, y: y + (h - hint.size().height) / 2))
+            textOrigin = NSPoint(x: x + 1, y: y)
+        }
+        ghost.draw(at: textOrigin)
+        if let hint {
+            let keyHeight = hint.size().height + 2
+            let key = NSRect(x: textOrigin.x + ghostWidth + keyGap, y: textOrigin.y + (h - keyHeight) / 2,
+                             width: keyWidth, height: keyHeight)
+            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            NSBezierPath(roundedRect: key, xRadius: 4, yRadius: 4).fill()
+            hint.draw(at: NSPoint(x: key.minX + 4, y: key.minY + 1))
         }
     }
 }

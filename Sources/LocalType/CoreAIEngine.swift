@@ -47,12 +47,14 @@ final class CoreAIEngine {
     }
 
     private func close() {
+        runtime?.resetPromptCache()
         if let engine { runtime?.deleteEngine(engine) }
         engine = nil
         loadedURL = nil
     }
 
-    func preload(_ url: URL, completion: @escaping (Error?) -> Void) {
+    func preload(_ url: URL, autocomplete: [[String: String]]? = nil, maxTokens: Int = 12,
+                 completion: @escaping (Error?) -> Void) {
         lock.lock()
         let previous = generations[.completion]
         lock.unlock()
@@ -64,7 +66,11 @@ final class CoreAIEngine {
                 let idle = self.generations[.completion] == previous
                 self.lock.unlock()
                 if !alreadyLoaded && idle {
-                    // Let Core AI initialize its first conversation and decoder while the app starts.
+                    if let autocomplete, Self.canCachePrompt(for: url),
+                       runtime.prepareAutocomplete(engine, messages: autocomplete, maxTokens: maxTokens) {
+                        return completion(nil)
+                    }
+                    // Warm other Core AI models without relying on a particular prompt template.
                     let messages = [["role": "user", "content": "Finish this sentence in a few words: Thank you for"]]
                     _ = try? runtime.generate(engine, messages: messages, maxTokens: 1, preview: nil) { start, _ in
                         try start()
@@ -78,6 +84,10 @@ final class CoreAIEngine {
         }
     }
 
+    private static func canCachePrompt(for url: URL) -> Bool {
+        ModelStore.catalog.contains { $0.file == url.lastPathComponent }
+    }
+
     func generate(url: URL, messages: [[String: String]], maxTokens: Int, request: Request,
                   preview: ((String) -> Void)? = nil, completion: @escaping (Result<String, Error>?) -> Void) {
         let generation = advance(request)
@@ -86,7 +96,9 @@ final class CoreAIEngine {
             let result = Result {
                 let (runtime, engine) = try self.load(url)
                 guard self.isCurrent(generation, for: request) else { return "" }
-                return try runtime.generate(engine, messages: messages, maxTokens: maxTokens, preview: preview) { start, cancel in
+                return try runtime.generate(engine, messages: messages, maxTokens: maxTokens,
+                                            usePromptCache: request == .completion && Self.canCachePrompt(for: url),
+                                            preview: preview) { start, cancel in
                     self.lock.lock()
                     defer { self.lock.unlock() }
                     guard self.generations[request] == generation else { return false }
@@ -136,6 +148,16 @@ final class CoreAIEngine {
         typealias SetHandle = @convention(c) (Handle, Handle) -> Int32
         typealias StreamCallback = @convention(c) (UnsafeMutableRawPointer?, Handle) -> Void
         typealias ChunkString = @convention(c) (Handle, UnsafeMutablePointer<CString>?) -> Int32
+        typealias Start = (() throws -> Void, @escaping () -> Void) throws -> Bool
+        private struct PromptCache {
+            let messages: [[String: String]]
+            let maxTokens: Int
+            let renderer: OpaquePointer
+            let session: OpaquePointer
+            let preface: String
+        }
+        private var cachedPrompt: PromptCache?
+        private var canCache = true
 
         private let library: UnsafeMutableRawPointer
         private let directory: URL
@@ -163,6 +185,20 @@ final class CoreAIEngine {
         private let makeOptions: Make
         private let deleteOptions: Destroy
         private let setOutputLimit: SetInt
+        private let renderPreface: ChunkString
+        private let renderMessage: @convention(c) (Handle, CString, UnsafeMutablePointer<CString>?) -> Int32
+        private let makeSessionConfig: Make
+        private let deleteSessionConfig: Destroy
+        private let applySessionTemplate: @convention(c) (Handle, Bool) -> Int32
+        private let setSessionOutput: SetInt
+        private let makeSession: @convention(c) (Handle, Handle, Out) -> Int32
+        private let deleteSession: Destroy
+        private let cloneSession: @convention(c) (Handle, Out) -> Int32
+        private let makeInput: @convention(c) (Int32, UnsafeRawPointer?, Int, Out) -> Int32
+        private let deleteInput: Destroy
+        private let prefillSession: @convention(c) (Handle, UnsafePointer<Handle>?, Int) -> Int32
+        private let decodeSession: @convention(c) (Handle, StreamCallback, UnsafeMutableRawPointer?) -> Int32
+        private let cancelSession: @convention(c) (Handle) -> Int32
         private let sendStream: @convention(c) (Handle, CString, CString, Handle, StreamCallback, UnsafeMutableRawPointer?) -> Int32
         private let cancelStream: @convention(c) (Handle) -> Int32
         private let chunkText: ChunkString
@@ -215,6 +251,20 @@ final class CoreAIEngine {
                 makeOptions = try bind("conversation_optional_args_create")
                 deleteOptions = try bind("conversation_optional_args_delete")
                 setOutputLimit = try bind("conversation_optional_args_set_max_output_tokens")
+                renderPreface = try bind("conversation_render_preface_to_string")
+                renderMessage = try bind("conversation_render_message_to_string")
+                makeSessionConfig = try bind("session_config_create")
+                deleteSessionConfig = try bind("session_config_delete")
+                applySessionTemplate = try bind("session_config_set_apply_prompt_template")
+                setSessionOutput = try bind("session_config_set_max_output_tokens")
+                makeSession = try bind("engine_create_session")
+                deleteSession = try bind("session_delete")
+                cloneSession = try bind("session_clone")
+                makeInput = try bind("input_data_create")
+                deleteInput = try bind("input_data_delete")
+                prefillSession = try bind("session_run_prefill")
+                decodeSession = try bind("session_run_decode_async")
+                cancelSession = try bind("session_cancel_process")
                 sendStream = try bind("conversation_send_message_stream")
                 cancelStream = try bind("conversation_cancel_process")
                 chunkText = try bind("stream_chunk_get_text")
@@ -279,59 +329,170 @@ final class CoreAIEngine {
             }
         }
 
-        func generate(_ engine: OpaquePointer, messages: [[String: String]], maxTokens: Int,
-                      preview: ((String) -> Void)?, start: (() throws -> Void, @escaping () -> Void) throws -> Bool,
-                      finished: () -> Void) throws -> String {
-            func json<T: Encodable>(_ value: T) throws -> String {
-                String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
-            }
-            let messages = messages.map(Message.init)
-            guard let user = messages.last else { return "" }
+        private func json<T: Encodable>(_ value: T) throws -> String {
+            String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        }
+
+        private func conversation(_ engine: OpaquePointer, messages: [[String: String]]) throws -> OpaquePointer {
+            let turns = messages.map(Message.init)
             let config = try make("Create conversation settings", makeConfig)
             defer { deleteConfig(config) }
             let thinking = try make("Create thinking settings", makeThinking)
             defer { deleteThinking(thinking) }
             try check(enableThinking(thinking, false), "Disable thinking")
             try check(setThinking(config, thinking), "Set thinking options")
-            if let system = messages.first, system.role == "system" {
+            if let system = turns.first, system.role == "system" {
                 try check(setSystem(config, try json(system.content)), "Set system instructions")
             }
-            let history = messages.dropLast().filter { $0.role != "system" }
+            let history = turns.filter { $0.role != "system" }
             if !history.isEmpty {
                 try check(setHistory(config, try json(history)), "Set conversation examples")
             }
-            let conversation = try make("Create conversation") { makeConversation(engine, config, $0) }
-            let stream = Stream(runtime: self, preview: preview)
-            let context = Unmanaged.passRetained(stream)
-            defer {
-                finished()
-                deleteConversation(conversation)
-                context.release()
+            return try make("Create conversation") { makeConversation(engine, config, $0) }
+        }
+
+        func resetPromptCache() {
+            discardPrompt()
+            canCache = true
+        }
+
+        private func discardPrompt() {
+            if let cachedPrompt {
+                deleteSession(cachedPrompt.session)
+                deleteConversation(cachedPrompt.renderer)
             }
+            cachedPrompt = nil
+        }
+
+        private func prefill(_ session: OpaquePointer, text: String) throws {
+            // LiteRT-LM C API input type TEXT = 0. Pass the UTF-8 byte length, excluding the terminator.
+            let input = try text.withCString { chars in
+                try make("Create text input") { makeInput(0, chars, text.utf8.count, $0) }
+            }
+            defer { deleteInput(input) }
+            var value: Handle = input
+            try check(prefillSession(session, &value, 1), "Prefill text")
+        }
+
+        func prepareAutocomplete(_ engine: OpaquePointer, messages: [[String: String]], maxTokens: Int) -> Bool {
+            let prefix = Array(messages.dropLast())
+            guard canCache, !prefix.isEmpty else { return false }
+            if let cachedPrompt, cachedPrompt.messages == prefix, cachedPrompt.maxTokens == maxTokens { return true }
+            discardPrompt()
+            do {
+                let renderer = try conversation(engine, messages: prefix)
+                var session: Handle = nil
+                defer {
+                    if cachedPrompt == nil {
+                        if let session { deleteSession(session) }
+                        deleteConversation(renderer)
+                    }
+                }
+                var rendered: CString = nil
+                try check(renderPreface(renderer, &rendered), "Render autocomplete examples")
+                guard let rendered else { return false }
+                let preface = String(cString: rendered)
+                // The next Gemma turn starts with a special token. Split only at that token boundary.
+                guard preface.hasSuffix("<turn|>\n") else { return false }
+                let config = try make("Create autocomplete session settings", makeSessionConfig)
+                defer { deleteSessionConfig(config) }
+                try check(applySessionTemplate(config, false), "Use rendered prompt")
+                try check(setSessionOutput(config, Int32(maxTokens)), "Set autocomplete output length")
+                let base = try make("Create autocomplete session") { makeSession(engine, config, $0) }
+                session = base
+                try prefill(base, text: preface)
+                cachedPrompt = PromptCache(messages: prefix, maxTokens: maxTokens, renderer: renderer, session: base, preface: preface)
+                return true
+            } catch {
+                canCache = false
+                if LLM.debug { print("Core AI prompt cache: \(error.localizedDescription)") }
+                return false
+            }
+        }
+
+        private func preparedSession(_ cached: PromptCache, input: String) throws -> Handle {
+            var rendered: CString = nil
+            try check(renderMessage(cached.renderer, input, &rendered), "Render autocomplete input")
+            guard let rendered else { return nil }
+            let prompt = String(cString: rendered)
+            guard prompt.hasPrefix(cached.preface) else { return nil }
+            let suffix = String(prompt.dropFirst(cached.preface.count))
+            guard suffix.hasPrefix("<|turn>user\n") else { return nil }
+            let session = try make("Clone autocomplete session") { cloneSession(cached.session, $0) }
+            do {
+                try prefill(session, text: suffix)
+                return session
+            } catch {
+                deleteSession(session)
+                throw error
+            }
+        }
+
+        func generate(_ engine: OpaquePointer, messages: [[String: String]], maxTokens: Int,
+                      usePromptCache: Bool = false, preview: ((String) -> Void)?, start: Start,
+                      finished: () -> Void) throws -> String {
+            guard let user = messages.last else { return "" }
+            let input = try json(Message(user))
+            if usePromptCache, prepareAutocomplete(engine, messages: messages, maxTokens: maxTokens), let cachedPrompt {
+                let session: Handle
+                do {
+                    session = try preparedSession(cachedPrompt, input: input)
+                } catch {
+                    discardPrompt()
+                    canCache = false
+                    session = nil
+                    if LLM.debug { print("Core AI prompt cache: \(error.localizedDescription)") }
+                }
+                if let session {
+                    return try stream(jsonChunks: false, preview: preview, start: start, finished: finished,
+                                      delete: { deleteSession(session) }, cancel: { [self] in _ = cancelSession(session) }) {
+                        self.decodeSession(session, $0, $1)
+                    }
+                }
+            }
+
             let options = try make("Create output options", makeOptions)
             defer { deleteOptions(options) }
             try check(setOutputLimit(options, Int32(maxTokens)), "Set output length")
-            let input = try json(user)
+            let conversation = try conversation(engine, messages: Array(messages.dropLast()))
+            return try stream(jsonChunks: true, preview: preview, start: start, finished: finished,
+                              delete: { deleteConversation(conversation) }, cancel: { [self] in _ = cancelStream(conversation) }) {
+                self.sendStream(conversation, input, nil, options, $0, $1)
+            }
+        }
+
+        private func stream(jsonChunks: Bool, preview: ((String) -> Void)?, start: Start, finished: () -> Void,
+                            delete: () -> Void, cancel: @escaping () -> Void,
+                            send: @escaping (StreamCallback, UnsafeMutableRawPointer) -> Int32) throws -> String {
+            let stream = Stream(runtime: self, jsonChunks: jsonChunks, preview: preview)
+            let context = Unmanaged.passRetained(stream)
+            defer {
+                finished()
+                delete()
+                context.release()
+            }
             let started = try start({
-                let status = sendStream(conversation, input, nil, options, { context, chunk in
+                let status = send({ context, chunk in
                     guard let context else { return }
                     Unmanaged<Stream>.fromOpaque(context).takeUnretainedValue().receive(chunk)
                 }, context.toOpaque())
                 try check(status, "Generate text")
-            }, { [self] in _ = cancelStream(conversation) })
+            }, cancel)
             return started ? try stream.wait() : ""
         }
 
         private final class Stream {
             private let runtime: Runtime
+            private let jsonChunks: Bool
             private let condition = NSCondition()
             private var preview: ((String) -> Void)?
             private var text = ""
             private var final = false
             private var error: Failure?
 
-            init(runtime: Runtime, preview: ((String) -> Void)?) {
+            init(runtime: Runtime, jsonChunks: Bool, preview: ((String) -> Void)?) {
                 self.runtime = runtime
+                self.jsonChunks = jsonChunks
                 self.preview = preview
             }
 
@@ -347,11 +508,15 @@ final class CoreAIEngine {
                 defer { condition.unlock() }
                 if let chunkError { error = Failure(String(cString: chunkError)) }
                 if let chunkText {
-                    let data = Data(String(cString: chunkText).utf8)
-                    let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                    let parts = message?["content"] as? [[String: Any]]
-                    text += parts?.filter { ($0["type"] as? String) == "text" }
-                        .compactMap { $0["text"] as? String }.joined() ?? ""
+                    let chunk = String(cString: chunkText)
+                    if jsonChunks {
+                        let message = try? JSONSerialization.jsonObject(with: Data(chunk.utf8)) as? [String: Any]
+                        let parts = message?["content"] as? [[String: Any]]
+                        text += parts?.filter { ($0["type"] as? String) == "text" }
+                            .compactMap { $0["text"] as? String }.joined() ?? ""
+                    } else {
+                        text += chunk
+                    }
                 }
                 if last || error != nil { final = true }
                 condition.signal()

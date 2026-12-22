@@ -7,7 +7,8 @@ final class Overlay {
     private let container = NSView()
     private let bubble = NSVisualEffectView()
     private let label = NSTextField(labelWithString: "")
-    private let hint = NSTextField(labelWithString: "⇥")
+    private let keycap = NSView()
+    private let hint = NSTextField(labelWithString: "")
     private let strike = NSView()
 
     /// Font and color of the field the suggestion belongs to (set before each show).
@@ -18,7 +19,7 @@ final class Overlay {
     var coverText = false
     /// Where the covered text ends (Cocoa x): the backing reaches at least this far.
     var coverUntilX: CGFloat?
-    private var last: (text: String, caret: NSRect, isFix: Bool, typo: NSRect?)?
+    private var last: (text: String, caret: NSRect, isFix: Bool, typo: NSRect?, provisional: Bool)?
 
     init() {
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -33,15 +34,18 @@ final class Overlay {
         bubble.material = .popover
         bubble.state = .active
         bubble.wantsLayer = true
-        bubble.layer?.cornerRadius = 5
+        bubble.layer?.cornerRadius = 8
+        bubble.layer?.borderWidth = 0.5
+        container.wantsLayer = true
+        keycap.wantsLayer = true
+        keycap.layer?.cornerRadius = 4
         bubble.layer?.masksToBounds = true
 
         label.lineBreakMode = .byClipping
         hint.font = .systemFont(ofSize: 10, weight: .semibold)
-        hint.textColor = .tertiaryLabelColor
         strike.wantsLayer = true
         strike.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.8).cgColor
-        for v in [bubble, strike, label, hint] { container.addSubview(v) }
+        for v in [bubble, strike, label, keycap, hint] { container.addSubview(v) }
     }
 
     private var inline: Bool { Settings.suggestionStyle == 0 }
@@ -51,32 +55,36 @@ final class Overlay {
         return .systemFont(ofSize: max(11, min(caret.height * 0.8, 20)))
     }
 
-    /// Ghost-text color: the field's text color, faded. Without one, a gray that contrasts with the sampled
-    /// background (a light page in dark mode would otherwise get light-gray text on white).
+    static let ghostOpacity: CGFloat = 0.54
+
+    /// A faded version of the field's ink, with enough contrast on light and dark backgrounds.
     private var ghostColor: NSColor {
-        if inline, let c = fieldStyle?.color?.usingColorSpace(.sRGB), c.alphaComponent > 0.2 { return c.withAlphaComponent(0.42) }
-        if inline, let bg = backdrop { return Backdrop.luminance(bg) > 0.55 ? NSColor(white: 0, alpha: 0.4) : NSColor(white: 1, alpha: 0.45) }
+        if let c = fieldStyle?.color?.usingColorSpace(.sRGB), c.alphaComponent > 0.2 { return c.withAlphaComponent(Self.ghostOpacity) }
+        if let bg = backdrop {
+            return NSColor(white: Backdrop.luminance(bg) > 0.55 ? 0 : 1, alpha: Self.ghostOpacity)
+        }
         return .secondaryLabelColor
     }
 
     /// Draw again with what's known now (the background sample usually lands just after the suggestion).
     func refresh() {
         guard panel.isVisible, let l = last else { return }
-        show(l.text, at: l.caret, isFix: l.isFix, typo: l.typo)
+        show(l.text, at: l.caret, isFix: l.isFix, typo: l.typo, provisional: l.provisional)
     }
 
-    private var acceptHint: String { (Settings.keyAcceptWord ?? Settings.keyAcceptAll)?.display ?? "⇥" }
+    private var acceptHint: String? { (Settings.keyAcceptWord ?? Settings.keyAcceptAll)?.display }
 
-    /// A suggestion, or a typo fix. For a fix, `typo` is the screen rect of the misspelled word to strike through.
-    func show(_ text: String, at caret: NSRect, isFix: Bool = false, typo: NSRect? = nil) {
-        last = (text, caret, isFix, typo)
+    /// The shortcut appears when the complete suggestion is ready, so it only moves into place once.
+    func show(_ text: String, at caret: NSRect, isFix: Bool = false, typo: NSRect? = nil, provisional: Bool = false) {
+        last = (text, caret, isFix, typo, provisional)
         let f = font(caret)
         if isFix {
             let s = inline && typo != nil ? " " + text : "✎ " + text
             present(NSAttributedString(string: s, attributes: [.font: f, .foregroundColor: NSColor.systemOrange]),
-                    hint: acceptHint, at: caret, strikeThrough: inline ? typo : nil)
+                    hint: acceptHint, at: caret, strikeThrough: inline ? typo : nil, plainSuggestion: false)
         } else {
-            present(NSAttributedString(string: text, attributes: [.font: f, .foregroundColor: ghostColor]), hint: acceptHint, at: caret)
+            present(NSAttributedString(string: text, attributes: [.font: f, .foregroundColor: ghostColor]),
+                    hint: provisional ? nil : acceptHint, at: caret)
         }
     }
 
@@ -96,50 +104,95 @@ final class Overlay {
         }
         // Emoji always get the bubble: they're a picker, not ghost text.
         last = nil
-        present(s, hint: others.isEmpty ? acceptHint : acceptHint + " · ↓ next", at: caret, forceBubble: true)
+        let keys = [acceptHint, others.isEmpty ? nil : "↓ next"].compactMap { $0 }
+        present(s, hint: keys.isEmpty ? nil : keys.joined(separator: " · "), at: caret, forceBubble: true, plainSuggestion: false)
     }
 
-    private func present(_ text: NSAttributedString, hint hintText: String, at caret: NSRect,
-                         strikeThrough typo: NSRect? = nil, forceBubble: Bool = false) {
-        // Over existing text without a known background, fall back to the bubble so it stays readable.
-        let useBubble = !inline || forceBubble || (coverText && backdrop == nil)
-        let solid = !useBubble && coverText && backdrop != nil
-        label.attributedStringValue = text
-        hint.stringValue = hintText
-        label.sizeToFit()
+    private func present(_ text: NSAttributedString, hint hintText: String?, at caret: NSRect,
+                         strikeThrough typo: NSRect? = nil, forceBubble: Bool = false, plainSuggestion: Bool = true) {
+        let point = NSPoint(x: caret.maxX, y: caret.midY)
+        let frame = (NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main)?.visibleFrame
+        let margin: CGFloat = 7
+        let inset: CGFloat = 2   // NSTextField labels draw 2 pt in from their frame.
+        let keyPad: CGFloat = 4
+        let keyGap: CGFloat = 5
+
+        hint.stringValue = hintText ?? ""
         hint.sizeToFit()
+        let keyWidth = hintText == nil ? 0 : hint.frame.width + keyPad * 2
+        let inlineLead = typo.map { max(0, caret.maxX - $0.minX) } ?? 0
+        label.attributedStringValue = text
+        label.sizeToFit()
+        let inlineWidth = label.frame.width - inset + (hintText == nil ? 0 : keyGap + keyWidth)
+        let wouldCoverTypedText = frame.map { caret.maxX + inlineWidth > $0.maxX - margin } ?? false
+        let useBubble = !inline || forceBubble || wouldCoverTypedText || (coverText && backdrop == nil)
+        let solid = !useBubble && coverText && backdrop != nil
+        let lead = useBubble ? 0 : inlineLead
+        let pad: CGFloat = useBubble ? 7 : 0
+        let gap = hintText == nil ? 0 : keyGap
 
-        // NSTextField labels draw 2 pt in from their frame; inline text must start exactly at the caret.
-        let inset: CGFloat = 2
-        let padX: CGFloat = useBubble ? 5 : 0, gap: CGFloat = useBubble ? 6 : 4
-        let lead = typo.map { max(0, caret.maxX - $0.minX) } ?? 0   // room on the left for the struck typo
-        let w = lead + padX + label.frame.width - (useBubble ? 0 : inset) + gap + hint.frame.width + padX
-        let h = max(label.frame.height, caret.height) + (useBubble ? 2 : 0)
-        label.frame.origin = NSPoint(x: lead + padX - (useBubble ? 0 : inset), y: (h - label.frame.height) / 2)
-        hint.frame.origin = NSPoint(x: label.frame.maxX + gap - (useBubble ? 0 : inset), y: (h - hint.frame.height) / 2)
-        bubble.isHidden = !useBubble
-        container.wantsLayer = true
-        container.layer?.backgroundColor = solid ? backdrop?.cgColor : nil
-        bubble.frame = NSRect(x: lead, y: 0, width: w - lead, height: h)
-        if let typo {
-            strike.isHidden = false
-            strike.frame = NSRect(x: 0, y: (h / 2).rounded(), width: typo.width, height: 1.5)
+        // Bubbles get the sampled field appearance and their own baseline below (or above) the caret.
+        if useBubble, let backdrop {
+            panel.appearance = NSAppearance(named: Backdrop.luminance(backdrop) > 0.55 ? .aqua : .darkAqua)
         } else {
-            strike.isHidden = true
+            panel.appearance = nil
+        }
+        if useBubble && plainSuggestion {
+            let line = text.string.trimmingCharacters(in: .whitespaces)
+            let f = text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil
+            label.attributedStringValue = NSAttributedString(string: line, attributes: [
+                .font: f ?? .systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor,
+            ])
+            label.sizeToFit()
+        }
+        let maxLabelWidth = frame.map { max(20, $0.width - 2 * margin - 2 * pad - gap - keyWidth) } ?? label.frame.width
+        let labelWidth = useBubble ? min(label.frame.width, maxLabelWidth) : label.frame.width
+        let labelOffset = useBubble ? pad : lead - inset
+        let length = labelOffset + labelWidth
+        var width = length + gap + keyWidth + pad
+        let keyHeight = hint.frame.height + 2
+        let h = max(label.frame.height, caret.height, hintText == nil ? 0 : keyHeight) + (useBubble ? 6 : 0)
+        label.lineBreakMode = useBubble ? .byTruncatingTail : .byClipping
+        label.frame = NSRect(x: labelOffset, y: (h - label.frame.height) / 2, width: labelWidth, height: label.frame.height)
+        hint.frame.origin = NSPoint(x: length + gap + keyPad, y: (h - hint.frame.height) / 2)
+        keycap.frame = NSRect(x: length + gap, y: (h - keyHeight) / 2, width: keyWidth, height: keyHeight)
+        hint.isHidden = hintText == nil
+        keycap.isHidden = hint.isHidden
+        panel.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let ink = useBubble ? NSColor.labelColor : ghostColor
+            let keyInk = ink.usingColorSpace(.sRGB) ?? ink
+            hint.textColor = keyInk.withAlphaComponent(0.8)
+            keycap.layer?.backgroundColor = keyInk.withAlphaComponent(0.12).cgColor
+            bubble.layer?.borderColor = NSColor.separatorColor.cgColor
         }
 
-        var origin = NSPoint(x: caret.maxX + (useBubble ? 1 : 0) - lead, y: caret.midY - h / 2)
-        var width = w
-        if solid, let end = coverUntilX, end > origin.x + width { width = end - origin.x + 2 }
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: caret.maxX, y: caret.midY)) }) ?? NSScreen.main {
-            origin.x = min(origin.x, screen.visibleFrame.maxX - width)
+        bubble.isHidden = !useBubble
+        bubble.frame = NSRect(x: 0, y: 0, width: width, height: h)
+        container.layer?.backgroundColor = solid ? backdrop?.cgColor : nil
+        strike.isHidden = useBubble || typo == nil
+        if let typo, !useBubble {
+            strike.frame = NSRect(x: 0, y: (h / 2).rounded(), width: typo.width, height: 1.5)
         }
+
+        var origin = NSPoint(x: caret.maxX - lead, y: caret.midY - h / 2)
+        if solid, let frame, let end = coverUntilX, end > origin.x + width {
+            width = max(width, min(end + 2, frame.maxX) - origin.x)
+        }
+        if useBubble {
+            origin.y = caret.minY - h - 4
+            if let frame {
+                origin.x = max(frame.minX + margin, min(origin.x, frame.maxX - width - margin))
+                if origin.y < frame.minY + margin { origin.y = caret.maxY + 4 }
+                origin.y = min(origin.y, frame.maxY - h - margin)
+            }
+        }
+        panel.hasShadow = useBubble
         panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: h)), display: true)
         if panel.isVisible { panel.alphaValue = 1; return }
-        // Fade in the first time it appears; later updates (next word, background sample) just redraw.
-        panel.alphaValue = 0
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panel.alphaValue = animate ? 0.8 : 1
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.12; panel.animator().alphaValue = 1 }
+        if animate { NSAnimationContext.runAnimationGroup { $0.duration = 0.065; panel.animator().alphaValue = 1 } }
     }
 
     func hide() { panel.orderOut(nil); last = nil }

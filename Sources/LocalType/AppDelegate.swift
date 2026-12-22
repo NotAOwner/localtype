@@ -179,7 +179,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if accessibilityReady {
             setStatus("Preparing \(url.deletingPathExtension().lastPathComponent) on the Neural Engine…", ok: nil)
         }
-        CoreAIEngine.shared.preload(url) { [weak self] error in
+        CoreAIEngine.shared.preload(url, autocomplete: ChatCompletion.messages(context: "", text: ""),
+                                    maxTokens: Settings.effectiveMaxTokens) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self, self.accessibilityReady, ModelStore.inferenceURL == url else { return }
                 if let error {

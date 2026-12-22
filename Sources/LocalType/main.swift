@@ -11,7 +11,8 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest" {
     let url = URL(fileURLWithPath: args[0])
     let texts = args.dropFirst()
     let started = Date()
-    CoreAIEngine.shared.preload(url) { error in
+    CoreAIEngine.shared.preload(url, autocomplete: ChatCompletion.messages(context: "", text: ""),
+                                maxTokens: Settings.effectiveMaxTokens) { error in
         DispatchQueue.main.async {
             if let error { print(error.localizedDescription); exit(1) }
             print("Apple Neural Engine model loaded in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
@@ -44,17 +45,18 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest" {
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--selftest-cancel" {
     let url = URL(fileURLWithPath: CommandLine.arguments[2])
     let engine = CoreAIEngine.shared
-    engine.preload(url) { error in
+    let messages = ChatCompletion.messages(context: "", text: "Write a long story about a day at the beach.")
+    engine.preload(url, autocomplete: messages, maxTokens: 512) { error in
         DispatchQueue.main.async {
             if let error { print(error.localizedDescription); exit(1) }
             var invalidated = false
-            let messages = [["role": "user", "content": "Write a long story about a day at the beach."]]
             engine.generate(url: url, messages: messages, maxTokens: 512, request: .completion) { result in
                 DispatchQueue.main.async { invalidated = result == nil }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
                 let start = Date()
-                engine.generate(url: url, messages: [["role": "user", "content": "Say hello."]], maxTokens: 6, request: .completion) { result in
+                let next = ChatCompletion.messages(context: "", text: "Thanks for the update, I'll")
+                engine.generate(url: url, messages: next, maxTokens: 12, request: .completion) { result in
                     DispatchQueue.main.async {
                         let reply = try? result?.get()
                         let ok = invalidated && reply?.isEmpty == false
