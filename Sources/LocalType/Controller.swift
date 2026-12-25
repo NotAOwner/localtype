@@ -23,13 +23,6 @@ final class Controller {
 
     func start() -> Bool {
         guard tap == nil else { return true }
-        // Ask each app that comes to the front for its accessibility tree (needed by Chromium/Electron apps).
-        if let front = NSWorkspace.shared.frontmostApplication { AX.enableAccessibility(for: front) }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                                          object: nil, queue: .main) { n in
-            if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { AX.enableAccessibility(for: app) }
-            ScreenContext.shared.screenMayHaveChanged()
-        }
         let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.leftMouseUp.rawValue)
@@ -40,6 +33,14 @@ final class Controller {
             Controller.shared.handle(type: type, event: event)
         }, userInfo: nil) else { return false }
         tap = t
+        // Ask each app that comes to the front for its accessibility tree (needed by Chromium/Electron apps).
+        if let front = NSWorkspace.shared.frontmostApplication { AX.enableAccessibility(for: front) }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                          object: nil, queue: .main) { n in
+            if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { AX.enableAccessibility(for: app) }
+            Controller.shared.resetWritingContext()
+            ScreenContext.shared.screenMayHaveChanged()
+        }
         let src = CFMachPortCreateRunLoopSource(nil, t, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
@@ -60,7 +61,7 @@ final class Controller {
         }
         if type != .keyDown {
             ScreenContext.shared.screenMayHaveChanged()   // a click may open another chat, tab or message
-            dismiss()
+            resetWritingContext()   // caret may have moved to another place or field
             return Unmanaged.passUnretained(event)
         }
 
@@ -152,6 +153,8 @@ final class Controller {
             DispatchQueue.main.async { self.scheduleSelectionCheck() }
         }
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || navKeys.contains(code) {
+            // A shortcut or navigation key can move the caret or change the text without typing: new baseline.
+            if !(code == 53 && flags.isEmpty) { tracker.reset() }
             return Unmanaged.passUnretained(event)
         }
         schedule()
@@ -174,7 +177,7 @@ final class Controller {
     private func toggleCurrentAppTemporarily() {
         guard let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return }
         overrides[id] = (enabled: !isAllowed(id), until: Date().addingTimeInterval(300))
-        dismiss()
+        resetWritingContext()
     }
 
     // MARK: Suggest
@@ -186,34 +189,44 @@ final class Controller {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: w)
     }
 
-    private var lastPrefix = ""
-    /// The current suggestion belongs to the Setup window's "Try it" box: not recorded anywhere.
-    private var practice = false
-    private var lastApp: String?
-    private var lastElement: AXUIElement?
+    private var lastContext: FieldContext?
+    private var tracker = WritingTracker()
+
+    func resetWritingContext() {
+        dismiss()
+        tracker.reset()
+        lastContext = nil
+    }
+
+    /// Check the field, its contents and current rules again after asynchronous work.
+    private func currentContext(matching expected: FieldContext) -> FieldContext? {
+        guard Settings.enabled, let now = AX.readContext(), expected.matches(now),
+              isAllowed(now.bundleID, domain: now.domain) else { return nil }
+        return now
+    }
 
     private func trigger(force: Bool = false) {
         guard Date() >= pausedUntil || force else { return }
-        guard let ctx = AX.readContext() else { return }
+        guard Settings.enabled, let ctx = AX.readContext(), isAllowed(ctx.bundleID, domain: ctx.domain) else {
+            resetWritingContext()
+            return
+        }
+        generation += 1
+        let gen = generation
         overlay.fieldStyle = ctx.style
         overlay.coverText = ctx.hasTextAfter
         overlay.coverUntilX = ctx.textAfterMaxX
         overlay.backdrop = nil
-        practice = ctx.isPractice
         if Settings.matchAppearance, !ctx.isPractice {
             // Strip to the right of the caret, where the suggestion will go; sampled while the model works.
             let p = ctx.caretPoint
             Backdrop.sample(CGRect(x: p.x + 1, y: p.y - ctx.lineHeight / 2, width: 160, height: ctx.lineHeight)) { [weak self] c in
-                guard let self, let c else { return }
+                guard let self, gen == self.generation, let c else { return }
                 self.overlay.backdrop = c
                 self.overlay.refresh()
             }
         }
-        guard isAllowed(ctx.bundleID, domain: ctx.domain) else { return }
-        lastPrefix = ctx.prefix
-        lastApp = ctx.bundleID
-        lastElement = ctx.element
-        if !ctx.isPractice { recordNewSentences(ctx.prefix, element: ctx.element, app: ctx.bundleID) }
+        updateContext(ctx)
 
         if Settings.emojiCompletion {
             if Settings.emojiEmoticons, let (item, length) = Emoji.emoticon(in: ctx.prefix) {
@@ -244,8 +257,6 @@ final class Controller {
             }
             return
         }
-        generation += 1
-        let gen = generation
         guard Settings.useScreen, !ctx.isPractice else { return suggest(ctx, screen: nil, generation: gen) }
         // A new capture after a click, another tab or a sent message takes ~0.2 s: worth the wait, rather than a
         // suggestion about what was on screen before.
@@ -265,10 +276,7 @@ final class Controller {
             finished = final
             var text = raw.map { Controller.clean($0, prefix: ctx.prefix) } ?? ""
             if Settings.currentWordOnly { text = Controller.restOfWord(text, after: ctx.prefix) }
-            guard !text.isEmpty, Settings.enabled, let now = AX.readContext(),
-                  now.pid == ctx.pid, now.domain == ctx.domain, now.caretIndex == ctx.caretIndex,
-                  now.prefix == ctx.prefix, CFEqual(now.element, ctx.element),
-                  isAllowed(now.bundleID, domain: now.domain) else {
+            guard !text.isEmpty, let now = currentContext(matching: ctx) else {
                 if final && displayed { dismiss() }
                 return
             }
@@ -312,16 +320,23 @@ final class Controller {
     // MARK: Labs: alternative words and synonyms
 
     static let alternativesPrompt = """
-        You suggest alternative ways to continue text that is being typed. Give 5 different continuations for the text \
-        at the marker ‸. Each must fit directly after the last word and continue the same sentence (start in lowercase \
-        unless a new sentence begins), be 1 to 3 words long, and start with a different word. One per line: no numbering, \
-        no quotes, no explanations. Match the language and tone.
+        You are an inline autocomplete engine suggesting 5 alternative continuations for text being typed at the cursor ‸.
+        Rules:
+        - You are the writer continuing their own sentence, NEVER replying to them.
+        - Each option must append directly after the last word before ‸ to form a grammatically valid continuation.
+        - Give 5 different options, each 1 to 3 words long, each starting with a different word.
+        - Start in lowercase unless a new sentence begins. Match the language and tone.
+        - Output one option per line: no numbering, no bullets, no quotes, no explanations.
         """
     static let synonymsPrompt = """
             You are a thesaurus. Give 5 words or short phrases that could replace the text marked with « » in the passage, \
             with the same meaning and the same grammatical form (tense, number, gender). One per line: no numbering, no quotes, \
             no explanations. Use the passage's language.
             """
+
+    static func alternativesUserPrompt(place: String?, prefix: String) -> String {
+        "[Writing in \(place ?? "an app")]\n\nGive 5 continuations after ‸:\n\(prefix)‸"
+    }
 
     private let choices = ChoicesPanel()
     private enum ChoiceKind { case alternatives, synonyms(String) }
@@ -348,15 +363,20 @@ final class Controller {
     }
 
     private func showAlternatives() {
-        guard let current = suggestion, emoji == nil, fixDelete == nil, let ctx = AX.readContext() else { return }
+        guard let current = suggestion, emoji == nil, fixDelete == nil,
+              let origin = lastContext, let ctx = currentContext(matching: origin) else { return }
+        let gen = generation
         let system = Controller.alternativesPrompt
-        let user = "[Writing in \(ctx.place ?? "an app")]\n\n" + ctx.prefix + "‸"
+        let user = Controller.alternativesUserPrompt(place: ctx.place, prefix: ctx.prefix)
         choiceKind = .alternatives
-        listLLM.list(system: system, user: user, count: 5) { [weak self] items in
+        listLLM.list(system: system, user: user, count: 6) { [weak self] items in
             DispatchQueue.main.async {
-                guard let self, self.suggestion == current, case .alternatives? = self.choiceKind else { return }
-                let options = items.map { ChatCompletion.join(Controller.continuingCase($0, after: ctx.prefix), after: ctx.prefix) }
-                    .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                guard let self, gen == self.generation, self.suggestion == current, case .alternatives? = self.choiceKind,
+                      self.currentContext(matching: ctx) != nil else { return }
+                let options = Array(items.map {
+                    let joined = ChatCompletion.join(Controller.continuingCase($0, after: ctx.prefix), after: ctx.prefix)
+                    return ChatCompletion.dropAssistantReply(joined, prefix: ctx.prefix)
+                }.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.prefix(5))
                 guard !options.isEmpty else { return }
                 self.choices.show(options, heading: "Other words", below: ctx.caretRect)
             }
@@ -412,11 +432,12 @@ final class Controller {
         closeChoices()
         switch kind {
         case .alternatives?:
+            guard let origin = lastContext, currentContext(matching: origin) != nil else { return dismiss() }
             dismiss()
             recordAccepted(text)
             Settings.accepted += 1
             type(text)
-            Stats.shared.record(text, app: lastApp)
+            if !origin.isPractice { Stats.shared.record(text, app: origin.bundleID) }
         case .synonyms(let original)?:
             guard AX.readSelection()?.text == original else { return }   // typing replaces the still-selected text
             type(text)
@@ -464,45 +485,22 @@ final class Controller {
         return t == kIOPMBatteryPowerKey
     }
 
-    /// Starts of sentences in which a suggestion was accepted (for "record only where I accepted one").
-    private var acceptedSentenceStarts: [String] = []
-
-    /// Typing history bookkeeping: the field and text seen last time, so only newly written text is recorded.
-    private var historyElement: AXUIElement?
-    private var historyPrefix = ""
-
-    /// Saves every sentence finished in the text added to this field since the last look. The first look at a
-    /// field only sets the baseline, so text that was already there (a quoted email, pasted text) is never saved.
-    private func recordNewSentences(_ text: String, element: AXUIElement?, app: String?) {
-        guard Settings.recordWriting else { return }
-        defer { historyPrefix = text; historyElement = element }
-        guard let element, let prev = historyElement, CFEqual(prev, element) else { return }
-        let common = zip(text, historyPrefix).prefix { $0 == $1 }.count
-        guard common < text.count else { return }
-        let from = text.index(text.startIndex, offsetBy: common)
-        var i = from
-        while i < text.endIndex {
-            let next = text.index(after: i)
-            // A sentence end: . ! or ? followed by whitespace or the end ("3.5" and "e.g" don't count).
-            if ".!?".contains(text[i]), next == text.endIndex || text[next].isWhitespace,
-               let sentence = History.lastSentence(String(text[...i]), completed: true) {
-                let accepted = acceptedSentenceStarts.contains { sentence.hasPrefix($0) }
-                if Settings.recordWithoutAccept || accepted { History.shared.add(sentence, app: app) }
-            }
-            i = next
+    private func updateContext(_ ctx: FieldContext, accepted: Bool = false) {
+        lastContext = ctx
+        guard Settings.recordWriting, !ctx.isPractice else {
+            tracker.reset()
+            return
+        }
+        for sentence in tracker.observe(ctx, accepted: accepted)
+        where Settings.recordWithoutAccept || sentence.accepted {
+            History.shared.add(sentence.text, app: ctx.bundleID)
         }
     }
 
     private func recordAccepted(_ text: String) {
-        guard Settings.recordWriting, !practice else { return }
-        let full = lastPrefix + text
-        if let partial = History.lastSentence(full, completed: false) {
-            acceptedSentenceStarts.append(partial)
-            if acceptedSentenceStarts.count > 30 { acceptedSentenceStarts.removeFirst() }
-        }
-        // Record now if the accepted text finished a sentence: the next keystroke may never come.
-        recordNewSentences(full, element: lastElement, app: lastApp)
-        lastPrefix = full
+        guard let ctx = lastContext else { return }
+        // Process final punctuation now, even if the user never types another key.
+        updateContext(ctx.inserting(text), accepted: true)
     }
 
     private func applyFix(delete n: Int, with text: String) {
@@ -523,7 +521,7 @@ final class Controller {
         Emoji.recordUse(item.char)
         deleteBackward(n)
         type(item.char)
-        if !practice { Stats.shared.record(item.char, app: lastApp) }
+        if let ctx = lastContext, !ctx.isPractice { Stats.shared.record(item.char, app: ctx.bundleID) }
     }
 
     private func deleteBackward(_ n: Int) {
@@ -546,16 +544,9 @@ final class Controller {
         Settings.accepted += 1; Settings.wordsAccepted += 1
         recordAccepted(word)
         type(word)
-        if !practice { Stats.shared.record(word, app: lastApp) }
+        if let ctx = lastContext, !ctx.isPractice { Stats.shared.record(word, app: ctx.bundleID) }
         guard !rest.trimmingCharacters(in: .whitespaces).isEmpty else { return refill() }
-        // Let the target app apply the insert, then re-anchor the remainder at the new caret.
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
-            guard let self, self.suggestion == nil, let ctx = AX.readContext() else { return }
-            self.lastPrefix = ctx.prefix
-            self.suggestion = rest
-            self.overlay.fieldStyle = ctx.style
-            self.overlay.show(rest, at: ctx.caretRect)
-        }
+        showRemainder(rest)
     }
 
     /// What one press of the word key inserts, and what stays in the suggestion.
@@ -588,11 +579,20 @@ final class Controller {
         Settings.accepted += 1
         Settings.wordsAccepted += take.split(whereSeparator: { $0.isWhitespace }).count
         type(take)
-        if !practice { Stats.shared.record(take, app: lastApp) }
+        if let ctx = lastContext, !ctx.isPractice { Stats.shared.record(take, app: ctx.bundleID) }
         guard !rest.isEmpty else { return refill() }
+        showRemainder(rest)
+    }
+
+    /// Lets the target app apply the insert, then re-anchors the remainder only if the same field, app and site
+    /// still have the expected text, rules still allow it, and nothing dismissed or superseded this callback.
+    private func showRemainder(_ rest: String) {
+        guard let expected = lastContext else { return }
+        let gen = generation
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
-            guard let self, self.suggestion == nil, let ctx = AX.readContext() else { return }
-            self.lastPrefix = ctx.prefix
+            guard let self, gen == self.generation, self.suggestion == nil,
+                  let ctx = self.currentContext(matching: expected) else { return }
+            self.lastContext = ctx
             self.suggestion = rest
             self.overlay.fieldStyle = ctx.style
             self.overlay.show(rest, at: ctx.caretRect)

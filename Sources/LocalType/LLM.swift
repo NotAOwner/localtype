@@ -56,13 +56,21 @@ final class LLM {
 
     static func complete(url: URL, context: String, prefix: String, maxTokens: Int, preview: ((String) -> Void)? = nil,
                          completion: @escaping (String?) -> Void) {
+        complete(url: url, context: context, prefix: prefix, maxTokens: maxTokens, allowEchoRetry: true,
+                 preview: preview, completion: completion)
+    }
+
+    private static func complete(url: URL, context: String, prefix: String, maxTokens: Int, allowEchoRetry: Bool,
+                                 preview: ((String) -> Void)?, completion: @escaping (String?) -> Void) {
         let messages = ChatCompletion.messages(context: context, text: prefix)
         let firstWord: ((String) -> Void)? = preview.map { preview in
-            let recent = Set(prefix.lowercased().split { !$0.isLetter && !$0.isNumber }.suffix(8))
+            let recent = Set(prefix.split(whereSeparator: \.isWhitespace).suffix(32).map {
+                $0.lowercased().filter { $0.isLetter || $0.isNumber }
+            })
             return { reply in
                 let word = reply.lowercased().filter { $0.isLetter || $0.isNumber }
                 // A reply may start by echoing the user's text. Wait for the full reply in that case.
-                guard !word.isEmpty, !reply.contains("["), !recent.contains(Substring(word)) else { return }
+                guard !word.isEmpty, !reply.contains("["), !recent.contains(word) else { return }
                 let candidate = ChatCompletion.finish(reply, cut: false, context: context, prefix: prefix)
                 let wordOnly = candidate.reversed().drop(while: \.isPunctuation).reversed()
                 if wordOnly.contains(where: \.isLetter) { preview(String(wordOnly)) }
@@ -74,6 +82,14 @@ final class LLM {
             switch result {
             case .success(let reply):
                 let out = ChatCompletion.finish(reply, cut: true, context: context, prefix: prefix)
+                // If an echo used up the token budget and left no continuation, ask once more with more room.
+                if allowEchoRetry, maxTokens < 48, out.isEmpty,
+                   ChatCompletion.stripEcho(reply, prefix: prefix) != nil {
+                    let room = min(64, max(maxTokens * 2, maxTokens + 24))
+                    if debug { print("Core AI echo cut short \(reply.debugDescription), retrying with \(room) tokens") }
+                    return Self.complete(url: url, context: context, prefix: prefix, maxTokens: room,
+                                         allowEchoRetry: false, preview: nil, completion: completion)
+                }
                 if debug { print("Core AI reply \(reply.debugDescription) → \(out.debugDescription)") }
                 completion(out)
             case .failure(let error):

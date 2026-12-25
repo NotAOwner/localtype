@@ -121,6 +121,14 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     }
 
     private func reloadRows() {
+        guard History.shared.ensureLoaded() else {
+            rows = []
+            table.reloadData()
+            countLabel.stringValue = "Unavailable"
+            emptyLabel.isHidden = false
+            emptyLabel.stringValue = "LocalType couldn’t read your saved writing. Recording is paused until it can be read."
+            return
+        }
         let q = search.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
         rows = History.shared.entries.reversed().filter { q.isEmpty || $0.text.lowercased().contains(q) || appName($0.app).lowercased().contains(q) }
         table.reloadData()

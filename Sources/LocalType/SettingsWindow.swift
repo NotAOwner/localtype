@@ -572,7 +572,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                                a.informativeText = "There's nothing to sync until “Record your writing for personalization” is on (Personalization)."
                                a.runModal()
                            }
-                           Sync.update(); self.reload()
+                           self.reload()
                        }),
                 button("Sync passphrase", Vault.syncKey == nil ? "Use the same passphrase (8+ characters) on every Mac."
                                                                : "Set. Changing it makes other Macs' files unreadable until you change it there too.",
@@ -747,7 +747,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     private func personalization() -> [NSView] {
         let count = NSTextField(labelWithString: "")
-        let updateCount = { count.stringValue = "\(History.shared.count) texts have been recorded so far." }
+        let updateCount = {
+            count.stringValue = History.shared.ensureLoaded()
+                ? "\(History.shared.count) texts have been recorded so far." : "Typing history is unavailable."
+        }
         updateCount()
         let slider = NSSlider(value: Settings.personalization, minValue: 0, maxValue: 1, target: nil, action: nil)
         slider.target = action { s in Settings.personalization = (s as? NSSlider)?.doubleValue ?? 0.5 }

@@ -22,45 +22,79 @@ final class History {
     private(set) var entries: [Entry] = []
     private(set) var deleted: [String: Date] = [:]
     var store: Store { Store(entries: entries, deleted: deleted) }
+    /// False while the history file exists but couldn't be read (key unavailable, unreadable or damaged). Nothing is
+    /// written or merged until a later retry loads it, so the saved file can't be replaced by an empty store.
+    private var isLoaded = false
 
     /// Short stable fingerprint of a text (tombstones never store the text itself).
     static func fingerprint(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
     }
-    private let url = AppPaths.support.appendingPathComponent("history.enc")
-    private let legacyURL = AppPaths.support.appendingPathComponent("history.json")   // plain JSON, older builds
+    private let directory: URL
+    private let keyProvider: () -> SymmetricKey?
+    private var url: URL { directory.appendingPathComponent("history.enc") }
+    private var legacyURL: URL { directory.appendingPathComponent("history.json") }   // plain JSON, older builds
     private static let cap = 2000
 
-    private init() {
-        if let sealed = try? Data(contentsOf: url), let d = Vault.open(sealed) {
-            if let s = try? JSONDecoder().decode(Store.self, from: d) { entries = s.entries; deleted = s.deleted }
-            else if let e = try? JSONDecoder().decode([Entry].self, from: d) { entries = e }   // before tombstones
-        } else if let d = try? Data(contentsOf: legacyURL), let e = try? JSONDecoder().decode([Entry].self, from: d) {
-            entries = e          // move an older plain-text history into the encrypted file
-            save()
-            if FileManager.default.fileExists(atPath: url.path) { try? FileManager.default.removeItem(at: legacyURL) }
-        }
+    init(directory: URL = AppPaths.support, key: @escaping () -> SymmetricKey? = Vault.key) {
+        self.directory = directory
+        self.keyProvider = key
+        ensureLoaded()
     }
 
-    /// Merges other Macs' stores into this one (sync): union of entries, newest deletion per text wins over
-    /// older copies of it. Returns how many entries were added or removed.
+    /// Only a missing file means a fresh store. A permission or I/O error must block writes.
+    private func readIfPresent(_ file: URL) throws -> Data? {
+        do { return try Data(contentsOf: file) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+    }
+
+    /// Retry after a failed read before permitting a mutation or a sync.
     @discardableResult
-    func merge(_ others: [Store]) -> Int {
+    func ensureLoaded() -> Bool {
+        if isLoaded { return true }
+        do {
+            if let sealed = try readIfPresent(url) {
+                guard let key = keyProvider(), let data = Vault.open(sealed, with: key) else { return false }
+                let decoder = JSONDecoder()
+                if let store = try? decoder.decode(Store.self, from: data) {
+                    entries = store.entries
+                    deleted = store.deleted
+                } else {
+                    entries = try decoder.decode([Entry].self, from: data)   // before tombstones
+                }
+            } else if let data = try readIfPresent(legacyURL) {
+                let legacy = try JSONDecoder().decode([Entry].self, from: data)
+                guard write(Store(entries: legacy, deleted: [:])) else { return false }
+                entries = legacy
+                try? FileManager.default.removeItem(at: legacyURL)
+            }
+        } catch { return false }
+        isLoaded = true
+        return true
+    }
+
+    /// Merges other Macs' stores into this one (sync): union of entries, newest copy per text wins, and a newer
+    /// deletion wins over older copies. Returns the change count, or nil if the local store couldn't be saved.
+    @discardableResult
+    func merge(_ others: [Store]) -> Int? {
+        guard ensureLoaded() else { return nil }
         var tomb = deleted
         for o in others { tomb.merge(o.deleted) { max($0, $1) } }
         var byText: [String: Entry] = [:]
         for e in entries + others.flatMap(\.entries) {
-            if let old = byText[e.text], old.date <= e.date { continue }
+            if let old = byText[e.text], old.date >= e.date { continue }   // keep the newest copy of each text
             byText[e.text] = e
         }
+        // Deletions are applied after picking the newest copy, so a text written again after a deletion survives.
         let merged = byText.values.filter { e in tomb[History.fingerprint(e.text)].map { e.date > $0 } ?? true }
             .sorted { $0.date < $1.date }.suffix(History.cap)
-        let changed = abs(merged.count - entries.count) + Set(merged.map(\.text)).symmetricDifference(entries.map(\.text)).count / 2
+        let changed = Set(merged.map(\.text)).symmetricDifference(entries.map(\.text)).count
         // Old tombstones aren't needed once every copy is gone; keep them 90 days.
         let cutoff = Date().addingTimeInterval(-90 * 24 * 3600)
-        deleted = tomb.filter { $0.value > cutoff }
-        entries = Array(merged)
-        save(notify: false)   // a merge isn't a local change: don't schedule another sync
+        let next = Store(entries: Array(merged), deleted: tomb.filter { $0.value > cutoff })
+        guard write(next) else { return nil }   // a merge must not schedule another sync
+        deleted = next.deleted
+        entries = next.entries
         return changed
     }
 
@@ -68,24 +102,47 @@ final class History {
     func count(app: String) -> Int { entries.filter { $0.app == app }.count }
 
     private func tombstone(_ list: [Entry]) { let now = Date(); for e in list { deleted[History.fingerprint(e.text)] = now } }
-    func deleteAll() { tombstone(entries); entries = []; save() }
-    func delete(app: String) { tombstone(entries.filter { $0.app == app }); entries.removeAll { $0.app == app }; save() }
+    func deleteAll() {
+        guard ensureLoaded() else { return }
+        tombstone(entries)
+        entries = []
+        save()
+    }
+
+    func delete(app: String) {
+        guard ensureLoaded() else { return }
+        tombstone(entries.filter { $0.app == app })
+        entries.removeAll { $0.app == app }
+        save()
+    }
+
     func delete(_ entry: Entry) {
+        guard ensureLoaded() else { return }
         tombstone([entry])
         entries.removeAll { $0.text == entry.text && $0.date == entry.date }
         save()
     }
 
-    private func save(notify: Bool = true) {
-        guard let d = try? JSONEncoder().encode(store), let sealed = Vault.seal(d) else { return }
-        try? sealed.write(to: url, options: .atomic)
+    private func save() {
+        guard isLoaded, write(store) else { return }
+        NotificationCenter.default.post(name: .historyChanged, object: nil)
+    }
+
+    private func write(_ store: Store) -> Bool {
+        guard let d = try? JSONEncoder().encode(store), let key = keyProvider(), let sealed = Vault.seal(d, with: key) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try sealed.write(to: url, options: .atomic)
+        } catch { return false }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        if notify { NotificationCenter.default.post(name: .historyChanged, object: nil) }
+        return true
     }
 
     func add(_ text: String, app: String?) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard t.count >= 15, t.count <= 300, entries.last?.text != t, !entries.contains(where: { $0.text == t }) else { return }
+        guard t.count >= 15, t.count <= 300 else { return }
+        guard ensureLoaded() else { return }
+        guard !entries.contains(where: { $0.text == t }) else { return }
         entries.append(Entry(text: t, date: Date(), app: app))
         if entries.count > History.cap { entries.removeFirst(entries.count - History.cap) }
         save()

@@ -126,9 +126,10 @@ final class ScreenContext {
             return true
         }
         if let f = field, f.width < window.width * 0.8 {
+            // Keep only the field's column even when it holds little or no text: a reply box beside a chat list
+            // shouldn't pick up other conversations, and without enough text the context is simply left out.
             let lo = f.minX - 24, hi = f.maxX + 24
-            let column = candidates.filter { min($0.rect.maxX, hi) - max($0.rect.minX, lo) >= $0.rect.width / 2 }
-            if column.reduce(0, { $0 + $1.text.count }) >= 40 { candidates = column }
+            candidates = candidates.filter { min($0.rect.maxX, hi) - max($0.rect.minX, lo) >= $0.rect.width / 2 }
         }
         let bottom = max(field?.maxY ?? caret.y, caret.y)
         func distance(_ l: Line) -> CGFloat {

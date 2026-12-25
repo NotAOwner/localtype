@@ -15,10 +15,12 @@ enum Vault {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                     kSecAttrAccount as String: account, kSecReturnData as String: true]
         var out: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data, data.count == 32 {
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        if status == errSecSuccess, let data = out as? Data, data.count == 32 {
             cached = SymmetricKey(data: data)
             return cached
         }
+        guard status == errSecItemNotFound else { return nil }
         let new = SymmetricKey(size: .bits256)
         let data = new.withUnsafeBytes { Data($0) }
         let add: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
@@ -57,16 +59,6 @@ enum Vault {
     static func seal(_ data: Data, with key: SymmetricKey) -> Data? { try? AES.GCM.seal(data, using: key).combined }
     static func open(_ data: Data, with key: SymmetricKey) -> Data? {
         guard let box = try? AES.GCM.SealedBox(combined: data) else { return nil }
-        return try? AES.GCM.open(box, using: key)
-    }
-
-    static func seal(_ data: Data) -> Data? {
-        guard let key = key() else { return nil }
-        return try? AES.GCM.seal(data, using: key).combined
-    }
-
-    static func open(_ data: Data) -> Data? {
-        guard let key = key(), let box = try? AES.GCM.SealedBox(combined: data) else { return nil }
         return try? AES.GCM.open(box, using: key)
     }
 }

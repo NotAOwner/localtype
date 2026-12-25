@@ -6,5 +6,6 @@ let package = Package(
     platforms: [.macOS("27.0")],
     targets: [
         .executableTarget(name: "LocalType", path: "Sources/LocalType"),
+        .testTarget(name: "LocalTypeTests", dependencies: ["LocalType"]),
     ]
 )

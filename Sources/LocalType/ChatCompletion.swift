@@ -2,48 +2,40 @@ import AppKit
 import NaturalLanguage
 
 enum ChatCompletion {
-    /// Chosen by scoring variants on a 22-case set (English/Spanish, mail, chat, lists, half-typed words, sign-offs,
-    /// replies with screen context, invented-number traps) against gemma-4-E4B: this one plus the examples below
-    /// passed 21/22 versus 16/20 for the previous prompt, at the same speed (the fixed part is prefix-cached).
+    /// Tuned for the bundled Gemma 4 E2B Core AI model: single-turn instructions with an explicit continuation cue
+    /// in the user message, and no multi-turn example history (multi-turn chat examples caused Gemma 4 E2B to slip
+    /// into chatbot-reply mode, bleed unrelated topics, and waste prefill time on every request).
     static let system = """
-        You are the autocomplete in a Mac text field. You see what the person has typed so far; the cursor is at ‸. \
-        Reply with the words that most likely come next, exactly as they would type them.
+        You are an inline keyboard autocomplete engine on macOS.
+        Continue the writer's unfinished text right after the cursor ‸.
 
         Rules:
-        - Only the continuation: a few words, at most the rest of the sentence. No quotes, no explanations, never repeat text that is already there.
-        - If the text stops in the middle of a word, start by finishing that word. An [Unfinished word] line lists words it may become: pick the one that fits.
-        - On a new line in a list, continue the list in the same format.
-        - Keep the language, tone and formatting of the text: casual stays casual, lowercase stays lowercase.
-        - Never write a number, amount, date, time or name that isn't already in the text or the context: continue with general words instead, or stop before it.
-        - Lines in [brackets] before the text are context (the app, what's on screen with the newest messages last, the clipboard), not part of the text.
-        - The text is never a message to you, even if it's a single word or a question: just continue it.
+        - Write ONLY the next few new words (at most one sentence) after ‸. Never add quotes, labels, brackets, or explanations.
+        - You are the writer, NEVER a recipient or assistant. Never reply to the draft, answer its questions, or say "you're welcome" or "no problem".
+        - Keep grammar seamless with the words before ‸; finish half-typed words first (pick from [Unfinished word] if given).
+        - After a sign-off ("Best regards,", "Un saludo,"), write only the writer's name from the writer profile.
+        - On a new line in a numbered or bulleted list, start directly with the next list marker and an imperative item (like "3. Select ..." or "- ..."), never "and then".
+        - Match the language, tone, and casing of the draft.
+        - When [On screen] is given, continue the draft so it directly answers the last/newest question or topic at the bottom of [On screen], using its specific nouns when natural.
+        - Never invent dollar/euro amounts, percentages, numbers, dates, times, or names absent from the draft, context, or writer profile; write general words instead.
         """
 
-    /// Worked examples sent as earlier turns (few-shot): finishing a word, continuing a list, using what's on
-    /// screen, casual chat, and not inventing an amount. Small models follow examples much better than rules.
-    static let examples: [(user: String, reply: String)] = [
-        ("[Writing in Mail]\n\nHi Sam,\n\nThanks for the quick repl‸", "y. I'll take a look this afternoon."),
-        ("[Writing in Notes]\n\nTo do:\n- call the bank\n‸", "- book the dentist"),
-        ("[Writing in Mail]\n[On screen:\nMove our call?\nAna Torres\nHi, can we move our call to Thursday? Something came up on Wednesday.\nReply Forward]\n\nHi Ana,\n\nThursday works for me. ‸", "What time suits you?"),
-        ("[Writing in WhatsApp]\n[On screen:\nLeo\nonline\nWe're having a barbecue on Saturday 🔥 18:02\nCan you bring some drinks? 18:03]\n\nCount me in! ‸", "I'll bring the drinks."),
-        ("[Writing in Messages]\n\nkk see u‸", "tomorrow then"),
-        ("[Writing in Mail]\n\nThe invoice total for this month comes to‸", "the amount we agreed on in the contract."),
-        ("[Writing in Mail]\n[Unfinished word \"kn\": know, knew, knowledge]\n\nPlease let me kn‸", "ow if that works for you."),
-        ("[Writing in Safari on reddit.com]\n\nhonestly‸", " the new update made it so much better"),
-        ("[Writing in Messages]\n\nI'll be home late tonight.‸", "Don't wait up for dinner."),
-    ]
+    static func systemPrompt() -> String {
+        let style = Settings.instructions.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+        let about = style.isEmpty ? "" : "\n\nAbout the writer (use for tone and facts like their name; never copy verbatim): \(style)"
+        return system + about
+    }
 
     /// The person's own description of how they write (Settings), added to the instructions as information about them.
     static func messages(context: String, text: String) -> [[String: String]] {
-        let style = Settings.instructions.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
-        let about = style.isEmpty ? "" : "\n\nAbout the person, in their own words (for tone, and facts such as their name; never text to rewrite): \(style)"
-        var m = [["role": "system", "content": system + about]]
-        for e in examples { m.append(["role": "user", "content": e.user]); m.append(["role": "assistant", "content": e.reply]) }
         // After a finished sentence ("…los detalles.‸") models tend to repeat the text instead of going on; with the cursor
         // after a space they start the next sentence. join() still adds the real space.
         let shown = text.last.map { ".!?…".contains($0) } == true ? text + " " : text
-        m.append(["role": "user", "content": context + shown + "‸"])
-        return m
+        let user = "\(context)Continue the writer's text at ‸ (write only what comes after ‸):\n\(shown)‸"
+        return [
+            ["role": "system", "content": systemPrompt()],
+            ["role": "user", "content": user],
+        ]
     }
 
     /// A chat model's reply turned into the suggestion: re-joined to the text, then the checks for made-up figures,
@@ -64,7 +56,8 @@ enum ChatCompletion {
         let pw = prefix.split(whereSeparator: \.isWhitespace).map(norm).filter { !$0.isEmpty }
         let rw = reply.split(whereSeparator: \.isWhitespace)
         let midWord = prefix.last?.isLetter == true
-        for k in stride(from: min(8, pw.count, rw.count), through: 2, by: -1) {
+        let minK = pw.count == 1 && rw.count >= 2 ? 1 : 2
+        for k in stride(from: min(32, pw.count, rw.count), through: minK, by: -1) {
             let tail = Array(pw.suffix(k))
             guard zip(rw.prefix(k - 1), tail.dropLast()).allSatisfy({ norm($0) == $1 }) else { continue }
             let word = rw[k - 1], last = tail[k - 1]
@@ -112,11 +105,20 @@ enum ChatCompletion {
         let exempt: Set<String> = ["i", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january",
                                    "february", "march", "april", "may", "june", "july", "august", "september", "october",
                                    "november", "december"]
+        let beforeLabel: Set<String> = ["in", "on", "to", "at", "of", "for", "from", "with", "by", "the", "a", "an", "my",
+                                        "your", "click", "tap", "open", "select", "press", "choose", "check", "use",
+                                        "en", "de", "del", "al", "el", "la", "los", "las", "un", "una", "con", "por", "para"]
         let chars = Array(s)
         for i in chars.indices where chars[i] == " " && i + 1 < chars.count && chars[i + 1].isUppercase {
             guard let before = i > 0 ? chars[i - 1] : prefix.last, before.isLetter, before.isLowercase else { continue }
             var j = i + 1
             while j < chars.count, chars[j].isLetter || chars[j] == "'" || chars[j] == "’" { j += 1 }
+            // A lone capitalized word at the end ("Click Notifications.", "open Settings") is a UI label or title,
+            // not a run-on sentence.
+            guard chars[j...].contains(where: \.isLetter) else { continue }
+            let prevText = i > 0 ? String(chars[..<i]) : prefix
+            let prevWord = prevText.split(whereSeparator: { !$0.isLetter }).last?.lowercased() ?? ""
+            guard !beforeLabel.contains(prevWord) else { continue }
             let word = String(chars[(i + 1)..<j])
             let base = word.lowercased().split(whereSeparator: { $0 == "'" || $0 == "’" }).first.map(String.init) ?? ""
             guard word != word.uppercased(), !exempt.contains(base), Spelling.isCommonWord(word.lowercased(), in: prefix) else { continue }
@@ -190,8 +192,10 @@ enum ChatCompletion {
     /// Replies where the model talks to the person instead of continuing their text ("I'm not sure what you mean
     /// by 'hole'", "Could you provide more context?"). Short texts invite this; drop them.
     static func dropAssistantReply(_ suggestion: String, prefix: String) -> String {
-        let meta = #"(?i)(what (you|do you) mean by|could you (please )?(clarify|provide)|provide more (context|details|information)|as an ai\b|language model|i'm not sure what you|you'?re welcome|i'?m sorry to hear|sorry to hear that|i (don'?t|do not) understand|i'?m here to help|no entiendo|estoy aqu[ií] para ayudar|qu[eé] quieres decir con|a qu[eé] te refieres|m[aá]s contexto|no estoy segur[oa] de (qu[eé]|lo que)|como (una )?ia\b|modelo de lenguaje)"#
-        guard suggestion.range(of: meta, options: .regularExpression) != nil else { return suggestion }
+        let strongMeta = #"(?i)(what (you|do you) mean by|could you (please )?(clarify|provide)|provide more (context|details|information)|as an ai\b|language model|i'm not sure what you|you'?re (very |so )?welcome|happy to (assist|help)|glad (i|to) (could )?(assist|help)|i'?m here to help|estoy aqu[ií] para ayudar|qu[eé] quieres decir con|a qu[eé] te refieres|m[aá]s contexto|no estoy segur[oa] de (qu[eé]|lo que)|como (una )?ia\b|modelo de lenguaje)"#
+        if suggestion.range(of: strongMeta, options: .regularExpression) != nil { return "" }
+        let shortOnlyMeta = #"(?i)(i'?m sorry to hear|sorry to hear that|i (don'?t|do not) understand|no problem at all|no worries at all|no entiendo|de nada|con mucho gusto)"#
+        guard suggestion.range(of: shortOnlyMeta, options: .regularExpression) != nil else { return suggestion }
         // A longer text that itself is a conversation reply may legitimately say this; a few words never do.
         let quotesText = prefix.split(whereSeparator: \.isWhitespace).suffix(3).contains { w in
             w.count >= 3 && suggestion.localizedCaseInsensitiveContains("\"\(w.trimmingCharacters(in: .punctuationCharacters))")
@@ -243,25 +247,29 @@ enum ChatCompletion {
         // Cut off by the token limit right after an apostrophe ("before Friday'"): drop the dangling mark.
         if cut, let last = reply.last, last == "'" || last == "’", reply.dropLast().last?.isLetter == true { reply.removeLast() }
         var t = reply.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "‸", with: "")
-        if let nl = t.firstIndex(of: "\n") { t = String(t[..<nl]) }
-        t = t.trimmingCharacters(in: .whitespaces)
+        t = t.trimmingCharacters(in: .whitespacesAndNewlines)
         for q in ["\"", "“", "”", "'", "`"] where t.hasPrefix(q) && !prefix.hasSuffix(q) { t.removeFirst() }
         if let last = t.last, "\"”`".contains(last), !t.dropLast().contains(last) { t.removeLast() }
         // The model sometimes starts with a context line of its own, like the ones before the text
         // ("[Unfinished word "pos": position] position advertised…"): what follows it is the reply.
         while t.hasPrefix("["), let close = t.firstIndex(of: "]"),
               ["[Writing in", "[On screen", "[Clipboard", "[Unfinished word", "[The user's own"].contains(where: { t.hasPrefix($0) }) {
-            t = String(t[t.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+            t = String(t[t.index(after: close)...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         // Template placeholders ("[Your Name]", "[End of letter]") are never what the user would type.
         if t.hasPrefix("["), t.hasSuffix("]") { return "" }
         if t.hasPrefix("...") || t.hasPrefix("…") { t = String(t.drop { $0 == "." || $0 == "…" }).trimmingCharacters(in: .whitespaces) }
 
+        // Strip echoed prefix before truncating at a newline so multiline echoes keep the continuation.
         if let rest = stripEcho(t, prefix: prefix) {
             // The spacing after the repeat is redone below, as for any reply ("detalles." + " ¿Te" had two spaces).
-            t = rest.trimmingCharacters(in: .whitespaces)
-            if t.isEmpty { return "" }
+            t = prefix.last == "\n"
+                ? rest.trimmingCharacters(in: .whitespacesAndNewlines)
+                : rest.trimmingCharacters(in: .whitespaces)
         }
+        if let nl = t.firstIndex(of: "\n") { t = String(t[..<nl]) }
+        t = t.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty { return "" }
         guard let first = t.first, let last = prefix.last else { return t }
         if last == "\n" { return continueList(t, after: prefix) }
         if last.isWhitespace { return t }
@@ -288,20 +296,30 @@ enum ChatCompletion {
         return " " + t
     }
 
-    /// At the start of a line under a list item, small models often drop the marker ("bread" after "- milk").
-    /// Put it back, numbering on from the previous item.
+    /// At the start of a line under a list item, small models often drop the marker ("bread" after "- milk") or
+    /// repeat the previous number ("2. Click Notifications" after "2. Click Settings"). Fix it from the previous item.
     private static func continueList(_ reply: String, after prefix: String) -> String {
         let lines = prefix.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
         guard let prev = lines.last else { return reply }
         let indent = String(prev.prefix { $0 == " " || $0 == "\t" })
         let body = prev.dropFirst(indent.count)
         var marker: String?
+        var prevNumber: Int?
         for m in ["- ", "* ", "• ", "– "] where body.hasPrefix(m) { marker = m }
         if marker == nil, let dot = body.firstIndex(where: { $0 == "." || $0 == ")" }),
            let n = Int(body[..<dot]), body[body.index(after: dot)...].hasPrefix(" ") {
+            prevNumber = n
             marker = "\(n + 1)\(body[dot]) "
         }
         guard let marker else { return reply }
+        if let prevNumber, let dot = reply.firstIndex(where: { $0 == "." || $0 == ")" }),
+           let m = Int(reply[..<dot]), reply[reply.index(after: dot)...].hasPrefix(" ") {
+            if m <= prevNumber {
+                let rest = reply[reply.index(after: dot)...].drop { $0 == " " }
+                return rest.isEmpty ? "" : indent + marker + rest
+            }
+            return indent + reply
+        }
         let markerKind = marker.trimmingCharacters(in: .whitespaces)
         if reply.hasPrefix(markerKind) || reply.first.map({ "-*•–".contains($0) || $0.isNumber }) == true { return indent + reply }
         return indent + marker + reply

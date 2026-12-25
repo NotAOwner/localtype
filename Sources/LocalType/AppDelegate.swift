@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
 
         NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
-            if !Settings.enabled { Controller.shared.dismiss() }
+            Controller.shared.resetWritingContext()
             self?.refresh()
             AccessoryButton.shared.update()
         }
@@ -130,7 +130,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var rules = Settings.domainRules
         rules[site] = !Settings.allowed(bundleID: frontmostID, domain: domain)
         Settings.domainRules = rules
-        Controller.shared.dismiss()
     }
 
     @objc private func toggleEnabled() { Settings.enabled.toggle() }
@@ -140,7 +139,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var rules = Settings.appRules
         rules[id] = !Settings.allowed(bundleID: id)
         Settings.appRules = rules
-        Controller.shared.dismiss()
     }
 
     /// localtype://settings/<page>, localtype://setup, localtype://models, localtype://history, localtype://toggle
@@ -179,8 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if accessibilityReady {
             setStatus("Preparing \(url.deletingPathExtension().lastPathComponent) on the Neural Engine…", ok: nil)
         }
-        CoreAIEngine.shared.preload(url, autocomplete: ChatCompletion.messages(context: "", text: ""),
-                                    maxTokens: Settings.effectiveMaxTokens) { [weak self] error in
+        CoreAIEngine.shared.preload(url) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self, self.accessibilityReady, ModelStore.inferenceURL == url else { return }
                 if let error {

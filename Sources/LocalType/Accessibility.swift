@@ -9,7 +9,10 @@ struct TextStyle {
 
 struct FieldContext {
     let element: AXUIElement
-    let prefix: String      // text before caret
+    private(set) var prefix: String      // text before caret (invisible characters removed, last 1500 characters)
+    /// Raw text before the caret as stored by the field (last 1500 characters), with the caret's absolute UTF-16
+    /// position in `caretIndex`, for tracking newly written text and accepted sentences.
+    private(set) var rawPrefix: String
     let caretRect: NSRect   // Cocoa screen coords (bottom-left origin)
     let lineHeight: CGFloat
     let bundleID: String?
@@ -17,7 +20,7 @@ struct FieldContext {
     let pid: pid_t
     /// Website host when the field is inside a web page (any browser), for per-website rules.
     let domain: String?
-    let caretIndex: Int
+    private(set) var caretIndex: Int
     let style: TextStyle?
     /// Text follows the caret on the same line (only with "complete inside existing text").
     let hasTextAfter: Bool
@@ -25,6 +28,27 @@ struct FieldContext {
     let textAfterMaxX: CGFloat?
     /// The "Try it" box in LocalType's own Setup window (read directly, never recorded).
     var isPractice = false
+    /// UTF-16 length after the caret. Moving over existing text changes this, appending text does not.
+    var trailingLength = 0
+
+    func sameField(as other: FieldContext) -> Bool {
+        pid == other.pid && bundleID == other.bundleID && domain == other.domain && isPractice == other.isPractice
+            && (isPractice || CFEqual(element, other.element))
+    }
+
+    func matches(_ other: FieldContext) -> Bool {
+        sameField(as: other) && caretIndex == other.caretIndex && trailingLength == other.trailingLength
+            && rawPrefix == other.rawPrefix && prefix == other.prefix
+    }
+
+    /// Expected state after synthetic typing, before the next Accessibility read.
+    func inserting(_ text: String) -> FieldContext {
+        var result = self
+        result.caretIndex += text.utf16.count
+        result.prefix = String((prefix + text).suffix(1500))
+        result.rawPrefix = String((rawPrefix + text).suffix(1500))
+        return result
+    }
 
     /// Where the person is writing, for the prompt: the app, plus the website when it's a web page
     /// ("Google Chrome on github.com"). Web-based apps that are the site itself (Discord) stay just the app.
@@ -101,17 +125,20 @@ enum AX {
 
         // Rich web editors (Discord, Slack…) keep zero-width characters in "empty" fields; they aren't text.
         let invisible: Set<Character> = ["\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}"]
-        let prefix = ns.substring(to: caret).filter { !invisible.contains($0) }
+        let rawPrefix = ns.substring(to: caret)
+        let prefix = rawPrefix.filter { !invisible.contains($0) }
         guard prefix.contains(where: { !$0.isWhitespace }) else { return nil }
 
         guard let (rect, h) = caretRect(el, caret: caret, text: ns) ?? markerCaretRect(el) else { return nil }
         let app = NSRunningApplication(processIdentifier: pid)
-        return FieldContext(element: el, prefix: String(prefix.suffix(1500)), caretRect: rect, lineHeight: h,
+        return FieldContext(element: el, prefix: String(prefix.suffix(1500)), rawPrefix: String(rawPrefix.suffix(1500)),
+                            caretRect: rect, lineHeight: h,
                             bundleID: app?.bundleIdentifier, appName: app?.localizedName, pid: pid, domain: webDomain(of: el),
                             caretIndex: caret, style: textStyle(el, at: caret - 1),
                             hasTextAfter: !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }),
                             textAfterMaxX: restOfLine.isEmpty ? nil
-                                : screenRect(el, location: caret, length: (String(restOfLine) as NSString).length)?.maxX)
+                                : screenRect(el, location: caret, length: (String(restOfLine) as NSString).length)?.maxX,
+                            trailingLength: ns.length - caret)
     }
 
     /// Frame of a text field in global top-left coordinates; nil for a whole web page (a rich editor that is the
@@ -225,10 +252,12 @@ enum AX {
         guard rect.height > 0 else { return nil }
         let me = ProcessInfo.processInfo.processIdentifier
         return FieldContext(element: AXUIElementCreateApplication(me), prefix: String(prefix.suffix(1500)),
+                            rawPrefix: String(prefix.suffix(1500)),
                             caretRect: NSRect(x: rect.minX, y: rect.minY, width: 0, height: rect.height), lineHeight: rect.height,
                             bundleID: Bundle.main.bundleIdentifier, appName: "LocalType", pid: me, domain: nil,
                             caretIndex: sel.location, style: TextStyle(font: tv.font ?? .systemFont(ofSize: 13), color: tv.textColor),
-                            hasTextAfter: !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }), textAfterMaxX: nil, isPractice: true)
+                            hasTextAfter: !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }), textAfterMaxX: nil, isPractice: true,
+                            trailingLength: ns.length - sel.location)
     }
 
     struct Selection {

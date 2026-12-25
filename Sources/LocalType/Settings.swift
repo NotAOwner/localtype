@@ -163,7 +163,11 @@ enum Settings {
     /// Sync the typing history between Macs through iCloud Drive (end-to-end encrypted with a passphrase).
     static var syncHistory: Bool {
         get { d.bool(forKey: "syncHistory") }
-        set { d.set(newValue, forKey: "syncHistory") }
+        set {
+            guard newValue != d.bool(forKey: "syncHistory") else { return }
+            d.set(newValue, forKey: "syncHistory")
+            Sync.update()
+        }
     }
     /// ":name" suggests an emoji.
     static var emojiCompletion: Bool {
@@ -213,11 +217,16 @@ enum Settings {
     }
     static var recordWriting: Bool {
         get { d.bool(forKey: "recordWriting") }
-        set { d.set(newValue, forKey: "recordWriting") }
+        set {
+            guard newValue != d.bool(forKey: "recordWriting") else { return }
+            d.set(newValue, forKey: "recordWriting")
+            Sync.update()
+            notify()
+        }
     }
     static var recordWithoutAccept: Bool {
         get { (d.object(forKey: "recordWithoutAccept") == nil ? true : d.bool(forKey: "recordWithoutAccept")) }
-        set { d.set(newValue, forKey: "recordWithoutAccept") }
+        set { d.set(newValue, forKey: "recordWithoutAccept"); notify() }
     }
     /// 0 = off … 1 = max (how many of your own past sentences are shown to the model).
     static var personalization: Double {

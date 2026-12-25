@@ -14,6 +14,9 @@ enum AppPaths {
     /// Moves history out of the pre-rename folder and copies old preferences.
     /// Safe to call on every launch.
     static func migrateLegacyData() {
+        // A scratch destination must never pull in the user's real history or models.
+        guard ProcessInfo.processInfo.environment["LOCALTYPE_SUPPORT_DIR"] == nil,
+              CommandLine.arguments.dropFirst().first?.hasPrefix("--selftest") != true else { return }
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let old = base.appendingPathComponent("Cotypist", isDirectory: true)

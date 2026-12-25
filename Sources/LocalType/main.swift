@@ -11,8 +11,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest" {
     let url = URL(fileURLWithPath: args[0])
     let texts = args.dropFirst()
     let started = Date()
-    CoreAIEngine.shared.preload(url, autocomplete: ChatCompletion.messages(context: "", text: ""),
-                                maxTokens: Settings.effectiveMaxTokens) { error in
+    CoreAIEngine.shared.preload(url) { error in
         DispatchQueue.main.async {
             if let error { print(error.localizedDescription); exit(1) }
             print("Apple Neural Engine model loaded in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
@@ -45,18 +44,17 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest" {
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--selftest-cancel" {
     let url = URL(fileURLWithPath: CommandLine.arguments[2])
     let engine = CoreAIEngine.shared
-    let messages = ChatCompletion.messages(context: "", text: "Write a long story about a day at the beach.")
-    engine.preload(url, autocomplete: messages, maxTokens: 512) { error in
+    engine.preload(url) { error in
         DispatchQueue.main.async {
             if let error { print(error.localizedDescription); exit(1) }
             var invalidated = false
+            let messages = [["role": "user", "content": "Write a long story about a day at the beach."]]
             engine.generate(url: url, messages: messages, maxTokens: 512, request: .completion) { result in
                 DispatchQueue.main.async { invalidated = result == nil }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
                 let start = Date()
-                let next = ChatCompletion.messages(context: "", text: "Thanks for the update, I'll")
-                engine.generate(url: url, messages: next, maxTokens: 12, request: .completion) { result in
+                engine.generate(url: url, messages: [["role": "user", "content": "Say hello."]], maxTokens: 6, request: .completion) { result in
                     DispatchQueue.main.async {
                         let reply = try? result?.get()
                         let ok = invalidated && reply?.isEmpty == false
@@ -136,16 +134,17 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-fie
 // Sync check: LocalType --selftest-sync — two simulated Macs in a scratch folder (run with LOCALTYPE_SUPPORT_DIR set).
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-sync" {
     guard ProcessInfo.processInfo.environment["LOCALTYPE_SUPPORT_DIR"] != nil else { print("set LOCALTYPE_SUPPORT_DIR"); exit(2) }
-    let cloud = AppPaths.support.appendingPathComponent("icloud", isDirectory: true)
-    Sync.override = cloud
+    let scratch = AppPaths.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let cloud = scratch.appendingPathComponent("icloud", isDirectory: true)
     try? FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
     var ok = true
     func check(_ name: String, _ cond: Bool) { print((cond ? "PASS " : "FAIL ") + name); ok = ok && cond }
     let t0 = Date()
     let key = Sync.deriveKey("correct horse battery")!
     check("key derivation is deterministic (\(Int(Date().timeIntervalSince(t0) * 1000)) ms)", Sync.deriveKey("correct horse battery")! == key)
-    History.shared.add("This sentence was written on Mac A and stays.", app: "com.apple.TextEdit")
-    History.shared.add("This one from Mac A gets deleted on Mac B later.", app: "com.apple.TextEdit")
+    let history = History(directory: scratch) { key }
+    history.add("This sentence was written on Mac A and stays.", app: "com.apple.TextEdit")
+    history.add("This one from Mac A gets deleted on Mac B later.", app: "com.apple.TextEdit")
     let doomed = History.fingerprint("This one from Mac A gets deleted on Mac B later.")
     // Mac B: one new sentence, and a deletion of A's second sentence.
     let b = History.Store(entries: [.init(text: "A sentence that was typed on Mac B instead.", date: Date(), app: "com.tinyspeck.slackmacgap")],
@@ -154,21 +153,22 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-syn
     // Mac C uses another passphrase: must be skipped and reported, not crash or corrupt anything.
     let c = History.Store(entries: [.init(text: "Mac C has a different passphrase entirely.", date: Date(), app: nil)], deleted: [:])
     try? Vault.seal(try! JSONEncoder().encode(c), with: Sync.deriveKey("another passphrase")!)!.write(to: cloud.appendingPathComponent("history-macc.lthist"))
-    let result = Sync.run(key: key)
+    let result = Sync.run(key: key, history: history, folder: cloud, deviceID: "maca")
     if case .failed(let why) = result { print("result: \(why)") } else { print("result: \(result)") }
-    let texts = Set(History.shared.entries.map(\.text))
+    let texts = Set(history.entries.map(\.text))
     check("kept local sentence", texts.contains("This sentence was written on Mac A and stays."))
     check("merged Mac B's sentence", texts.contains("A sentence that was typed on Mac B instead."))
     check("applied Mac B's deletion", !texts.contains("This one from Mac A gets deleted on Mac B later."))
     check("skipped the other passphrase", !texts.contains("Mac C has a different passphrase entirely."))
     if case .failed(let why) = result { check("reported the other passphrase", why.contains("different sync passphrase")) } else { check("reported the other passphrase", false) }
-    let mine = cloud.appendingPathComponent("history-\(Sync.deviceID).lthist")
+    let mine = cloud.appendingPathComponent("history-maca.lthist")
     let raw = (try? Data(contentsOf: mine)) ?? Data()
     check("own file is encrypted (no plain text inside)", !raw.isEmpty && !(String(decoding: raw, as: UTF8.self).contains("Mac A")))
     let back = Vault.open(raw, with: key).flatMap { try? JSONDecoder().decode(History.Store.self, from: $0) }
     check("own file decrypts with the key and carries the deletion", back?.deleted[doomed] != nil && back?.entries.count == 2)
-    let local = (try? Data(contentsOf: AppPaths.support.appendingPathComponent("history.enc"))) ?? Data()
+    let local = (try? Data(contentsOf: scratch.appendingPathComponent("history.enc"))) ?? Data()
     check("local history file is encrypted", !local.isEmpty && !String(decoding: local, as: UTF8.self).contains("Mac B"))
+    try? FileManager.default.removeItem(at: scratch)
     print(ok ? "ALL PASSED" : "SOME FAILED")
     exit(ok ? 0 : 1)
 }
@@ -177,8 +177,12 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-syn
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-labs" {
     let llm = LLM()
     let prefix = "Thanks for the update. I think we should"
-    llm.list(system: Controller.alternativesPrompt, user: "[Writing in Mail]\n\n" + prefix + "‸", count: 5) { alts in
-        print("alternatives after \"\(prefix)\": " + alts.map { ChatCompletion.join(Controller.continuingCase($0, after: prefix), after: prefix).debugDescription }.joined(separator: ", "))
+    llm.list(system: Controller.alternativesPrompt, user: Controller.alternativesUserPrompt(place: "Mail", prefix: prefix), count: 6) { alts in
+        let cleaned = Array(alts.map {
+            let joined = ChatCompletion.join(Controller.continuingCase($0, after: prefix), after: prefix)
+            return ChatCompletion.dropAssistantReply(joined, prefix: prefix)
+        }.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.prefix(5))
+        print("alternatives after \"\(prefix)\": " + cleaned.map(\.debugDescription).joined(separator: ", "))
         print("case: \(Controller.continuingCase("Moving forward", after: "we should")) / \(Controller.continuingCase("I agree", after: "and")) / \(Controller.continuingCase("Laura said", after: "and")) / \(Controller.continuingCase("Great idea", after: "Done."))")
         let user = "Passage: …The results were «good», but the second test took much longer than expected.…\n\nReplace: good"
         llm.list(system: Controller.synonymsPrompt, user: user, count: 5) { syns in

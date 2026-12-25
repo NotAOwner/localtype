@@ -13,14 +13,6 @@ enum Sync {
     }
     static var available: Bool { FileManager.default.fileExists(atPath: iCloudDrive.path) }
 
-    /// The folder used for sync (`override` lets the self-test use a scratch folder).
-    static var override: URL?
-    static var folder: URL? {
-        let dir = override ?? (available ? iCloudDrive.appendingPathComponent("LocalType", isDirectory: true) : nil)
-        if let dir { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-        return dir
-    }
-
     static var deviceID: String {
         if let id = UserDefaults.standard.string(forKey: "syncDeviceID") { return id }
         let id = UUID().uuidString.prefix(8).lowercased()
@@ -47,13 +39,28 @@ enum Sync {
     enum Result { case ok(added: Int, macs: Int), failed(String) }
 
     /// Writes this Mac's history and merges the other Macs' files.
-    static func run(key: SymmetricKey? = Vault.syncKey) -> Result {
-        guard let folder else { return .failed("iCloud Drive isn't turned on for this Mac.") }
-        guard let key else { return .failed("Set a sync passphrase first.") }
+    static func run() -> Result {
+        guard available else { return .failed("iCloud Drive isn't turned on for this Mac.") }
+        guard let key = Vault.syncKey else { return .failed("Set a sync passphrase first.") }
+        let folder = iCloudDrive.appendingPathComponent("LocalType", isDirectory: true)
+        let result = run(key: key, history: .shared, folder: folder, deviceID: deviceID)
+        if case .ok = result { UserDefaults.standard.set(Date(), forKey: "lastSync") }
+        return result
+    }
+
+    static func run(key: SymmetricKey, history: History, folder: URL, deviceID: String) -> Result {
+        // Never merge into or write from a history that couldn't be read: its saved entries would be lost.
+        guard history.ensureLoaded() else {
+            return .failed("This Mac's history couldn't be read, so nothing was synced.")
+        }
         let fm = FileManager.default
         // Merge first, so this Mac's file also carries what it just learned.
         var others: [History.Store] = [], unreadable = 0
-        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        let files: [URL]
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        } catch { return .failed("Couldn't read iCloud Drive: \(error.localizedDescription)") }
         for f in files where f.lastPathComponent.hasPrefix("history-") && !f.lastPathComponent.contains(deviceID) {
             if f.pathExtension == "icloud" {   // not downloaded yet: ask iCloud for it, pick it up next time
                 try? fm.startDownloadingUbiquitousItem(at: f)
@@ -65,13 +72,14 @@ enum Sync {
             }
             others.append(store)
         }
-        let changed = History.shared.merge(others)
-        guard let d = try? JSONEncoder().encode(History.shared.store), let sealed = Vault.seal(d, with: key) else {
+        guard let changed = history.merge(others) else {
+            return .failed("Couldn't save this Mac's history. The iCloud copy was left unchanged.")
+        }
+        guard let d = try? JSONEncoder().encode(history.store), let sealed = Vault.seal(d, with: key) else {
             return .failed("Couldn't encrypt the history.")
         }
         do { try sealed.write(to: folder.appendingPathComponent("history-\(deviceID).lthist"), options: .atomic) }
         catch { return .failed("Couldn't write to iCloud Drive: \(error.localizedDescription)") }
-        UserDefaults.standard.set(Date(), forKey: "lastSync")
         if unreadable > 0 { return .failed("\(unreadable) Mac(s) use a different sync passphrase; their history was skipped.") }
         return .ok(added: changed, macs: others.count + 1)
     }
@@ -80,27 +88,62 @@ enum Sync {
 
     // MARK: Schedule
 
-    private static var timer: Timer?
-    private static var pending: DispatchWorkItem?
-    private static var observer: NSObjectProtocol?
+    private static let schedule = Schedule(enabled: { Settings.syncHistory && Settings.recordWriting },
+                                           sync: { _ = run() })
 
-    /// Starts or stops automatic sync (at launch, every 10 minutes, and shortly after the history changes).
-    static func update() {
-        guard Settings.syncHistory, Settings.recordWriting, Vault.syncKey != nil else {
-            timer?.invalidate(); timer = nil
-            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
-            return
+    /// Reconcile at launch and whenever the recording, sync or passphrase setting changes.
+    static func update() { schedule.update() }
+
+    final class Schedule {
+        private let enabled: () -> Bool
+        private let sync: () -> Void
+        private var timer: Timer?
+        private var observer: NSObjectProtocol?
+        private(set) var pending: DispatchWorkItem?
+
+        init(enabled: @escaping () -> Bool, sync: @escaping () -> Void) {
+            self.enabled = enabled
+            self.sync = sync
         }
-        if timer == nil {
-            timer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in runInBackground() }
-            observer = NotificationCenter.default.addObserver(forName: .historyChanged, object: nil, queue: .main) { _ in
-                pending?.cancel()
-                let w = DispatchWorkItem { runInBackground() }
-                pending = w
-                DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: w)
+
+        deinit { stop() }
+
+        func update() {
+            guard enabled() else { return stop() }
+            if timer == nil {
+                timer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.runIfEnabled() }
+                observer = NotificationCenter.default.addObserver(forName: .historyChanged, object: nil, queue: .main) { [weak self] _ in
+                    self?.scheduleChange()
+                }
             }
+            pending?.cancel()
+            pending = nil
+            sync()
         }
-        runInBackground()
+
+        private func scheduleChange() {
+            pending?.cancel()
+            let job = DispatchWorkItem { [weak self] in
+                self?.pending = nil
+                self?.runIfEnabled()
+            }
+            pending = job
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: job)
+        }
+
+        private func runIfEnabled() {
+            guard enabled() else { return stop() }
+            sync()
+        }
+
+        private func stop() {
+            timer?.invalidate()
+            timer = nil
+            pending?.cancel()
+            pending = nil
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+        }
     }
 
     /// History is main-thread confined; the work is small (a few hundred KB at most), so it runs right here.
