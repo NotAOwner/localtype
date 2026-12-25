@@ -23,4 +23,11 @@ final class ScreenContextTests: XCTestCase {
         let ownText = ScreenContext.Line(text: "5ure", rect: CGRect(x: 270, y: 462, width: 40, height: 14))
         XCTAssertEqual(selection([sidebar, message, ownText]), "Coffee later?")
     }
+
+    func testLatestMessageSkipsStatusAndComposerChrome() {
+        let screen = "Laura\niMessage\nToday 18:20\nAre you still coming to the concert on Friday?\nDelivered"
+        XCTAssertEqual(ScreenContext.latestMessage(in: screen), "Are you still coming to the concert on Friday?")
+        let whatsapp = "Mamá\nen línea\n¿Vienes a comer el domingo? Hago paella 🥘 12:03\n¿Traes tú el postre? 12:04"
+        XCTAssertEqual(ScreenContext.latestMessage(in: whatsapp), "¿Traes tú el postre? 12:04")
+    }
 }

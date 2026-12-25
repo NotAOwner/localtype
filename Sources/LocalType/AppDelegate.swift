@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let update = NSMenuItem(title: "", action: #selector(openUpdate), keyEquivalent: "")
     private let today = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var accessibilityReady = false
+    private var wasEnabled = Settings.enabled
     private var permissionTimer: Timer?
     private var frontmostID: String?
 
@@ -39,9 +40,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
 
         NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
             Controller.shared.resetWritingContext()
-            self?.refresh()
+            self.refresh()
             AccessoryButton.shared.update()
+            if !Settings.enabled, self.wasEnabled {
+                CoreAIEngine.shared.unload()
+                if self.accessibilityReady { self.setStatus("Paused · Model unloaded", ok: nil) }
+            } else if Settings.enabled, !self.wasEnabled {
+                self.checkModel()
+            }
+            self.wasEnabled = Settings.enabled
         }
         AccessoryButton.shared.openMenu = { [weak self] point in
             guard let menu = self?.item.menu else { return }
@@ -166,6 +175,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let store = ModelStore.shared
         if ModelStore.installedURL(for: store.activeName) == nil, let model = store.list().first {
             store.activeName = model.name
+            return
+        }
+        if !Settings.enabled {
+            CoreAIEngine.shared.unload()
+            if accessibilityReady { setStatus("Paused · Model unloaded", ok: nil) }
             return
         }
         guard let url = ModelStore.inferenceURL else {

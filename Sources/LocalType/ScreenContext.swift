@@ -176,6 +176,22 @@ final class ScreenContext {
         return out.map(\.text).joined(separator: "\n")
     }
 
+    /// The newest substantive line in a multi-line screen capture, skipping short UI status or composer labels.
+    static func latestMessage(in screen: String) -> String? {
+        let lines = screen.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard lines.count >= 2 else { return nil }
+        let chrome: Set<String> = ["delivered", "read", "sent", "seen", "typing...", "online", "en línea",
+                                   "reply", "forward", "reply forward", "add a comment", "imessage", "sms"]
+        for line in lines.reversed() {
+            let lower = line.lowercased()
+            if chrome.contains(lower) || lower.hasPrefix("message #") || lower.hasPrefix("message @") { continue }
+            if lower.range(of: #"^\d+\s+comments?\b"#, options: .regularExpression) != nil { continue }
+            if line.split(whereSeparator: \.isWhitespace).count < 3 { continue }
+            return line
+        }
+        return nil
+    }
+
     /// Accurate recognition in the user's preferred languages. Explicit languages matter: automatic language
     /// detection costs ~14 s per image, versus ~130 ms (after a one-time model load) with a fixed list.
     private static func makeRequest() -> VNRecognizeTextRequest {

@@ -59,4 +59,20 @@ final class ChatCompletionTests: XCTestCase {
         XCTAssertEqual(ChatCompletion.cutRunOn("y You're welcome!", prefix: "Thanks for the repl"), "y")
         XCTAssertEqual(ChatCompletion.cutRunOn("nión Mañana tengo clase", prefix: "Mañana tengo la reu"), "nión")
     }
+
+    func testDropDoubledCliticRemovesRepeatedSpanishPronoun() {
+        XCTAssertEqual(ChatCompletion.dropDoubledClitic(" te preguntar sobre el proyecto.",
+                                                        prefix: "Buenos días Marta,\n\nTe escribo para"),
+                       " preguntar sobre el proyecto.")
+        XCTAssertEqual(ChatCompletion.dropDoubledClitic(" preguntarte sobre el proyecto.",
+                                                        prefix: "Buenos días Marta,\n\nTe escribo para"),
+                       " preguntarte sobre el proyecto.")
+    }
+
+    func testAdvanceSuggestionMatchesTypedPrefix() {
+        XCTAssertEqual(Controller.advanceSuggestion(" appreciate it.", typed: " "), "appreciate it.")
+        XCTAssertEqual(Controller.advanceSuggestion("appreciate it.", typed: "a"), "ppreciate it.")
+        XCTAssertNil(Controller.advanceSuggestion("appreciate it.", typed: "x"))
+        XCTAssertNil(Controller.advanceSuggestion("appreciate it.", typed: ""))
+    }
 }

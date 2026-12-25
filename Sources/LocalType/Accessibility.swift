@@ -107,29 +107,46 @@ enum AX {
         guard subrole != "AXSearchField" else { return nil }
         guard role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole || role == "AXWebArea" || role == nil else { return nil }
 
-        guard let value: String = attr(el, kAXValueAttribute) else { return nil }
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
               let rangeRef else { return nil }
         var range = CFRange()
         guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range), range.length == 0 else { return nil }
 
-        let ns = value as NSString
         let caret = range.location
-        guard caret > 0, caret <= ns.length else { return nil }
+        guard caret > 0 else { return nil }
+
+        // Read only a small window around the caret over Accessibility IPC when supported, avoiding full-document copies.
+        let rawPrefix: String
+        let after: String
+        let trailingLength: Int
+        if let total: Int = attr(el, kAXNumberOfCharactersAttribute), caret <= total,
+           let windowPrefix = stringForRange(el, location: max(0, caret - 1500), length: min(caret, 1500)) {
+            rawPrefix = windowPrefix
+            trailingLength = total - caret
+            after = trailingLength > 0 ? (stringForRange(el, location: caret, length: min(trailingLength, 256)) ?? "") : ""
+        } else {
+            guard let value: String = attr(el, kAXValueAttribute) else { return nil }
+            let ns = value as NSString
+            guard caret <= ns.length else { return nil }
+            let start = max(0, caret - 1500)
+            rawPrefix = ns.substring(with: NSRange(location: start, length: caret - start))
+            trailingLength = ns.length - caret
+            after = trailingLength > 0 ? ns.substring(with: NSRange(location: caret, length: min(trailingLength, 256))) : ""
+        }
 
         // Only complete at end of line (nothing but whitespace after caret on this line).
-        let after = ns.substring(from: caret)
         let restOfLine = after.prefix { $0 != "\n" }
         guard Settings.completeInside || restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }) else { return nil }
 
         // Rich web editors (Discord, Slack…) keep zero-width characters in "empty" fields; they aren't text.
         let invisible: Set<Character> = ["\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}"]
-        let rawPrefix = ns.substring(to: caret)
         let prefix = rawPrefix.filter { !invisible.contains($0) }
         guard prefix.contains(where: { !$0.isWhitespace }) else { return nil }
 
-        guard let (rect, h) = caretRect(el, caret: caret, text: ns) ?? markerCaretRect(el) else { return nil }
+        guard let (rect, h) = caretRect(el, caret: caret, prevChar: rawPrefix.utf16.last,
+                                        nextChar: after.utf16.first, hasNext: trailingLength > 0) ?? markerCaretRect(el)
+        else { return nil }
         let app = NSRunningApplication(processIdentifier: pid)
         return FieldContext(element: el, prefix: String(prefix.suffix(1500)), rawPrefix: String(rawPrefix.suffix(1500)),
                             caretRect: rect, lineHeight: h,
@@ -138,7 +155,18 @@ enum AX {
                             hasTextAfter: !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }),
                             textAfterMaxX: restOfLine.isEmpty ? nil
                                 : screenRect(el, location: caret, length: (String(restOfLine) as NSString).length)?.maxX,
-                            trailingLength: ns.length - caret)
+                            trailingLength: trailingLength)
+    }
+
+    private static func stringForRange(_ el: AXUIElement, location: Int, length: Int) -> String? {
+        guard length >= 0 else { return nil }
+        if length == 0 { return "" }
+        var r = CFRange(location: location, length: length)
+        guard let rv = AXValueCreate(.cfRange, &r) else { return nil }
+        var out: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(el, kAXStringForRangeParameterizedAttribute as CFString, rv, &out) == .success,
+              let text = out as? String else { return nil }
+        return text
     }
 
     /// Frame of a text field in global top-left coordinates; nil for a whole web page (a rich editor that is the
@@ -157,20 +185,34 @@ enum AX {
         return attr(w, kAXTitleAttribute)
     }
 
+    private static var domainCache: (element: AXUIElement, title: String?, domain: String?, date: Date)?
+
     /// Host of the web page containing `el`: walks up to the AXWebArea and reads its URL (http/https only).
+    /// Stops at the window boundary and caches briefly per element + window title to avoid repeated IPC walks.
     static func webDomain(of el: AXUIElement) -> String? {
+        let title = windowTitle(of: el)
+        if let cached = domainCache, CFEqual(cached.element, el), cached.title == title,
+           Date().timeIntervalSince(cached.date) < 1.5 {
+            return cached.domain
+        }
+        var found: String?
         var cur: AXUIElement? = el
         for _ in 0..<40 {
-            guard let e = cur else { return nil }
-            if (attr(e, kAXRoleAttribute) as String?) == "AXWebArea" {
-                guard let url: URL = attr(e, kAXURLAttribute), let scheme = url.scheme, scheme.hasPrefix("http"),
-                      var host = url.host?.lowercased() else { return nil }
-                if host.hasPrefix("www.") { host.removeFirst(4) }
-                return host
+            guard let e = cur else { break }
+            let role: String? = attr(e, kAXRoleAttribute)
+            if role == "AXWebArea" {
+                if let url: URL = attr(e, kAXURLAttribute), let scheme = url.scheme, scheme.hasPrefix("http"),
+                   var host = url.host?.lowercased() {
+                    if host.hasPrefix("www.") { host.removeFirst(4) }
+                    found = host
+                }
+                break
             }
+            if role == kAXWindowRole || role == kAXApplicationRole { break }
             cur = attr(e, kAXParentAttribute)
         }
-        return nil
+        domainCache = (el, title, found, Date())
+        return found
     }
 
     /// Font and color of the character at `index`, from the field's attributed string.
@@ -277,18 +319,32 @@ enum AX {
         let role: String? = attr(el, kAXRoleAttribute), subrole: String? = attr(el, kAXSubroleAttribute)
         guard role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole,
               subrole != kAXSecureTextFieldSubrole, subrole != "AXSearchField",
-              let value: String = attr(el, kAXValueAttribute), let rv: AXValue = attr(el, kAXSelectedTextRangeAttribute) else { return nil }
+              let rv: AXValue = attr(el, kAXSelectedTextRangeAttribute) else { return nil }
         var range = CFRange()
         guard AXValueGetValue(rv, .cfRange, &range), range.length > 0, range.length <= 40 else { return nil }
-        let ns = value as NSString
-        guard range.location + range.length <= ns.length else { return nil }
-        let text = ns.substring(with: NSRange(location: range.location, length: range.length)).trimmingCharacters(in: .whitespaces)
+        let selected: String
+        let before: String
+        let after: String
+        if let total: Int = attr(el, kAXNumberOfCharactersAttribute), range.location + range.length <= total,
+           let text = stringForRange(el, location: range.location, length: range.length) {
+            selected = text
+            let beforeStart = max(0, range.location - 200)
+            let afterEnd = min(total, range.location + range.length + 120)
+            before = stringForRange(el, location: beforeStart, length: range.location - beforeStart) ?? ""
+            after = stringForRange(el, location: range.location + range.length, length: afterEnd - range.location - range.length) ?? ""
+        } else {
+            guard let value: String = attr(el, kAXValueAttribute) else { return nil }
+            let ns = value as NSString
+            guard range.location + range.length <= ns.length else { return nil }
+            selected = ns.substring(with: NSRange(location: range.location, length: range.length))
+            let beforeStart = max(0, range.location - 200), afterEnd = min(ns.length, range.location + range.length + 120)
+            before = ns.substring(with: NSRange(location: beforeStart, length: range.location - beforeStart))
+            after = ns.substring(with: NSRange(location: range.location + range.length, length: afterEnd - range.location - range.length))
+        }
+        let text = selected.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty, !text.contains("\n"), text.split(separator: " ").count <= 4, text.contains(where: \.isLetter),
               let rect = screenRect(el, location: range.location, length: range.length) else { return nil }
-        let beforeStart = max(0, range.location - 200), afterEnd = min(ns.length, range.location + range.length + 120)
-        return Selection(element: el, text: text, rect: rect,
-                         before: ns.substring(with: NSRange(location: beforeStart, length: range.location - beforeStart)),
-                         after: ns.substring(with: NSRange(location: range.location + range.length, length: afterEnd - range.location - range.length)))
+        return Selection(element: el, text: text, rect: rect, before: before, after: after)
     }
 
     /// The focused element of a given app (works while our own menu is open).
@@ -310,8 +366,9 @@ enum AX {
     /// Where the caret sits, as a zero-width rect in Cocoa coordinates, plus the line height.
     /// Normally the right edge of the character before the caret; right after a line break that character
     /// is on the previous line, so use the insertion point itself or the start of the next character.
-    private static func caretRect(_ el: AXUIElement, caret: Int, text: NSString) -> (NSRect, CGFloat)? {
-        let prev = text.character(at: caret - 1)
+    private static func caretRect(_ el: AXUIElement, caret: Int, prevChar: UInt16?, nextChar: UInt16?,
+                                  hasNext: Bool) -> (NSRect, CGFloat)? {
+        guard let prev = prevChar else { return nil }
         let atLineStart = prev == 10 || prev == 13 || prev == 0x2028 || prev == 0x2029
         var x: CGFloat, top: CGFloat, height: CGFloat
         if !atLineStart {
@@ -322,7 +379,7 @@ enum AX {
             let isBelow = { (r: CGRect) in prevLine == nil || r.minY >= prevLine!.maxY - 1 }
             if let r = bounds(el, caret, 0), r.height > 0, isBelow(r) {
                 x = r.minX; top = r.minY; height = r.height
-            } else if caret < text.length, text.character(at: caret) != 10, let r = bounds(el, caret, 1), isBelow(r) {
+            } else if hasNext, nextChar != 10, let r = bounds(el, caret, 1), isBelow(r) {
                 x = r.minX; top = r.minY; height = r.height
             } else if let r = bounds(el, caret, 0), let p = prevLine {
                 // NSTextView (TextEdit, Mail…) reports an empty last line's insertion point at the left margin

@@ -25,7 +25,7 @@ A macOS menu-bar app that suggests how to finish your sentence in **any app**, u
 
 ## Download
 
-Get `LocalType-<version>.zip` from [Releases](https://github.com/ramirobuisan/localtype/releases), unzip it and move LocalType.app to Applications. The app isn't notarized, so the first time macOS blocks it: open System Settings → Privacy & Security and click "Open Anyway". The setup window then walks you through permissions and the model.
+Get `LocalType-<version>.zip` from [Releases](https://github.com/NotAOwner/localtype/releases), unzip it and move LocalType.app to Applications. The app isn't notarized, so the first time macOS blocks it: open System Settings → Privacy & Security and click "Open Anyway". The setup window then walks you through permissions and the model.
 
 ## Build
 

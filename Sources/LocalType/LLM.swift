@@ -36,32 +36,41 @@ final class LLM {
         // Context goes in as short bracketed lines before the text. Keep the most stable context first.
         // The person's style is part of the chat instructions (ChatCompletion.messages): as a line before the text,
         // models took "keep your sentences short" as an order to rewrite the text.
-        var header = ""
-        if let appName { header += "[Writing in \(appName)]\n" }
-        if let screen, !screen.isEmpty { header += "[On screen:\n\(screen)]\n" }
+        var stable = ""
+        if let appName { stable += "[Writing in \(appName)]\n" }
+        if let screen, !screen.isEmpty {
+            stable += "[On screen:\n\(screen)]\n"
+            if let latest = ScreenContext.latestMessage(in: screen) {
+                stable += "[Latest message on screen: \(latest)]\n"
+            }
+        }
         if Settings.useClipboard, let clip = NSPasteboard.general.string(forType: .string) {
             let c = clip.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
-            if !c.isEmpty { header += "[Clipboard: \(c.prefix(400))]\n" }
+            if !c.isEmpty { stable += "[Clipboard: \(c.prefix(400))]\n" }
         }
+        var dynamic = ""
         if Settings.recordWriting {
             let n = Int((Settings.personalization * 4).rounded())
             let ex = History.shared.relevant(to: prefix, limit: n)
-            if !ex.isEmpty { header += "[The user's own phrasing: " + ex.map { "\"\($0)\"" }.joined(separator: " ") + "]\n" }
+            if !ex.isEmpty { dynamic += "[The user's own phrasing: " + ex.map { "\"\($0)\"" }.joined(separator: " ") + "]\n" }
         }
-        header += ChatCompletion.unfinishedWordHint(prefix) ?? ""
+        dynamic += ChatCompletion.unfinishedWordHint(prefix) ?? ""
+        let header = stable + dynamic
         let context = header.isEmpty ? "" : header + "\n"
-        Self.complete(url: url, context: context, prefix: prefix, maxTokens: Settings.effectiveMaxTokens,
+        Self.complete(url: url, context: context, stableContext: stable.isEmpty ? nil : stable,
+                      prefix: prefix, maxTokens: Settings.effectiveMaxTokens,
                       preview: preview, completion: completion)
     }
 
-    static func complete(url: URL, context: String, prefix: String, maxTokens: Int, preview: ((String) -> Void)? = nil,
-                         completion: @escaping (String?) -> Void) {
-        complete(url: url, context: context, prefix: prefix, maxTokens: maxTokens, allowEchoRetry: true,
-                 preview: preview, completion: completion)
+    static func complete(url: URL, context: String, stableContext: String? = nil, prefix: String, maxTokens: Int,
+                         preview: ((String) -> Void)? = nil, completion: @escaping (String?) -> Void) {
+        complete(url: url, context: context, stableContext: stableContext, prefix: prefix, maxTokens: maxTokens,
+                 allowEchoRetry: true, preview: preview, completion: completion)
     }
 
-    private static func complete(url: URL, context: String, prefix: String, maxTokens: Int, allowEchoRetry: Bool,
-                                 preview: ((String) -> Void)?, completion: @escaping (String?) -> Void) {
+    private static func complete(url: URL, context: String, stableContext: String?, prefix: String, maxTokens: Int,
+                                 allowEchoRetry: Bool, preview: ((String) -> Void)?,
+                                 completion: @escaping (String?) -> Void) {
         let messages = ChatCompletion.messages(context: context, text: prefix)
         let firstWord: ((String) -> Void)? = preview.map { preview in
             let recent = Set(prefix.split(whereSeparator: \.isWhitespace).suffix(32).map {
@@ -77,7 +86,7 @@ final class LLM {
             }
         }
         CoreAIEngine.shared.generate(url: url, messages: messages, maxTokens: maxTokens,
-                                     request: .completion, preview: firstWord) { result in
+                                     request: .completion, stableContext: stableContext, preview: firstWord) { result in
             guard let result else { return completion(nil) }
             switch result {
             case .success(let reply):
@@ -87,8 +96,8 @@ final class LLM {
                    ChatCompletion.stripEcho(reply, prefix: prefix) != nil {
                     let room = min(64, max(maxTokens * 2, maxTokens + 24))
                     if debug { print("Core AI echo cut short \(reply.debugDescription), retrying with \(room) tokens") }
-                    return Self.complete(url: url, context: context, prefix: prefix, maxTokens: room,
-                                         allowEchoRetry: false, preview: nil, completion: completion)
+                    return Self.complete(url: url, context: context, stableContext: stableContext, prefix: prefix,
+                                         maxTokens: room, allowEchoRetry: false, preview: nil, completion: completion)
                 }
                 if debug { print("Core AI reply \(reply.debugDescription) → \(out.debugDescription)") }
                 completion(out)

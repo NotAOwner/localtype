@@ -12,6 +12,11 @@ final class CoreAIEngine {
     private var engine: OpaquePointer?
     private var loadedURL: URL?
     private var cachedSession: Runtime.CachedSystemSession?
+    private var cachedContextSession: Runtime.CachedContextSession?
+    private var lastStableContext: String?
+    private var idleWork: DispatchWorkItem?
+    private static let idleTimeout: TimeInterval = 10 * 60
+    private static let minCachedContextChars = 250
 
     enum Request { case completion, list }
 
@@ -48,11 +53,29 @@ final class CoreAIEngine {
     }
 
     private func close() {
+        idleWork?.cancel()
+        idleWork = nil
+        lastStableContext = nil
+        if let cachedContextSession { runtime?.deleteSession(cachedContextSession.session) }
+        cachedContextSession = nil
         if let cachedSession { runtime?.deleteSession(cachedSession.session) }
         cachedSession = nil
         if let engine { runtime?.deleteEngine(engine) }
         engine = nil
         loadedURL = nil
+    }
+
+    private func scheduleIdleUnload() {
+        idleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let busy = self.active != nil
+            self.lock.unlock()
+            if !busy { self.close() }
+        }
+        idleWork = work
+        queue.asyncAfter(deadline: .now() + Self.idleTimeout, execute: work)
     }
 
     func preload(_ url: URL, completion: @escaping (Error?) -> Void) {
@@ -84,6 +107,7 @@ final class CoreAIEngine {
                         } finished: {}
                     }
                 }
+                self.scheduleIdleUnload()
                 completion(nil)
             } catch {
                 completion(error)
@@ -95,6 +119,10 @@ final class CoreAIEngine {
         if let cached = cachedSession, cached.system == system, cached.maxTokens == maxTokens {
             return cached
         }
+        if let oldCtx = cachedContextSession {
+            runtime.deleteSession(oldCtx.session)
+            cachedContextSession = nil
+        }
         if let old = cachedSession {
             runtime.deleteSession(old.session)
             cachedSession = nil
@@ -104,8 +132,24 @@ final class CoreAIEngine {
         return created
     }
 
+    private func contextSession(runtime: Runtime, base: Runtime.CachedSystemSession,
+                                stableContext: String) throws -> Runtime.CachedContextSession {
+        if let cached = cachedContextSession,
+           cached.system == base.system, cached.maxTokens == base.maxTokens, cached.stableContext == stableContext {
+            return cached
+        }
+        if let old = cachedContextSession {
+            runtime.deleteSession(old.session)
+            cachedContextSession = nil
+        }
+        let created = try runtime.createContextSession(from: base, stableContext: stableContext)
+        cachedContextSession = created
+        return created
+    }
+
     func generate(url: URL, messages: [[String: String]], maxTokens: Int, request: Request,
-                  preview: ((String) -> Void)? = nil, completion: @escaping (Result<String, Error>?) -> Void) {
+                  stableContext: String? = nil, preview: ((String) -> Void)? = nil,
+                  completion: @escaping (Result<String, Error>?) -> Void) {
         let generation = advance(request)
         queue.async {
             guard self.isCurrent(generation, for: request) else { return completion(nil) }
@@ -125,17 +169,34 @@ final class CoreAIEngine {
                     if self.active?.request == request, self.active?.generation == generation { self.active = nil }
                     self.lock.unlock()
                 }
-                // Reuse the prefilled system-prompt KV cache across keystrokes via session cloning.
+                // Reuse the prefilled system-prompt KV cache (and stable screen/app context when present) via session cloning.
                 if request == .completion, messages.count == 2,
                    messages[0]["role"] == "system", messages[1]["role"] == "user",
                    let system = messages[0]["content"], let userText = messages[1]["content"],
-                   let cached = try? self.systemSession(runtime: runtime, engine: engine, system: system, maxTokens: maxTokens) {
+                   let base = try? self.systemSession(runtime: runtime, engine: engine, system: system, maxTokens: maxTokens) {
                     guard self.isCurrent(generation, for: request) else { return "" }
-                    return try runtime.generateCached(cached, userText: userText, preview: preview, start: begin, finished: end)
+                    // Only cache large stable context (e.g. screen OCR) after seeing it repeat, so single-shot
+                    // requests and tiny headers never pay for a second NPU prefill chunk.
+                    if let stableContext, stableContext.count >= Self.minCachedContextChars, stableContext.count <= 1500,
+                       userText.hasPrefix(stableContext) {
+                        let repeated = self.lastStableContext == stableContext
+                        self.lastStableContext = stableContext
+                        if repeated,
+                           let ctx = try? self.contextSession(runtime: runtime, base: base, stableContext: stableContext) {
+                            guard self.isCurrent(generation, for: request) else { return "" }
+                            let tail = String(userText.dropFirst(stableContext.count))
+                            return try runtime.generateFromContext(ctx, tailText: tail, preview: preview,
+                                                                   start: begin, finished: end)
+                        }
+                    } else {
+                        self.lastStableContext = nil
+                    }
+                    return try runtime.generateCached(base, userText: userText, preview: preview, start: begin, finished: end)
                 }
                 return try runtime.generate(engine, messages: messages, maxTokens: maxTokens, preview: preview,
                                             start: begin, finished: end)
             }
+            self.scheduleIdleUnload()
             completion(self.isCurrent(generation, for: request) ? result : nil)
         }
     }
@@ -149,6 +210,8 @@ final class CoreAIEngine {
     }
 
     private func load(_ url: URL) throws -> (Runtime, OpaquePointer) {
+        idleWork?.cancel()
+        idleWork = nil
         let runtime = try self.runtime ?? Runtime()
         self.runtime = runtime
         if let engine, loadedURL == url { return (runtime, engine) }
@@ -179,6 +242,14 @@ final class CoreAIEngine {
             let maxTokens: Int
             let session: OpaquePointer
             let userPrefix: String
+            let userSuffix: String
+        }
+
+        struct CachedContextSession {
+            let system: String
+            let maxTokens: Int
+            let stableContext: String
+            let session: OpaquePointer
             let userSuffix: String
         }
 
@@ -420,6 +491,40 @@ final class CoreAIEngine {
                 deleteSession(session)
                 throw error
             }
+        }
+
+        func createContextSession(from base: CachedSystemSession, stableContext: String) throws -> CachedContextSession {
+            let session = try make("Clone system session for context") { cloneSession(base.session, $0) }
+            do {
+                try prefillText(session, base.userPrefix + stableContext)
+                return CachedContextSession(system: base.system, maxTokens: base.maxTokens,
+                                            stableContext: stableContext, session: session, userSuffix: base.userSuffix)
+            } catch {
+                deleteSession(session)
+                throw error
+            }
+        }
+
+        func generateFromContext(_ cached: CachedContextSession, tailText: String, preview: ((String) -> Void)?,
+                                 start: (() throws -> Void, @escaping () -> Void) throws -> Bool,
+                                 finished: () -> Void) throws -> String {
+            let session = try make("Clone context session") { cloneSession(cached.session, $0) }
+            let stream = Stream(runtime: self, preview: preview, parseJSON: false)
+            let context = Unmanaged.passRetained(stream)
+            defer {
+                finished()
+                deleteSession(session)
+                context.release()
+            }
+            try prefillText(session, tailText + cached.userSuffix)
+            let started = try start({
+                let status = runDecodeAsync(session, { context, chunk in
+                    guard let context else { return }
+                    Unmanaged<Stream>.fromOpaque(context).takeUnretainedValue().receive(chunk)
+                }, context.toOpaque())
+                try check(status, "Decode text")
+            }, { [self] in _ = cancelSession(session) })
+            return started ? try stream.wait() : ""
         }
 
         func generateCached(_ cached: CachedSystemSession, userText: String, preview: ((String) -> Void)?,

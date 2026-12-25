@@ -140,6 +140,21 @@ final class Controller {
                 if Settings.escapePauses { pausedUntil = Date().addingTimeInterval(5) }
                 return nil
             }
+            // Instant type-ahead: if the user types the exact next character(s) of the current suggestion,
+            // trim the matching prefix and keep the remainder anchored without running the model again.
+            if fixDelete == nil, emoji == nil,
+               !flags.contains(.maskCommand), !flags.contains(.maskControl), !flags.contains(.maskAlternate),
+               code != 36 && code != 76 && code != 51 && code != 117,
+               let typed = Controller.typedString(from: event),
+               let remainder = Controller.advanceSuggestion(s, typed: typed) {
+                if remainder.trimmingCharacters(in: .whitespaces).isEmpty {
+                    dismiss()
+                    refill()
+                } else {
+                    advanceTypeAhead(typed: typed, remainder: remainder)
+                }
+                return Unmanaged.passUnretained(event)
+            }
         }
 
         dismiss()
@@ -582,6 +597,48 @@ final class Controller {
         if let ctx = lastContext, !ctx.isPractice { Stats.shared.record(take, app: ctx.bundleID) }
         guard !rest.isEmpty else { return refill() }
         showRemainder(rest)
+    }
+
+    /// Returns the remaining suggestion after typing `typed`, or nil if `typed` does not match its start.
+    static func advanceSuggestion(_ suggestion: String, typed: String) -> String? {
+        guard !typed.isEmpty, suggestion.hasPrefix(typed) else { return nil }
+        return String(suggestion.dropFirst(typed.count))
+    }
+
+    private static func typedString(from event: CGEvent) -> String? {
+        var count = 0
+        event.keyboardGetUnicodeString(maxStringLength: 0, actualStringLength: &count, unicodeString: nil)
+        guard count > 0, count <= 8 else { return nil }
+        var buffer = [UniChar](repeating: 0, count: count)
+        event.keyboardGetUnicodeString(maxStringLength: count, actualStringLength: &count, unicodeString: &buffer)
+        let text = String(utf16CodeUnits: buffer, count: count)
+        return text.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } ? text : nil
+    }
+
+    private func advanceTypeAhead(typed: String, remainder: String) {
+        closeChoices()
+        debounce?.cancel()
+        generation += 1
+        let gen = generation
+        llm.cancel()
+        suggestion = remainder
+        if let origin = lastContext {
+            updateContext(origin.inserting(typed), accepted: false)
+        }
+        guard let expected = lastContext else { return dismiss() }
+        overlay.hide()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
+            guard let self, gen == self.generation, self.suggestion == remainder else { return }
+            guard let ctx = self.currentContext(matching: expected) else {
+                self.dismiss()
+                self.schedule()
+                return
+            }
+            self.lastContext = ctx
+            self.overlay.fieldStyle = ctx.style
+            self.overlay.show(remainder, at: ctx.caretRect)
+            if Settings.alternativesMode == 1 { self.scheduleAlternatives(for: remainder) }
+        }
     }
 
     /// Lets the target app apply the insert, then re-anchors the remainder only if the same field, app and site

@@ -41,7 +41,7 @@ enum ChatCompletion {
     /// A chat model's reply turned into the suggestion: re-joined to the text, then the checks for made-up figures,
     /// a switch of language and replies that talk to the person.
     static func finish(_ reply: String, cut: Bool, context: String, prefix: String) -> String {
-        var s = dropDoubledWord(join(reply, after: prefix, cut: cut), prefix: prefix)
+        var s = dropDoubledClitic(dropDoubledWord(join(reply, after: prefix, cut: cut), prefix: prefix), prefix: prefix)
         s = cutRunOn(cutAtBracket(s, prefix: prefix), prefix: prefix)
         s = dropRepeats(s, prefix: prefix)
         s = dropInventedFigures(s, context: context + prefix)
@@ -89,6 +89,26 @@ enum ChatCompletion {
         let words = s.dropFirst(lead.count).split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
         guard words.count == 2, words[0].lowercased() == last, !words[1].isEmpty else { return s }
         return lead + words[1]
+    }
+
+    /// Removes a Spanish clitic pronoun repeated right after a preposition before an infinitive
+    /// ("Te escribo para" + " te preguntar sobre..." → " preguntar sobre...").
+    static func dropDoubledClitic(_ s: String, prefix: String) -> String {
+        let clitics: Set<String> = ["me", "te", "se", "nos", "os", "le", "les"]
+        let preps: Set<String> = ["para", "por", "de", "a", "sin"]
+        let lead = String(s.prefix { $0 == " " })
+        guard !lead.isEmpty || prefix.last?.isWhitespace == true else { return s }
+        let pWords = prefix.lowercased().split { !$0.isLetter }.map(String.init)
+        guard let lastPrep = pWords.last, preps.contains(lastPrep) else { return s }
+        let recent = pWords.dropLast().suffix(3)
+        let parts = s.dropFirst(lead.count).split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return s }
+        let first = parts[0].lowercased()
+        let second = parts[1].lowercased().filter(\.isLetter)
+        let isInfinitive = second.count >= 3 && (second.hasSuffix("ar") || second.hasSuffix("er") || second.hasSuffix("ir"))
+        guard clitics.contains(first), recent.contains(first), isInfinitive else { return s }
+        let rest = s.dropFirst(lead.count + parts[0].count).drop { $0 == " " }
+        return rest.isEmpty ? s : lead + rest
     }
 
     /// Square brackets the text doesn't use are the model's (made-up context lines, "[the amount]"): cut there.

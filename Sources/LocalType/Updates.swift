@@ -5,7 +5,7 @@ import Security
 /// New versions come from the GitHub releases of the repository. LocalType checks for them, shows what's new and,
 /// when you say so, downloads, verifies and installs the update, then relaunches.
 enum Updates {
-    static let repo = "ramirobuisan/localtype"
+    static let repo = "NotAOwner/localtype"
     static var repoURL: URL { URL(string: "https://github.com/\(repo)")! }
     static var current: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
     static var build: String { Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?" }
