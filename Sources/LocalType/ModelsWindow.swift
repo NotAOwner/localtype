@@ -5,15 +5,24 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
 
     private var window: NSWindow?
     private let table = NSTableView()
+    private let installedCard = CardView()
+    private let emptyState = EmptyStateView(
+        symbol: "tray",
+        title: "No models installed",
+        message: "Download a model below, or import a .litertlm file from this Mac.")
     private let picker = NSPopUpButton()
-    private let download = NSButton(title: "Download", target: nil, action: nil)
-    private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
-    private let useBtn = NSButton(title: "Use selected", target: nil, action: nil)
-    private let delBtn = NSButton(title: "Delete selected", target: nil, action: nil)
-    private let importBtn = NSButton(title: "Import Model…", target: nil, action: nil)
+    private let download = ltButton("Download")
+    private let cancel = ltButton("Cancel")
+    private let useBtn = ltButton("Use selected", primary: true)
+    private let delBtn = ltButton("Delete selected", destructive: true)
+    private let importBtn = ltButton("Import model…")
     private let bar = NSProgressIndicator()
-    private let status = NSTextField(labelWithString: "")
+    private let progressRow = NSStackView()
+    private let progressLabel = NSTextField(labelWithString: "0%")
+    private let status = InlineNotice()
+    private var statusText = ""
     private var models: [InstalledModel] = []
+    private var importing = false
     private let store = ModelStore.shared
 
     /// Called whenever the model list or active model may have changed.
@@ -27,7 +36,7 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
     }
 
     private func build() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 560),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 670),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.title = "LocalType Models"
         w.titleVisibility = .hidden
@@ -35,145 +44,257 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         w.isMovableByWindowBackground = true
         w.isReleasedWhenClosed = false
         w.delegate = self
+        w.minSize = NSSize(width: 600, height: 640)
+        LT.styleWindow(w)
         w.center()
 
         // Header
-        let tile = NSImageView(image: iconTile("cpu", .systemPurple, size: 38))
-        tile.widthAnchor.constraint(equalToConstant: 38).isActive = true
-        tile.heightAnchor.constraint(equalToConstant: 38).isActive = true
-        let title = NSTextField(labelWithString: "Models")
-        title.font = .systemFont(ofSize: 20, weight: .bold)
-        let blurb = NSTextField(wrappingLabelWithString: "Models run on the Apple Neural Engine.")
-        blurb.font = .systemFont(ofSize: 12); blurb.textColor = .secondaryLabelColor
-        let titles = NSStackView(views: [title, blurb]); titles.orientation = .vertical; titles.alignment = .leading; titles.spacing = 2
-        let header = NSStackView(views: [tile, titles]); header.alignment = .centerY; header.spacing = 12
+        let badge = BadgeView(symbol: "cpu", tone: .accent, size: 38)
+        let title = ltLabel("Models", font: LT.Text.display)
+        let blurb = ltLabel("Models run on the Apple Neural Engine. Downloaded files stay on this Mac.",
+                            font: LT.Text.callout, color: LT.Palette.inkMuted, wraps: true)
+        let titles = NSStackView(views: [title, blurb])
+        titles.orientation = .vertical
+        titles.alignment = .leading
+        titles.spacing = LT.Space.xs
+        let header = NSStackView(views: [badge, titles])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = LT.Space.lg
 
-        // Installed models: a borderless table inside a card.
-        for (id, title, width) in [("active", "", 26.0), ("name", "Model", 380.0), ("size", "Size", 80.0)] {
-            let c = NSTableColumn(identifier: .init(id)); c.title = title; c.width = width
-            if id == "active" { c.minWidth = 26; c.maxWidth = 26 }
-            table.addTableColumn(c)
-        }
+        // Installed models table with a quiet header row.
+        let activeCol = NSTableColumn(identifier: .init("active"))
+        activeCol.title = ""
+        activeCol.width = 30
+        activeCol.minWidth = 30
+        activeCol.maxWidth = 30
+        activeCol.headerCell = ltHeaderCell("")
+        let nameCol = NSTableColumn(identifier: .init("name"))
+        nameCol.title = "Model"
+        nameCol.width = 430
+        nameCol.minWidth = 160
+        nameCol.headerCell = ltHeaderCell("Model")
+        let sizeCol = NSTableColumn(identifier: .init("size"))
+        sizeCol.title = "Size"
+        sizeCol.width = 96
+        sizeCol.minWidth = 96
+        sizeCol.maxWidth = 96
+        sizeCol.headerCell = ltHeaderCell("Size", alignment: .right)
+        for column in [activeCol, nameCol, sizeCol] { table.addTableColumn(column) }
+        let headerView = NSTableHeaderView(frame: NSRect(x: 0, y: 0, width: 10, height: 28))
+        table.headerView = headerView
         table.dataSource = self
         table.delegate = self
-        table.headerView = nil
-        table.rowHeight = 28
+        table.rowHeight = 36
+        table.intercellSpacing = NSSize(width: 0, height: 0)
         table.style = .plain
         table.backgroundColor = .clear
         table.gridStyleMask = []
+        table.allowsEmptySelection = true
+        table.allowsMultipleSelection = false
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.setAccessibilityLabel("Installed models")
         let sv = NSScrollView()
         sv.documentView = table
         sv.hasVerticalScroller = true
+        sv.autohidesScrollers = true
         sv.drawsBackground = false
         sv.borderType = .noBorder
-        sv.heightAnchor.constraint(equalToConstant: 170).isActive = true
-        let installed = Self.card(sv, inset: NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6))
+        sv.translatesAutoresizingMaskIntoConstraints = false
+        installedCard.addSubview(sv)
+        installedCard.addSubview(emptyState)
+        NSLayoutConstraint.activate([
+            sv.topAnchor.constraint(equalTo: installedCard.topAnchor),
+            sv.bottomAnchor.constraint(equalTo: installedCard.bottomAnchor),
+            sv.leadingAnchor.constraint(equalTo: installedCard.leadingAnchor),
+            sv.trailingAnchor.constraint(equalTo: installedCard.trailingAnchor),
+            installedCard.heightAnchor.constraint(equalToConstant: 190),
+            emptyState.topAnchor.constraint(equalTo: installedCard.topAnchor),
+            emptyState.bottomAnchor.constraint(equalTo: installedCard.bottomAnchor),
+            emptyState.leadingAnchor.constraint(equalTo: installedCard.leadingAnchor),
+            emptyState.trailingAnchor.constraint(equalTo: installedCard.trailingAnchor),
+        ])
 
         useBtn.target = self; useBtn.action = #selector(useSelected)
         delBtn.target = self; delBtn.action = #selector(deleteSelected)
         importBtn.target = self; importBtn.action = #selector(importFile)
-        useBtn.keyEquivalent = "\r"
-        for b in [useBtn, delBtn, importBtn] { b.bezelStyle = .push }
         let rowBtns = NSStackView(views: [importBtn, NSView(), delBtn, useBtn])
-        rowBtns.spacing = 8
+        rowBtns.orientation = .horizontal
+        rowBtns.alignment = .centerY
+        rowBtns.spacing = LT.Space.md
 
-        // Download
+        // Download controls
         picker.addItems(withTitles: ModelStore.catalog.map(\.title))
-        picker.font = .systemFont(ofSize: 13)
-        download.target = self; download.action = #selector(startDownload)
-        download.bezelStyle = .push
-        cancel.target = self; cancel.action = #selector(cancelDownload)
-        cancel.bezelStyle = .push
-        cancel.isHidden = true
+        picker.font = LT.Text.body
+        picker.controlSize = .regular
         picker.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let dl = NSStackView(views: [picker, download, cancel])
-        dl.spacing = 8
+        picker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        picker.setAccessibilityLabel("Model to download")
+        download.target = self; download.action = #selector(startDownload)
+        cancel.target = self; cancel.action = #selector(cancelDownload)
+        cancel.isHidden = true
+        cancel.setAccessibilityLabel("Cancel download")
+        let downloadRow = NSStackView(views: [picker, download, cancel])
+        downloadRow.orientation = .horizontal
+        downloadRow.alignment = .centerY
+        downloadRow.spacing = LT.Space.md
+
         bar.style = .bar
         bar.isIndeterminate = false
         bar.minValue = 0; bar.maxValue = 1
-        bar.isHidden = true
-        let dlStack = NSStackView(views: [dl, bar])
-        dlStack.orientation = .vertical; dlStack.alignment = .leading; dlStack.spacing = 8
-        dl.widthAnchor.constraint(equalTo: dlStack.widthAnchor).isActive = true
-        bar.widthAnchor.constraint(equalTo: dlStack.widthAnchor).isActive = true
-        let dlCard = Self.card(dlStack, inset: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14))
+        bar.controlSize = .small
+        progressLabel.font = LT.Text.numeric(12, weight: .medium)
+        progressLabel.textColor = LT.Palette.inkMuted
+        progressLabel.alignment = .right
+        progressLabel.widthAnchor.constraint(equalToConstant: 42).isActive = true
+        progressLabel.setAccessibilityLabel("Download progress")
+        progressRow.orientation = .horizontal
+        progressRow.alignment = .centerY
+        progressRow.spacing = LT.Space.md
+        progressRow.addArrangedSubview(bar)
+        progressRow.addArrangedSubview(progressLabel)
+        bar.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        progressRow.isHidden = true
 
-        status.font = .systemFont(ofSize: 11)
-        status.textColor = .secondaryLabelColor
-        status.lineBreakMode = .byTruncatingTail
+        let downloadHint = ltLabel("Models download over the network and are saved only on this Mac.",
+                                   font: LT.Text.callout, color: LT.Palette.inkMuted, wraps: true)
+        let downloadStack = NSStackView(views: [downloadRow, progressRow, downloadHint])
+        downloadStack.orientation = .vertical
+        downloadStack.alignment = .leading
+        downloadStack.spacing = LT.Space.lg
+        downloadStack.translatesAutoresizingMaskIntoConstraints = false
+        let dlCard = CardView()
+        dlCard.addSubview(downloadStack)
+        NSLayoutConstraint.activate([
+            downloadStack.topAnchor.constraint(equalTo: dlCard.topAnchor, constant: LT.Space.xl),
+            downloadStack.bottomAnchor.constraint(equalTo: dlCard.bottomAnchor, constant: -LT.Space.xl),
+            downloadStack.leadingAnchor.constraint(equalTo: dlCard.leadingAnchor, constant: LT.Space.xl),
+            downloadStack.trailingAnchor.constraint(equalTo: dlCard.trailingAnchor, constant: -LT.Space.xl),
+            downloadRow.widthAnchor.constraint(equalTo: downloadStack.widthAnchor),
+            progressRow.widthAnchor.constraint(equalTo: downloadStack.widthAnchor),
+            downloadHint.widthAnchor.constraint(equalTo: downloadStack.widthAnchor),
+        ])
 
-        func heading(_ s: String) -> NSView {
-            let l = NSTextField(labelWithString: s); l.font = .systemFont(ofSize: 13, weight: .semibold)
-            let w = NSStackView(views: [l]); w.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0); return w
+        func heading(_ text: String) -> NSView {
+            let l = ltLabel(text, font: LT.Text.heading)
+            let wrap = NSStackView(views: [l])
+            wrap.orientation = .horizontal
+            wrap.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
+            return wrap
         }
-        let dlHeader = heading("Download a model")
-        let views: [NSView] = [header, heading("Installed"), installed, rowBtns, dlHeader, dlCard, status]
+        let installedHeader = heading("Installed")
+        let downloadHeader = heading("Download a model")
+
+        let views: [NSView] = [header, installedHeader, installedCard, rowBtns, downloadHeader, dlCard, status]
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
-        stack.setCustomSpacing(18, after: header)
-        stack.setCustomSpacing(18, after: rowBtns)
-        stack.edgeInsets = NSEdgeInsets(top: 40, left: 28, bottom: 22, right: 28)
+        stack.spacing = LT.Space.md
+        stack.setCustomSpacing(LT.Space.xxl, after: header)
+        stack.setCustomSpacing(LT.Space.md, after: rowBtns)
+        stack.setCustomSpacing(LT.Space.xxl, after: rowBtns)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -56).isActive = true }
-        let cv = NSView()
-        cv.addSubview(stack)
-        w.contentView = cv
+        for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        let content = NSView()
+        content.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: cv.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: cv.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: cv.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: cv.bottomAnchor),
-            cv.widthAnchor.constraint(equalToConstant: 600),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 32),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 28),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -24),
         ])
+        w.contentView = content
         window = w
+        refresh()
     }
 
-    /// Content inside a System Settings-style card.
-    private static func card(_ content: NSView, inset: NSEdgeInsets) -> NSView {
-        let c = CardView()
-        content.translatesAutoresizingMaskIntoConstraints = false
-        c.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: c.topAnchor, constant: inset.top),
-            content.bottomAnchor.constraint(equalTo: c.bottomAnchor, constant: -inset.bottom),
-            content.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: inset.left),
-            content.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -inset.right),
-        ])
-        return c
+    private func setStatus(_ text: String, kind: StatusKind) {
+        statusText = text
+        status.set(text, kind: kind)
     }
 
-    private func refresh(_ message: String? = nil) {
+    private func idleStatus() -> String {
+        models.isEmpty ? "Download a Core AI model or import a .litertlm file to get started."
+                       : "Select an installed model to make it active."
+    }
+
+    private func refresh(_ message: String? = nil, kind: StatusKind = .ok) {
         models = store.list()
         table.reloadData()
-        if let message { status.stringValue = message }
-        else if !store.isBusy { status.stringValue = models.isEmpty ? "Download or import a Core AI model." : "" }
+        let isEmpty = models.isEmpty
+        table.enclosingScrollView?.isHidden = isEmpty
+        emptyState.isHidden = !isEmpty
+        if let message {
+            setStatus(message, kind: kind)
+        } else if !store.isBusy && !importing {
+            setStatus(idleStatus(), kind: .neutral)
+        }
+        updateActions()
+        refreshPrimary()
+    }
+
+    private func refreshPrimary() {
+        let hasModels = !models.isEmpty
+        useBtn.bezelColor = hasModels ? LT.Palette.accent : nil
+        useBtn.keyEquivalent = hasModels ? "\r" : ""
+        download.bezelColor = hasModels ? nil : LT.Palette.accent
+        download.keyEquivalent = hasModels ? "" : "\r"
+    }
+
+    private func updateActions() {
+        let hasSelection = selected != nil
+        let busy = store.isBusy || importing
+        delBtn.isEnabled = hasSelection && !busy
+        useBtn.isEnabled = hasSelection && !busy
+        importBtn.isEnabled = !busy
+        download.isEnabled = !busy
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { models.count }
 
     func tableView(_ tv: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
         let m = models[row]
-        switch col?.identifier.rawValue {
-        case "active":
-            guard (store.activeName == m.name) else { return NSView() }
-            let img = NSImageView(image: NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Active") ?? NSImage())
-            img.contentTintColor = .systemGreen
-            return img
-        case "size":
-            let l = NSTextField(labelWithString: m.size > 0 ? ByteCountFormatter.string(fromByteCount: m.size, countStyle: .file) : "")
-            l.textColor = .secondaryLabelColor
-            l.alignment = .right
-            return l
-        default:
-            let l = NSTextField(labelWithString: m.name)
-            l.font = .systemFont(ofSize: 13, weight: (store.activeName == m.name) ? .semibold : .regular)
-            l.lineBreakMode = .byTruncatingMiddle
-            return l
+        let id = col?.identifier.rawValue ?? ""
+        let cell = NSTableCellView()
+        if id == "active" {
+            guard store.activeName == m.name else { return cell }
+            let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            let img = NSImageView(image: NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Active model")?
+                .withSymbolConfiguration(config) ?? NSImage())
+            img.contentTintColor = LT.Palette.accentText
+            img.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(img)
+            NSLayoutConstraint.activate([
+                img.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                img.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+                img.widthAnchor.constraint(equalToConstant: 16),
+                img.heightAnchor.constraint(equalToConstant: 16),
+            ])
+            return cell
         }
+        let active = store.activeName == m.name
+        let text: String
+        if id == "size" {
+            text = m.size > 0 ? ByteCountFormatter.string(fromByteCount: m.size, countStyle: .file) : ""
+        } else {
+            text = m.name
+        }
+        let label = ltLabel(text, font: id == "size" ? LT.Text.numeric(12) : (active ? LT.Text.bodyEmphasis : LT.Text.body),
+                            color: id == "size" ? LT.Palette.inkMuted : LT.Palette.ink, alignment: id == "size" ? .right : .left)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.lineBreakMode = id == "size" ? .byTruncatingTail : .byTruncatingMiddle
+        label.toolTip = m.name
+        cell.textField = label
+        cell.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: id == "size" ? 0 : 6),
+            label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: id == "size" ? -6 : -6),
+        ])
+        return cell
     }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { updateActions() }
 
     private var selected: InstalledModel? {
         table.selectedRow >= 0 && table.selectedRow < models.count ? models[table.selectedRow] : nil
@@ -184,7 +305,7 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
     @objc private func useSelected() {
         guard let m = selected else { return }
         store.activeName = m.name
-        table.reloadData()
+        refresh("Using \(m.name).", kind: .ok)
     }
 
     @objc private func deleteSelected() {
@@ -196,10 +317,11 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         guard a.runModal() == .alertFirstButtonReturn else { return }
         do {
             try store.delete(m.name)
-            refresh("Deleted \(m.name)")
+            refresh("Deleted \(m.name).", kind: .ok)
             onChange?()
         } catch {
-            status.stringValue = error.localizedDescription
+            setStatus(error.localizedDescription, kind: .error)
+            updateActions()
         }
     }
 
@@ -209,19 +331,25 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         p.canChooseDirectories = false
         p.message = "Choose a Core AI .litertlm model file"
         guard p.runModal() == .OK, let url = p.url else { return }
-        guard url.pathExtension.lowercased() == "litertlm" else { status.stringValue = "Choose a .litertlm model."; return }
-        guard !store.isBusy, importBtn.isEnabled else { return }
-        importBtn.isEnabled = false
-        download.isEnabled = false
-        status.stringValue = "Copying \(url.lastPathComponent)…"
+        guard url.pathExtension.lowercased() == "litertlm" else {
+            setStatus("Choose a .litertlm model.", kind: .error)
+            return
+        }
+        guard !store.isBusy, !importing else { return }
+        importing = true
+        setStatus("Copying \(url.lastPathComponent)…", kind: .working)
+        updateActions()
         DispatchQueue.global().async {
             let err = ModelStore.shared.importFile(url)
             DispatchQueue.main.async {
-                self.importBtn.isEnabled = true
-                self.download.isEnabled = true
-                if let err { self.status.stringValue = err; return }
+                self.importing = false
+                if let err {
+                    self.setStatus(err, kind: .error)
+                    self.updateActions()
+                    return
+                }
                 if ModelStore.installedURL(for: self.store.activeName) == nil { self.store.activeName = url.lastPathComponent }
-                self.refresh("Imported \(url.lastPathComponent)")
+                self.refresh("Imported \(url.lastPathComponent).", kind: .ok)
                 self.onChange?()
             }
         }
@@ -229,33 +357,50 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
 
     @objc private func startDownload() {
         let index = picker.indexOfSelectedItem
-        guard ModelStore.catalog.indices.contains(index), !store.isBusy, download.isEnabled else { return }
+        guard ModelStore.catalog.indices.contains(index), !store.isBusy, !importing else { return }
         let entry = ModelStore.catalog[index]
-        importBtn.isEnabled = false
-        download.isEnabled = false
         cancel.isHidden = false
-        bar.isHidden = false
+        progressRow.isHidden = false
+        bar.isIndeterminate = false
         bar.doubleValue = 0
-        status.stringValue = "Starting download…"
+        progressLabel.stringValue = "0%"
+        setStatus("Starting download…", kind: .working)
         store.download(entry) { [weak self] message, fraction in
             guard let self else { return }
-            if let fraction { self.bar.doubleValue = fraction }
+            if let fraction {
+                self.bar.isIndeterminate = false
+                self.bar.doubleValue = fraction
+                self.progressLabel.stringValue = "\(Int((fraction * 100).rounded()))%"
+            } else {
+                self.bar.isIndeterminate = true
+                self.bar.startAnimation(nil)
+                self.progressLabel.stringValue = "…"
+            }
             self.cancel.isHidden = self.store.isInstalling
-            self.status.stringValue = message
+            self.setStatus(message, kind: .working)
         } done: { [weak self] error in
             guard let self else { return }
-            if let error { self.endDownload(error); return }
+            if let error {
+                let kind: StatusKind = error == "Download cancelled." ? .neutral : .error
+                self.endDownload(error, kind: kind)
+                if error == "Download cancelled." { self.setStatus(self.idleStatus(), kind: .neutral) }
+                return
+            }
             if ModelStore.installedURL(for: self.store.activeName) == nil { self.store.activeName = entry.file }
-            self.endDownload("Downloaded \(entry.title)")
-            self.refresh(self.status.stringValue)
+            self.endDownload("Downloaded \(entry.title).", kind: .ok)
+            self.refresh(self.statusText, kind: .ok)
             self.onChange?()
         }
+        updateActions()
     }
 
-    private func endDownload(_ message: String) {
-        importBtn.isEnabled = true
-        download.isEnabled = true; cancel.isHidden = true; bar.isHidden = true
-        status.stringValue = message
+    private func endDownload(_ message: String, kind: StatusKind = .neutral) {
+        cancel.isHidden = true
+        progressRow.isHidden = true
+        bar.stopAnimation(nil)
+        bar.isIndeterminate = false
+        setStatus(message, kind: kind)
+        updateActions()
     }
 
     @objc private func cancelDownload() { store.cancelDownload() }

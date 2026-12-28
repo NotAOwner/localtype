@@ -6,12 +6,20 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
 
     private var window: NSWindow?
     private let table = NSTableView()
+    private let tableCard = CardView()
     private let search = NSSearchField()
     private let countLabel = NSTextField(labelWithString: "")
-    private let emptyLabel = NSTextField(wrappingLabelWithString: "")
+    private let emptyState = EmptyStateView(symbol: "tray", title: "", message: "")
+    private let delSel = ltButton("Delete selected", destructive: true)
+    private let delAll = ltButton("Delete all…", destructive: true)
     private var rows: [History.Entry] = []
     private var appNames: [String: String] = [:]
-    private let dateFormat: DateFormatter = { let f = DateFormatter(); f.dateStyle = .short; f.timeStyle = .short; return f }()
+    private let dateFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .short
+        return f
+    }()
 
     func show() {
         if window == nil { build() }
@@ -21,93 +29,125 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     }
 
     private func build() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 520),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 560),
                          styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = "Typing History"
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
         w.isReleasedWhenClosed = false
-        w.minSize = NSSize(width: 560, height: 360)
+        w.minSize = NSSize(width: 620, height: 420)
         w.delegate = self
+        LT.styleWindow(w)
         w.center()
 
-        // Header: icon, title and where the data lives.
-        let tile = NSImageView(image: iconTile("clock.arrow.circlepath", .systemPurple, size: 38))
-        tile.widthAnchor.constraint(equalToConstant: 38).isActive = true
-        tile.heightAnchor.constraint(equalToConstant: 38).isActive = true
-        let title = NSTextField(labelWithString: "Typing History")
-        title.font = .systemFont(ofSize: 20, weight: .bold)
-        let note = NSTextField(wrappingLabelWithString:
-            "Sentences you wrote, used to make suggestions sound like you. Encrypted and stored only on this Mac.")
-        note.font = .systemFont(ofSize: 12); note.textColor = .secondaryLabelColor
-        let titles = NSStackView(views: [title, note]); titles.orientation = .vertical; titles.alignment = .leading; titles.spacing = 2
+        // Header: what this is and where the data lives.
+        let badge = BadgeView(symbol: "clock.arrow.circlepath", tone: .accent, size: 38)
+        let title = ltLabel("Typing History", font: LT.Text.display)
+        let note = ltLabel("Sentences you wrote, used to make suggestions sound like you. Encrypted and stored only on this Mac.",
+                           font: LT.Text.callout, color: LT.Palette.inkMuted, wraps: true)
+        let titles = NSStackView(views: [title, note])
+        titles.orientation = .vertical
+        titles.alignment = .leading
+        titles.spacing = LT.Space.xs
         titles.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let header = NSStackView(views: [tile, titles]); header.alignment = .centerY; header.spacing = 12
+        let header = NSStackView(views: [badge, titles])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = LT.Space.lg
 
-        for (id, title, width) in [("date", "Date", 140.0), ("app", "App", 130.0), ("text", "Text", 440.0)] {
-            let c = NSTableColumn(identifier: .init(id)); c.title = title; c.width = width
-            if id == "text" { c.resizingMask = .autoresizingMask }
-            table.addTableColumn(c)
-        }
+        // Search and live count.
+        search.placeholderString = "Search text or app"
+        search.delegate = self
+        search.sendsSearchStringImmediately = true
+        search.controlSize = .regular
+        search.setAccessibilityLabel("Search typing history")
+        search.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        countLabel.font = LT.Text.numeric(12, weight: .medium)
+        countLabel.textColor = LT.Palette.inkMuted
+        countLabel.alignment = .right
+        countLabel.setAccessibilityLabel("Recorded text count")
+        let toolbar = NSStackView(views: [search, NSView(), countLabel])
+        toolbar.orientation = .horizontal
+        toolbar.alignment = .centerY
+        toolbar.spacing = LT.Space.md
+
+        // Table with sentence-case headers and hairline dividers only.
+        let dateCol = NSTableColumn(identifier: .init("date"))
+        dateCol.title = "Date"
+        dateCol.width = 150
+        dateCol.minWidth = 130
+        dateCol.headerCell = ltHeaderCell("Date")
+        let appCol = NSTableColumn(identifier: .init("app"))
+        appCol.title = "App"
+        appCol.width = 140
+        appCol.minWidth = 110
+        appCol.headerCell = ltHeaderCell("App")
+        let textCol = NSTableColumn(identifier: .init("text"))
+        textCol.title = "Text"
+        textCol.width = 440
+        textCol.minWidth = 180
+        textCol.resizingMask = .autoresizingMask
+        textCol.headerCell = ltHeaderCell("Text")
+        for column in [dateCol, appCol, textCol] { table.addTableColumn(column) }
+        let headerView = NSTableHeaderView(frame: NSRect(x: 0, y: 0, width: 10, height: 28))
+        table.headerView = headerView
         table.dataSource = self
         table.delegate = self
         table.allowsMultipleSelection = true
+        table.rowHeight = 32
+        table.intercellSpacing = NSSize(width: 0, height: 0)
         table.style = .plain
-        table.rowHeight = 26
         table.backgroundColor = .clear
+        table.gridStyleMask = []
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.setAccessibilityLabel("Recorded writing")
         let sv = NSScrollView()
         sv.documentView = table
         sv.hasVerticalScroller = true
+        sv.autohidesScrollers = true
         sv.drawsBackground = false
         sv.borderType = .noBorder
-        let card = CardView()
         sv.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(sv)
+        tableCard.addSubview(sv)
+        tableCard.addSubview(emptyState)
         NSLayoutConstraint.activate([
-            sv.topAnchor.constraint(equalTo: card.topAnchor, constant: 4), sv.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
-            sv.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 4), sv.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -4),
-        ])
-        // Shown over the empty list: why there's nothing yet.
-        emptyLabel.font = .systemFont(ofSize: 13)
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.alignment = .center
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(emptyLabel)
-        NSLayoutConstraint.activate([
-            emptyLabel.centerXAnchor.constraint(equalTo: card.centerXAnchor), emptyLabel.centerYAnchor.constraint(equalTo: card.centerYAnchor),
-            emptyLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 380),
+            sv.topAnchor.constraint(equalTo: tableCard.topAnchor),
+            sv.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
+            sv.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
+            sv.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
+            emptyState.topAnchor.constraint(equalTo: tableCard.topAnchor),
+            emptyState.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
+            emptyState.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
+            emptyState.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
         ])
 
-        search.placeholderString = "Search text or app"
-        search.delegate = self
-        countLabel.textColor = .secondaryLabelColor
-        countLabel.font = .systemFont(ofSize: 12)
-        let delSel = NSButton(title: "Delete Selected", target: self, action: #selector(deleteSelected))
-        let delAll = NSButton(title: "Delete All…", target: self, action: #selector(deleteAll))
-        for b in [delSel, delAll] { b.bezelStyle = .push }
-        let top = NSStackView(views: [search, NSView(), countLabel])
-        top.alignment = .centerY
+        delSel.target = self; delSel.action = #selector(deleteSelected)
+        delAll.target = self; delAll.action = #selector(deleteAll)
         let bottom = NSStackView(views: [delAll, NSView(), delSel])
-        let views: [NSView] = [header, top, card, bottom]
+        bottom.orientation = .horizontal
+        bottom.alignment = .centerY
+        bottom.spacing = LT.Space.md
+
+        let views: [NSView] = [header, toolbar, tableCard, bottom]
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 12
-        stack.setCustomSpacing(18, after: header)
-        stack.edgeInsets = NSEdgeInsets(top: 40, left: 24, bottom: 20, right: 24)
+        stack.spacing = LT.Space.lg
+        stack.setCustomSpacing(LT.Space.xxl, after: header)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        card.setContentHuggingPriority(.defaultLow, for: .vertical)
-        let cv = NSView()
-        cv.addSubview(stack)
+        tableCard.setContentHuggingPriority(.defaultLow, for: .vertical)
+        tableCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
+        for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        let content = NSView()
+        content.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: cv.topAnchor), stack.bottomAnchor.constraint(equalTo: cv.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: cv.leadingAnchor), stack.trailingAnchor.constraint(equalTo: cv.trailingAnchor),
-            search.widthAnchor.constraint(equalToConstant: 260),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 32),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 28),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24),
         ])
-        for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true }
-        w.contentView = cv
+        w.contentView = content
         window = w
     }
 
@@ -123,21 +163,62 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private func reloadRows() {
         guard History.shared.ensureLoaded() else {
             rows = []
+            table.deselectAll(nil)
             table.reloadData()
+            table.enclosingScrollView?.isHidden = true
             countLabel.stringValue = "Unavailable"
-            emptyLabel.isHidden = false
-            emptyLabel.stringValue = "LocalType couldn’t read your saved writing. Recording is paused until it can be read."
+            emptyState.update(
+                symbol: "exclamationmark.triangle",
+                title: "Couldn’t read saved writing",
+                message: "LocalType couldn’t read your saved writing. Recording is paused until it can be read.",
+                actionTitle: "Try again",
+                action: { [weak self] in self?.reloadRows() })
+            emptyState.isHidden = false
+            updateActions()
             return
         }
         let q = search.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
         rows = History.shared.entries.reversed().filter { q.isEmpty || $0.text.lowercased().contains(q) || appName($0.app).lowercased().contains(q) }
+        table.deselectAll(nil)
         table.reloadData()
-        countLabel.stringValue = q.isEmpty ? "\(rows.count) texts" : "\(rows.count) of \(History.shared.count) texts"
-        emptyLabel.isHidden = !rows.isEmpty
-        emptyLabel.stringValue = History.shared.count == 0
-            ? (Settings.recordWriting ? "Nothing recorded yet. Finished sentences you write will appear here."
-                                      : "Nothing recorded. Turn on “Record your writing” in Settings → Personalization to let suggestions learn your phrasing.")
-            : "No texts match your search."
+        let total = History.shared.count
+        countLabel.stringValue = q.isEmpty
+            ? "\(rows.count) \(rows.count == 1 ? "text" : "texts")"
+            : "\(rows.count) of \(total) \(total == 1 ? "text" : "texts")"
+        let isEmpty = rows.isEmpty
+        table.enclosingScrollView?.isHidden = isEmpty
+        emptyState.isHidden = !isEmpty
+        if isEmpty {
+            if total == 0 {
+                if Settings.recordWriting {
+                    emptyState.update(symbol: "tray", title: "Nothing recorded yet",
+                                      message: "Finished sentences you write will appear here.",
+                                      actionTitle: nil, action: nil)
+                } else {
+                    emptyState.update(symbol: "pause.circle", title: "Recording is off",
+                                      message: "Turn on “Record your writing” in Settings → Personalization to let suggestions learn your phrasing.",
+                                      actionTitle: "Open Personalization Settings",
+                                      action: { SettingsWindow.shared.show(page: "Personalization") })
+                }
+            } else {
+                emptyState.update(symbol: "magnifyingglass", title: "No texts match your search",
+                                  message: "No recorded texts match “\(search.stringValue.trimmingCharacters(in: .whitespaces))”.",
+                                  actionTitle: "Clear search",
+                                  action: { [weak self] in
+                                      guard let self else { return }
+                                      self.search.stringValue = ""
+                                      self.reloadRows()
+                                      self.window?.makeFirstResponder(self.search)
+                                  })
+            }
+        }
+        updateActions()
+    }
+
+    private func updateActions() {
+        let hasSelection = !table.selectedRowIndexes.isEmpty
+        delSel.isEnabled = hasSelection
+        delAll.isEnabled = History.shared.count > 0
     }
 
     func controlTextDidChange(_ obj: Notification) { reloadRows() }
@@ -146,17 +227,40 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
 
     func tableView(_ tv: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
         let e = rows[row]
+        let id = col?.identifier.rawValue ?? "text"
         let text: String
-        switch col?.identifier.rawValue {
-        case "date": text = dateFormat.string(from: e.date)
-        case "app": text = appName(e.app)
-        default: text = e.text
+        let font: NSFont
+        let color: NSColor
+        switch id {
+        case "date":
+            text = dateFormat.string(from: e.date)
+            font = LT.Text.numeric(12)
+            color = LT.Palette.inkMuted
+        case "app":
+            text = appName(e.app)
+            font = LT.Text.body
+            color = LT.Palette.inkMuted
+        default:
+            text = e.text.replacingOccurrences(of: "\n", with: " ")
+            font = LT.Text.body
+            color = LT.Palette.ink
         }
-        let l = NSTextField(labelWithString: text)
-        l.lineBreakMode = .byTruncatingTail
-        l.toolTip = col?.identifier.rawValue == "text" ? e.text : nil
-        return l
+        let label = ltLabel(text, font: font, color: color)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.lineBreakMode = .byTruncatingTail
+        label.toolTip = e.text
+        let cell = NSTableCellView()
+        cell.textField = label
+        cell.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
+        ])
+        return cell
     }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { updateActions() }
 
     @objc private func deleteSelected() {
         let sel = table.selectedRowIndexes.map { rows[$0] }

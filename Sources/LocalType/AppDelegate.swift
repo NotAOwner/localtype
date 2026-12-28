@@ -112,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let words = Stats.shared.today.words
         today.isHidden = words == 0
         today.attributedTitle = NSAttributedString(string: "Today: \(words) word\(words == 1 ? "" : "s") typed for you",
-            attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.menuFont(ofSize: 0)])
+            attributes: [.foregroundColor: LT.Palette.inkMuted, .font: NSFont.menuFont(ofSize: 0)])
         let app = NSWorkspace.shared.frontmostApplication
         frontmostID = app?.bundleIdentifier
         if let id = frontmostID, let name = app?.localizedName {
@@ -210,12 +210,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Status line at the top of the menu: a colored dot (green ready, orange needs attention, gray working) and text.
     /// When something needs fixing, `fix` is what clicking the line does, named after the text in the accent color.
     private func setStatus(_ text: String, ok: Bool?, fix: (title: String, action: Selector)? = nil) {
-        let color: NSColor = ok == true ? .systemGreen : ok == false ? .systemOrange : .systemGray
+        let color: NSColor = ok == true ? LT.Palette.success : ok == false ? LT.Palette.warning : LT.Palette.inkMuted
         let s = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color, .font: NSFont.menuFont(ofSize: 11)])
-        s.append(NSAttributedString(string: text, attributes: [.foregroundColor: NSColor.secondaryLabelColor,
+        s.append(NSAttributedString(string: text, attributes: [.foregroundColor: LT.Palette.inkMuted,
                                                                .font: NSFont.menuFont(ofSize: 0)]))
         if let fix {
-            s.append(NSAttributedString(string: " — \(fix.title)", attributes: [.foregroundColor: NSColor.controlAccentColor,
+            s.append(NSAttributedString(string: " — \(fix.title)", attributes: [.foregroundColor: LT.Palette.accentText,
                                                                                 .font: NSFont.menuFont(ofSize: 0)]))
         }
         statusLine.attributedTitle = s

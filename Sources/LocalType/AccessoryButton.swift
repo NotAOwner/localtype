@@ -11,7 +11,7 @@ final class AccessoryButton {
 
     private let panel: NSPanel
     private var timer: Timer?
-    private static let size: CGFloat = 22
+    private static let size: CGFloat = 24
 
     private init() {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: Self.size, height: Self.size),
@@ -26,9 +26,15 @@ final class AccessoryButton {
         let b = NSButton(frame: NSRect(x: 0, y: 0, width: Self.size, height: Self.size))
         b.bezelStyle = .circular
         b.isBordered = true
-        b.image = NSImage(systemSymbolName: "text.cursor", accessibilityDescription: "LocalType menu")
+        let images = NSImage(systemSymbolName: "text.cursor", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+        images?.isTemplate = true
+        b.image = images
         b.imagePosition = .imageOnly
-        b.toolTip = "LocalType"
+        b.contentTintColor = LT.Palette.ink
+        b.toolTip = "LocalType menu"
+        b.setAccessibilityLabel("LocalType menu")
+        b.setAccessibilityHelp("Opens LocalType controls for this app or website.")
         b.target = self
         b.action = #selector(clicked(_:))
         panel.contentView = b

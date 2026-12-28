@@ -121,31 +121,32 @@ final class BarChartView: NSView, NSViewToolTipOwner {
         return "\(when): \(value) \(value == 1 ? String(unit.dropLast()) : unit)"
     }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 150) }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 156) }
 
     override func draw(_ dirty: NSRect) {
-        let labelH: CGFloat = 16, topPad: CGFloat = 16
+        let labelH: CGFloat = 18, topPad: CGFloat = 18
         let plot = NSRect(x: 0, y: labelH, width: bounds.width, height: bounds.height - labelH - topPad)
         let maxV = max(data.map(\.1).max() ?? 0, 1)
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor]
+        let attrs: [NSAttributedString.Key: Any] = [.font: LT.Text.numeric(10), .foregroundColor: LT.Palette.inkMuted]
 
-        NSColor.separatorColor.setFill()
+        LT.Palette.hairline.setFill()
         NSRect(x: 0, y: labelH, width: bounds.width, height: 1).fill()
         guard !data.isEmpty else { return }
         if data.allSatisfy({ $0.1 == 0 }) {
             let note = "Nothing typed with LocalType in this period yet." as NSString
-            let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.tertiaryLabelColor]
+            let a: [NSAttributedString.Key: Any] = [.font: LT.Text.callout, .foregroundColor: LT.Palette.inkSubtle]
             let sz = note.size(withAttributes: a)
             note.draw(at: NSPoint(x: (bounds.width - sz.width) / 2, y: labelH + (plot.height - sz.height) / 2), withAttributes: a)
             return
         }
         let slot = plot.width / CGFloat(data.count)
         let barW = max(2, min(28, slot * 0.7))
+        let barRadius = min(LT.Radius.keycap, barW / 2)
         for (i, (_, v)) in data.enumerated() where v > 0 {
             let h = plot.height * CGFloat(v) / CGFloat(maxV)
             let r = NSRect(x: plot.minX + slot * CGFloat(i) + (slot - barW) / 2, y: plot.minY, width: barW, height: max(2, h))
-            NSColor.controlAccentColor.setFill()
-            NSBezierPath(roundedRect: r, xRadius: min(3, barW / 2), yRadius: min(3, barW / 2)).fill()
+            LT.Palette.accent.setFill()
+            NSBezierPath(roundedRect: r, xRadius: barRadius, yRadius: barRadius).fill()
         }
         // Max value at the top left, first and last bucket dates under the axis.
         ("\(maxV)" as NSString).draw(at: NSPoint(x: 0, y: bounds.height - topPad + 2), withAttributes: attrs)

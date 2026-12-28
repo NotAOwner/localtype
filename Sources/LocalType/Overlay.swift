@@ -35,17 +35,17 @@ final class Overlay {
         bubble.material = .popover
         bubble.state = .active
         bubble.wantsLayer = true
-        bubble.layer?.cornerRadius = 8
+        bubble.layer?.cornerRadius = LT.Radius.well
         bubble.layer?.borderWidth = 0.5
         container.wantsLayer = true
         keycap.wantsLayer = true
-        keycap.layer?.cornerRadius = 4
+        keycap.layer?.cornerRadius = LT.Radius.keycap
         bubble.layer?.masksToBounds = true
 
         label.lineBreakMode = .byClipping
-        hint.font = .systemFont(ofSize: 10, weight: .semibold)
+        hint.font = LT.Text.mono(10, weight: .semibold)
         strike.wantsLayer = true
-        strike.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.8).cgColor
+        strike.layer?.backgroundColor = LT.Palette.danger.withAlphaComponent(0.85).cgColor
         for v in [bubble, strike, label, keycap, hint] { container.addSubview(v) }
     }
 
@@ -64,7 +64,7 @@ final class Overlay {
         if let bg = backdrop {
             return NSColor(white: Backdrop.luminance(bg) > 0.55 ? 0 : 1, alpha: Self.ghostOpacity)
         }
-        return .secondaryLabelColor
+        return LT.Palette.inkMuted
     }
 
     /// Draw again with what's known now (the background sample usually lands just after the suggestion).
@@ -81,7 +81,7 @@ final class Overlay {
         let f = font(caret)
         if isFix {
             let s = inline && typo != nil ? " " + text : "✎ " + text
-            present(NSAttributedString(string: s, attributes: [.font: f, .foregroundColor: NSColor.systemOrange]),
+            present(NSAttributedString(string: s, attributes: [.font: f, .foregroundColor: LT.Palette.warning]),
                     hint: acceptHint, at: caret, strikeThrough: inline ? typo : nil, plainSuggestion: false)
         } else {
             present(NSAttributedString(string: text, attributes: [.font: f, .foregroundColor: ghostColor]),
@@ -96,17 +96,17 @@ final class Overlay {
         let s = NSMutableAttributedString()
         s.append(NSAttributedString(string: items[selected].char + " ", attributes: [.font: NSFont.systemFont(ofSize: f.pointSize)]))
         if !items[selected].name.isEmpty {
-            s.append(NSAttributedString(string: items[selected].name, attributes: [.font: small, .foregroundColor: NSColor.secondaryLabelColor]))
+            s.append(NSAttributedString(string: items[selected].name, attributes: [.font: small, .foregroundColor: LT.Palette.inkMuted]))
         }
         let others = items.indices.filter { $0 != selected }.map { items[$0].char }
         if !others.isEmpty {
             s.append(NSAttributedString(string: "   " + others.joined(separator: " "), attributes: [
-                .font: small, .foregroundColor: NSColor.tertiaryLabelColor]))
+                .font: small, .foregroundColor: LT.Palette.inkSubtle]))
         }
         // Emoji always get the bubble: they're a picker, not ghost text.
         last = nil
         let keys = [acceptHint, others.isEmpty ? nil : "↓ next"].compactMap { $0 }
-        present(s, hint: keys.isEmpty ? nil : keys.joined(separator: " · "), at: caret, forceBubble: true, plainSuggestion: false)
+        present(s, hint: keys.isEmpty ? nil : keys.joined(separator: "   "), at: caret, forceBubble: true, plainSuggestion: false)
     }
 
     private func present(_ text: NSAttributedString, hint hintText: String?, at caret: NSRect,
@@ -142,7 +142,7 @@ final class Overlay {
             let line = text.string.trimmingCharacters(in: .whitespaces)
             let f = text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil
             label.attributedStringValue = NSAttributedString(string: line, attributes: [
-                .font: f ?? .systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor,
+                .font: f ?? LT.Text.body, .foregroundColor: LT.Palette.ink,
             ])
             label.sizeToFit()
         }
@@ -182,11 +182,12 @@ final class Overlay {
         hint.isHidden = hintText == nil
         keycap.isHidden = hint.isHidden
         panel.effectiveAppearance.performAsCurrentDrawingAppearance {
-            let ink = useBubble ? NSColor.labelColor : ghostColor
+            let ink = useBubble ? LT.Palette.ink : ghostColor
             let keyInk = ink.usingColorSpace(.sRGB) ?? ink
-            hint.textColor = keyInk.withAlphaComponent(0.8)
-            keycap.layer?.backgroundColor = keyInk.withAlphaComponent(0.12).cgColor
-            bubble.layer?.borderColor = NSColor.separatorColor.cgColor
+            hint.textColor = keyInk.withAlphaComponent(useBubble ? 0.78 : 0.8)
+            keycap.layer?.backgroundColor = keyInk.withAlphaComponent(useBubble ? 0.10 : 0.12).cgColor
+            bubble.layer?.borderColor = LT.Palette.hairlineStrong.cgColor
+            strike.layer?.backgroundColor = LT.Palette.danger.withAlphaComponent(0.85).cgColor
         }
 
         bubble.isHidden = !useBubble
@@ -211,10 +212,10 @@ final class Overlay {
         panel.hasShadow = useBubble
         panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: h)), display: true)
         if panel.isVisible { panel.alphaValue = 1; return }
-        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let animate = !LT.Motion.reduceMotion
         panel.alphaValue = animate ? 0.8 : 1
         panel.orderFrontRegardless()
-        if animate { NSAnimationContext.runAnimationGroup { $0.duration = 0.065; panel.animator().alphaValue = 1 } }
+        if animate { NSAnimationContext.runAnimationGroup { $0.duration = LT.Motion.quickFade; panel.animator().alphaValue = 1 } }
     }
 
     func hide() { panel.orderOut(nil); last = nil }

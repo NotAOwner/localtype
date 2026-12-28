@@ -11,19 +11,19 @@ private final class FlippedView: NSView { override var isFlipped: Bool { true } 
 final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextViewDelegate, NSSearchFieldDelegate {
     static let shared = SettingsWindow()
 
-    private struct Page { let name: String; let symbol: String; let color: NSColor; let blurb: String }
+    private struct Page { let name: String; let symbol: String; let blurb: String }
     private let pageInfo: [Page] = [
-        Page(name: "Setup", symbol: "checkmark", color: .systemBlue, blurb: "Permissions and everything LocalType needs to work well."),
-        Page(name: "General", symbol: "gearshape.fill", color: .systemGray, blurb: "When and how suggestions appear, and which model writes them."),
-        Page(name: "Context", symbol: "text.viewfinder", color: .systemTeal, blurb: "What LocalType may look at so suggestions fit what you're doing."),
-        Page(name: "Personalization", symbol: "wand.and.stars", color: .systemPurple, blurb: "Make suggestions sound like you."),
-        Page(name: "Emoji", symbol: "face.smiling", color: .systemYellow, blurb: "Emoji from :names and text emoticons."),
-        Page(name: "Shortcuts", symbol: "command", color: .systemIndigo, blurb: "Keys to accept, dismiss and control suggestions."),
-        Page(name: "Battery", symbol: "battery.100percent", color: .systemGreen, blurb: "Save power when your Mac isn't plugged in."),
-        Page(name: "App Settings", symbol: "square.grid.2x2.fill", color: .systemPink, blurb: "Turn LocalType on or off for specific apps and websites."),
-        Page(name: "Labs", symbol: "flask.fill", color: .systemOrange, blurb: "Experimental features: useful, but less polished than the rest."),
-        Page(name: "Statistics", symbol: "chart.bar.fill", color: .systemCyan, blurb: "What LocalType has typed for you. Stored only on this Mac."),
-        Page(name: "About", symbol: "info", color: .systemGray, blurb: "Version, updates and credits."),
+        Page(name: "Setup", symbol: "checkmark.seal", blurb: "Permissions and everything LocalType needs to work well."),
+        Page(name: "General", symbol: "slider.horizontal.3", blurb: "When and how suggestions appear, and which model writes them."),
+        Page(name: "Context", symbol: "text.viewfinder", blurb: "What LocalType may look at so suggestions fit what you're doing."),
+        Page(name: "Personalization", symbol: "wand.and.stars", blurb: "Make suggestions sound like you."),
+        Page(name: "Emoji", symbol: "face.smiling", blurb: "Emoji from :names and text emoticons."),
+        Page(name: "Shortcuts", symbol: "command", blurb: "Keys to accept, dismiss and control suggestions."),
+        Page(name: "Battery", symbol: "battery.50percent", blurb: "Save power when your Mac isn't plugged in."),
+        Page(name: "App Settings", symbol: "square.grid.2x2", blurb: "Turn LocalType on or off for specific apps and websites."),
+        Page(name: "Labs", symbol: "flask", blurb: "Experimental features: useful, but less polished than the rest."),
+        Page(name: "Statistics", symbol: "chart.bar", blurb: "What LocalType has typed for you. Stored only on this Mac."),
+        Page(name: "About", symbol: "info.circle", blurb: "Version, updates and credits."),
     ]
     private var pages: [String] { pageInfo.map(\.name) }
 
@@ -94,69 +94,85 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     // MARK: Window
 
-    /// Standard sidebar layout (NSSplitViewController): full-height translucent sidebar, unified title bar.
+    /// Two-pane layout: a solid sidebar with search, and a scrollable page column with a fixed reading width.
     private func build() {
         let sidebarVC = NSViewController()
         let col = NSTableColumn(identifier: .init("s"))
         sidebar.addTableColumn(col)
         sidebar.headerView = nil
         sidebar.style = .sourceList
-        sidebar.rowHeight = 32
+        sidebar.rowHeight = 34
         sidebar.intercellSpacing = NSSize(width: 0, height: 2)
+        sidebar.backgroundColor = .clear
         sidebar.dataSource = self
         sidebar.delegate = self
         let sbScroll = NSScrollView()
         sbScroll.documentView = sidebar
         sbScroll.drawsBackground = false
         sbScroll.hasVerticalScroller = false
-        searchField.placeholderString = "Search"
+        sbScroll.autohidesScrollers = true
+        searchField.placeholderString = "Search settings"
         searchField.delegate = self
         searchField.sendsSearchStringImmediately = true
-        let sideView = NSView()
-        for v in [searchField, sbScroll] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; sideView.addSubview(v) }
+        searchField.controlSize = .regular
+        searchField.setAccessibilityLabel("Search settings")
+        let sideView = SurfaceView(color: LT.Palette.sidebar)
+        let version = ltLabel("LocalType \(Updates.current)", font: LT.Text.numeric(11), color: LT.Palette.inkSubtle)
+        version.setAccessibilityLabel("LocalType version \(Updates.current)")
+        for v in [searchField, sbScroll, version] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            sideView.addSubview(v)
+        }
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: sideView.safeAreaLayoutGuide.topAnchor, constant: 8),
+            searchField.topAnchor.constraint(equalTo: sideView.safeAreaLayoutGuide.topAnchor, constant: 10),
             searchField.leadingAnchor.constraint(equalTo: sideView.leadingAnchor, constant: 12),
             searchField.trailingAnchor.constraint(equalTo: sideView.trailingAnchor, constant: -12),
-            sbScroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 6),
+            sbScroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 8),
             sbScroll.leadingAnchor.constraint(equalTo: sideView.leadingAnchor),
             sbScroll.trailingAnchor.constraint(equalTo: sideView.trailingAnchor),
-            sbScroll.bottomAnchor.constraint(equalTo: sideView.bottomAnchor),
+            sbScroll.bottomAnchor.constraint(equalTo: version.topAnchor, constant: -8),
+            version.leadingAnchor.constraint(equalTo: sideView.leadingAnchor, constant: 16),
+            version.bottomAnchor.constraint(equalTo: sideView.bottomAnchor, constant: -12),
         ])
         sbScroll.automaticallyAdjustsContentInsets = false
+        sbScroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 8, right: 0)
         sidebarVC.view = sideView
 
         let contentVC = NSViewController()
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.automaticallyAdjustsContentInsets = true
         contentVC.view = scroll
 
         let split = NSSplitViewController()
-        let sbItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
+        let sbItem = NSSplitViewItem(viewController: sidebarVC)
         sbItem.canCollapse = false
-        sbItem.minimumThickness = 210
-        sbItem.maximumThickness = 210
-        let contentItem = NSSplitViewItem(viewController: contentVC)
-        contentItem.minimumThickness = 520
-        contentItem.titlebarSeparatorStyle = .automatic   // a line only once content scrolls under the title bar
+        sbItem.minimumThickness = 224
+        sbItem.maximumThickness = 224
         sbItem.titlebarSeparatorStyle = .none
+        let contentItem = NSSplitViewItem(viewController: contentVC)
+        contentItem.minimumThickness = 580
+        contentItem.titlebarSeparatorStyle = .automatic   // a line only once content scrolls under the title bar
         split.addSplitViewItem(sbItem)
         split.addSplitViewItem(contentItem)
+        split.splitView.dividerStyle = .thin
 
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 660),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.contentViewController = split
         w.title = "LocalType Settings"
-        w.titleVisibility = .hidden            // each page shows its own header
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
         w.toolbar = NSToolbar(identifier: "settings")
         w.toolbarStyle = .unifiedCompact
         w.titlebarSeparatorStyle = .automatic
         w.isReleasedWhenClosed = false
-        w.minSize = NSSize(width: 760, height: 460)
-        w.setContentSize(NSSize(width: 860, height: 640))
+        w.minSize = NSSize(width: 820, height: 480)
+        w.setContentSize(NSSize(width: 900, height: 660))
         w.delegate = self
+        LT.styleWindow(w)
         w.center()
         w.setFrameAutosaveName("LocalTypeSettings")
         window = w
@@ -166,17 +182,19 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     func tableView(_ tv: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
         let p = pageInfo[visible[row]]
         let cell = NSTableCellView()
-        let img = NSImageView(image: iconTile(p.symbol, p.color, size: 22))
-        let label = NSTextField(labelWithString: p.name)
-        label.font = .systemFont(ofSize: 13)
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        let img = NSImageView(image: NSImage(systemSymbolName: p.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) ?? NSImage())
+        img.imageScaling = .scaleNone
+        img.setAccessibilityElement(false)
+        let label = ltLabel(p.name, font: LT.Text.body)
         label.lineBreakMode = .byTruncatingTail
         cell.imageView = img
         cell.textField = label     // NSTableCellView turns it white on the selected row
         for v in [img, label] { v.translatesAutoresizingMaskIntoConstraints = false; cell.addSubview(v) }
         NSLayoutConstraint.activate([
-            img.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+            img.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
             img.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            img.widthAnchor.constraint(equalToConstant: 22), img.heightAnchor.constraint(equalToConstant: 22),
+            img.widthAnchor.constraint(equalToConstant: 18), img.heightAnchor.constraint(equalToConstant: 18),
             label.leadingAnchor.constraint(equalTo: img.trailingAnchor, constant: 8),
             label.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
@@ -188,21 +206,18 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         if row >= 0, row < visible.count, visible[row] != currentPage { select(visible[row]) }
     }
 
-    /// Icon, title and one-line description at the top of each page.
+    /// Title and one-line description at the top of each page. No hero, no icon clutter.
     private func header(_ p: Page) -> NSView {
-        let img = NSImageView(image: iconTile(p.symbol, p.color, size: 38))
-        img.widthAnchor.constraint(equalToConstant: 38).isActive = true
-        img.heightAnchor.constraint(equalToConstant: 38).isActive = true
-        let title = NSTextField(labelWithString: p.name)
-        title.font = .systemFont(ofSize: 20, weight: .bold)
-        let blurb = NSTextField(wrappingLabelWithString: p.blurb)
-        blurb.font = .systemFont(ofSize: 12)
-        blurb.textColor = .secondaryLabelColor
+        let title = ltLabel(p.name, font: LT.Text.display)
+        let blurb = ltLabel(p.blurb, font: LT.Text.body, color: LT.Palette.inkMuted, wraps: true)
         let texts = NSStackView(views: [title, blurb])
-        texts.orientation = .vertical; texts.alignment = .leading; texts.spacing = 2
-        let h = NSStackView(views: [img, texts])
-        h.alignment = .centerY; h.spacing = 12
-        h.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 4, right: 0)
+        texts.orientation = .vertical
+        texts.alignment = .leading
+        texts.spacing = LT.Space.xs
+        let h = NSStackView(views: [texts])
+        h.orientation = .horizontal
+        h.alignment = .leading
+        h.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 2, right: 0)
         return h
     }
 
@@ -239,9 +254,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let stack = NSStackView(views: all)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 22
-        stack.setCustomSpacing(18, after: all[0])
-        stack.edgeInsets = NSEdgeInsets(top: 18, left: 0, bottom: 28, right: 0)
+        stack.spacing = LT.Space.xxxl + 2
+        stack.setCustomSpacing(LT.Space.xl + 2, after: all[0])
+        stack.edgeInsets = NSEdgeInsets(top: 22, left: 0, bottom: 36, right: 0)
         stack.translatesAutoresizingMaskIntoConstraints = false
         let doc = FlippedView()
         doc.translatesAutoresizingMaskIntoConstraints = false
@@ -258,7 +273,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             stack.topAnchor.constraint(equalTo: doc.topAnchor),
             stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
             stack.centerXAnchor.constraint(equalTo: doc.centerXAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 640),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 660),
             fill,
         ])
         for v in all { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
@@ -271,32 +286,33 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func action(_ f: @escaping (Any?) -> Void) -> Trampoline { let t = Trampoline(f); retained.append(t); return t }
 
     private func row(_ title: String, _ desc: String?, _ control: NSView?, indent: Bool = false) -> NSView {
-        let t = NSTextField(wrappingLabelWithString: title)
-        t.font = .systemFont(ofSize: 13)
+        let t = ltLabel(title, font: LT.Text.body, wraps: true)
         var labels: [NSView] = [t]
         if let desc {
-            let d = NSTextField(wrappingLabelWithString: desc)
-            d.font = .systemFont(ofSize: 11)
-            d.textColor = .secondaryLabelColor
+            let d = ltLabel(desc, font: LT.Text.callout, color: LT.Palette.inkMuted, wraps: true)
             labels.append(d)
         }
         for l in labels { l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         let left = NSStackView(views: labels)
-        left.orientation = .vertical; left.alignment = .leading; left.spacing = 3
+        left.orientation = .vertical
+        left.alignment = .leading
+        left.spacing = LT.Space.xs
         left.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         var views: [NSView] = [left]
         if let control {
             control.setContentHuggingPriority(.required, for: .horizontal)
             control.setContentCompressionResistancePriority(.required, for: .horizontal)
             // Long labels (model names) shouldn't squeeze the description into a sliver.
-            if control is NSPopUpButton { control.widthAnchor.constraint(lessThanOrEqualToConstant: 270).isActive = true }
+            if control is NSPopUpButton { control.widthAnchor.constraint(lessThanOrEqualToConstant: 280).isActive = true }
             views += [control]
         }
         let h = NSStackView(views: views)
-        h.orientation = .horizontal; h.alignment = .centerY; h.spacing = 16
+        h.orientation = .horizontal
+        h.alignment = .centerY
+        h.spacing = LT.Space.xl
         h.distribution = .fill
-        h.edgeInsets = NSEdgeInsets(top: 9, left: indent ? 34 : 14, bottom: 9, right: 14)
-        h.heightAnchor.constraint(greaterThanOrEqualToConstant: 40).isActive = true
+        h.edgeInsets = NSEdgeInsets(top: 12, left: indent ? 32 : 16, bottom: 12, right: 16)
+        h.heightAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
         return h
     }
 
@@ -306,14 +322,17 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             if i > 0 {
                 let d = Divider()
                 let wrap = NSStackView(views: [d])
-                wrap.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 0, right: 14)
-                d.widthAnchor.constraint(equalTo: wrap.widthAnchor, constant: -28).isActive = true
+                wrap.orientation = .horizontal
+                wrap.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+                d.widthAnchor.constraint(equalTo: wrap.widthAnchor, constant: -32).isActive = true
                 views.append(wrap)
             }
             views.append(r)
         }
         let s = NSStackView(views: views)
-        s.orientation = .vertical; s.alignment = .leading; s.spacing = 0
+        s.orientation = .vertical
+        s.alignment = .leading
+        s.spacing = 0
         for v in views { v.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true }
         let box = CardView()
         s.translatesAutoresizingMaskIntoConstraints = false
@@ -330,17 +349,18 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func section(_ title: String?, _ rows: [NSView]) -> NSView {
         var views: [NSView] = []
         if let title {
-            let l = NSTextField(labelWithString: title)
-            l.font = .systemFont(ofSize: 13, weight: .semibold)
-            l.textColor = .labelColor
+            let l = ltLabel(title, font: LT.Text.heading)
             let wrap = NSStackView(views: [l])
+            wrap.orientation = .horizontal
             wrap.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
             views.append(wrap)
         }
         let c = card(rows)
         views.append(c)
         let s = NSStackView(views: views)
-        s.orientation = .vertical; s.alignment = .leading; s.spacing = 8
+        s.orientation = .vertical
+        s.alignment = .leading
+        s.spacing = LT.Space.md
         c.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
         return s
     }
@@ -350,6 +370,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let sw = NSSwitch()
         sw.controlSize = .small
         sw.state = get() ? .on : .off
+        sw.setAccessibilityLabel(title)
+        if let desc { sw.setAccessibilityHelp(desc) }
         sw.target = action { s in set((s as? NSSwitch)?.state == .on) }
         sw.action = #selector(Trampoline.fire(_:))
         return row(title, desc, sw, indent: indent)
@@ -360,7 +382,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let p = NSPopUpButton()
         p.isBordered = false
         (p.cell as? NSPopUpButtonCell)?.arrowPosition = .arrowAtBottom
-        p.font = .systemFont(ofSize: 13)
+        p.font = LT.Text.body
+        p.controlSize = .regular
+        p.focusRingType = .exterior
         (p.cell as? NSPopUpButtonCell)?.lineBreakMode = .byTruncatingMiddle
         return p
     }
@@ -369,15 +393,17 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let p = styledPopup()
         p.addItems(withTitles: items)
         p.selectItem(at: max(0, min(selected, items.count - 1)))
+        p.setAccessibilityLabel(title)
+        if let desc { p.setAccessibilityHelp(desc) }
         p.target = action { s in set((s as? NSPopUpButton)?.indexOfSelectedItem ?? 0) }
         p.action = #selector(Trampoline.fire(_:))
         return row(title, desc, p)
     }
 
     private func button(_ title: String, _ desc: String?, _ label: String, _ f: @escaping () -> Void) -> NSView {
-        let b = NSButton(title: label, target: action { _ in f() }, action: #selector(Trampoline.fire(_:)))
-        b.bezelStyle = .push
-        b.controlSize = .regular
+        let b = ltButton(label)
+        b.target = action { _ in f() }
+        b.action = #selector(Trampoline.fire(_:))
         return row(title, desc, b)
     }
 
@@ -386,6 +412,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let r = ShortcutRecorder()
         r.value = get()
         r.onChange = set
+        r.setAccessibilityLabel(title)
+        r.setAccessibilityHelp(desc)
         retained.append(r)
         return row(title, desc, r, indent: indent)
     }
@@ -393,21 +421,30 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func textArea(height: CGFloat, text: String, onChange: @escaping (String) -> Void) -> NSView {
         let tv = NSTextView()
         tv.isRichText = false
-        tv.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        tv.font = LT.Text.mono(12)
+        tv.textColor = LT.Palette.ink
+        tv.insertionPointColor = LT.Palette.accent
+        tv.drawsBackground = false
         tv.string = text
         tv.delegate = self
         tv.isVerticallyResizable = true
         tv.autoresizingMask = [.width]
         tv.textContainer?.widthTracksTextView = true
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainerInset = NSSize(width: 16, height: 12)
+        tv.setAccessibilityLabel("Custom AI instructions")
         textBindings[ObjectIdentifier(tv)] = onChange
         let sv = NSScrollView()
         sv.documentView = tv
         sv.hasVerticalScroller = true
-        sv.borderType = .bezelBorder
+        sv.autohidesScrollers = true
+        sv.drawsBackground = false
+        sv.borderType = .noBorder
         sv.heightAnchor.constraint(equalToConstant: height).isActive = true
         let h = NSStackView(views: [sv])
-        h.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 14, right: 14)
-        sv.widthAnchor.constraint(equalTo: h.widthAnchor, constant: -28).isActive = true
+        h.orientation = .horizontal
+        h.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+        sv.widthAnchor.constraint(equalTo: h.widthAnchor).isActive = true
         return h
     }
 
@@ -418,17 +455,22 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     // MARK: Pages
 
-    /// Green "✓ text" or orange "text", optionally followed by a button.
+    /// Icon + colored text status, optionally followed by a recovery button.
     private func status(_ ok: Bool, _ okText: String, _ badText: String, button: (String, () -> Void)? = nil) -> NSView {
-        let l = NSTextField(labelWithString: ok ? "✓ " + okText : badText)
-        l.textColor = ok ? .systemGreen : .systemOrange
+        let l = StatusLabel(text: ok ? okText : badText, kind: ok ? .ok : .warning)
         var views: [NSView] = [l]
         if !ok, let (title, f) = button {
-            let b = NSButton(title: title, target: action { _ in f() }, action: #selector(Trampoline.fire(_:)))
-            b.bezelStyle = .rounded
+            let b = ltButton(title)
+            b.controlSize = .small
+            b.setAccessibilityLabel(title)
+            b.target = action { _ in f() }
+            b.action = #selector(Trampoline.fire(_:))
             views.append(b)
         }
-        let st = NSStackView(views: views); st.spacing = 8
+        let st = NSStackView(views: views)
+        st.orientation = .horizontal
+        st.alignment = .centerY
+        st.spacing = LT.Space.md
         return st
     }
 
@@ -463,52 +505,60 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func previewRow() -> NSView {
         let p = SuggestionPreview()
         p.bubble = Settings.suggestionStyle == 1
-        let label = NSTextField(labelWithString: "Preview")
-        label.font = .systemFont(ofSize: 11); label.textColor = .secondaryLabelColor
+        let label = ltLabel("Preview", font: LT.Text.label, color: LT.Palette.inkMuted)
         let s = NSStackView(views: [label, p])
-        s.orientation = .vertical; s.alignment = .leading; s.spacing = 4
-        s.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 10, right: 14)
-        p.widthAnchor.constraint(equalTo: s.widthAnchor, constant: -28).isActive = true
+        s.orientation = .vertical
+        s.alignment = .leading
+        s.spacing = LT.Space.sm
+        s.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 14, right: 16)
+        p.widthAnchor.constraint(equalTo: s.widthAnchor, constant: -32).isActive = true
         return s
     }
 
     private func about() -> [NSView] {
-        let icon = NSImageView(image: NSApp.applicationIconImage ?? iconTile("text.cursor", .systemIndigo, size: 64))
-        icon.widthAnchor.constraint(equalToConstant: 64).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 64).isActive = true
-        let name = NSTextField(labelWithString: "LocalType \(Updates.current)")
-        name.font = .systemFont(ofSize: 20, weight: .semibold)
-        let sub = NSTextField(wrappingLabelWithString: "Build \(Updates.build). On-device autocomplete for any Mac app. An independent project, not affiliated with Cotypist.")
-        sub.textColor = .secondaryLabelColor
-        let texts = NSStackView(views: [name, sub]); texts.orientation = .vertical; texts.alignment = .leading; texts.spacing = 4
-        let header = NSStackView(views: [icon, texts]); header.spacing = 14
-        header.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+        let icon = ltAppIconView(size: 60)
+        let name = ltLabel("LocalType \(Updates.current)", font: LT.Text.title)
+        let sub = ltLabel("Build \(Updates.build). On-device autocomplete for any Mac app. An independent project, not affiliated with Cotypist.",
+                          font: LT.Text.callout, color: LT.Palette.inkMuted, wraps: true)
+        let texts = NSStackView(views: [name, sub])
+        texts.orientation = .vertical
+        texts.alignment = .leading
+        texts.spacing = LT.Space.xs
+        texts.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let header = NSStackView(views: [icon, texts])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = LT.Space.xl
+        header.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
 
-        let status = NSTextField(wrappingLabelWithString: Settings.lastUpdateCheck == .distantPast ? "Not checked yet."
-            : "Last checked \(DateFormatter.localizedString(from: Settings.lastUpdateCheck, dateStyle: .medium, timeStyle: .short)).")
-        status.font = .systemFont(ofSize: 11); status.textColor = .secondaryLabelColor
-        let checkNow = NSButton(title: "Check Now", target: nil, action: nil)
-        checkNow.bezelStyle = .rounded
-        checkNow.target = action { [weak checkNow] _ in
+        let status = ltLabel(Settings.lastUpdateCheck == .distantPast ? "Not checked yet."
+            : "Last checked \(DateFormatter.localizedString(from: Settings.lastUpdateCheck, dateStyle: .medium, timeStyle: .short)).",
+            font: LT.Text.callout, color: LT.Palette.inkMuted, wraps: true)
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let checkNow = ltButton("Check now")
+        checkNow.target = action { [weak checkNow, weak status] _ in
             checkNow?.isEnabled = false
-            status.stringValue = "Checking…"
+            status?.stringValue = "Checking…"
             Updates.check { outcome in
                 checkNow?.isEnabled = true
                 switch outcome {
-                case .upToDate: status.stringValue = "LocalType \(Updates.current) is the latest version."
-                case .failed(let why): status.stringValue = "Couldn't check: \(why)"
+                case .upToDate: status?.stringValue = "LocalType \(Updates.current) is the latest version."
+                case .failed(let why): status?.stringValue = "Couldn't check: \(why)"
                 case .available(let r):
-                    status.stringValue = "LocalType \(r.version) is available."
+                    status?.stringValue = "LocalType \(r.version) is available."
                     UpdateWindow.shared.show(r)
                 }
             }
         }
         checkNow.action = #selector(Trampoline.fire(_:))
         let checkRow = NSStackView(views: [status, NSView(), checkNow])
-        checkRow.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+        checkRow.orientation = .horizontal
+        checkRow.alignment = .centerY
+        checkRow.spacing = LT.Space.lg
+        checkRow.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
 
         func credit(_ title: String, _ detail: String, _ url: String) -> NSView {
-            button(title, detail, "Website") { NSWorkspace.shared.open(URL(string: url)!) }
+            button(title, detail, "Open website") { NSWorkspace.shared.open(URL(string: url)!) }
         }
         return [
             section(nil, [header]),
@@ -518,7 +568,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                        get: { Settings.autoCheckUpdates }, set: { Settings.autoCheckUpdates = $0 }),
                 button("Source code", "The project, its issues and its releases.", "Open GitHub") { NSWorkspace.shared.open(Updates.repoURL) },
             ]),
-            section("Third-Party Acknowledgments", [
+            section("Third-party acknowledgments", [
                 credit("LiteRT-LM", "Runs text generation on the Apple Neural Engine.", "https://github.com/google-ai-edge/LiteRT-LM"),
                 credit("Gemma 4 E2B Skyfall", "An Apache 2.0 Core AI model prepared by Kamil Pyc.", "https://huggingface.co/KamilPyc/gemma-4-E2B-skyfall-coreai"),
             ]),
@@ -526,23 +576,48 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     private func labs() -> [NSView] {
-        let syncStatus = NSTextField(wrappingLabelWithString: "")
-        syncStatus.font = .systemFont(ofSize: 11)
-        syncStatus.textColor = .secondaryLabelColor
+        let syncStatus = ltLabel("", font: LT.Text.callout, color: LT.Palette.inkMuted, wraps: true)
+        syncStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         func describe(_ r: Sync.Result?) {
-            if case .failed(let why)? = r { syncStatus.stringValue = why; syncStatus.textColor = .systemOrange; return }
-            syncStatus.textColor = .secondaryLabelColor
-            if !Sync.available { syncStatus.stringValue = "iCloud Drive isn't turned on for this Mac."; return }
-            if Vault.syncKey == nil { syncStatus.stringValue = "No sync passphrase set yet."; return }
+            if case .failed(let why)? = r {
+                syncStatus.stringValue = why
+                syncStatus.textColor = LT.Palette.danger
+                syncStatus.setAccessibilityLabel("Sync failed: \(why)")
+                return
+            }
+            syncStatus.textColor = LT.Palette.inkMuted
+            if !Sync.available {
+                syncStatus.stringValue = "iCloud Drive isn't turned on for this Mac."
+                syncStatus.setAccessibilityLabel(syncStatus.stringValue)
+                return
+            }
+            if Vault.syncKey == nil {
+                syncStatus.stringValue = "No sync passphrase set yet."
+                syncStatus.setAccessibilityLabel(syncStatus.stringValue)
+                return
+            }
             var text = Sync.lastSync.map { "Last synced \(DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .short))." } ?? "Not synced yet."
             if case .ok(let added, let macs)? = r { text += " \(macs) Mac\(macs == 1 ? "" : "s"); \(added) change\(added == 1 ? "" : "s") merged." }
             syncStatus.stringValue = text
+            syncStatus.setAccessibilityLabel(text)
         }
         describe(nil)
-        let syncNow = NSButton(title: "Sync Now", target: action { _ in Sync.runInBackground { describe($0) } }, action: #selector(Trampoline.fire(_:)))
-        syncNow.bezelStyle = .rounded
+        let syncNow = ltButton("Sync Now")
+        syncNow.controlSize = .small
+        syncNow.target = action { [weak syncNow] _ in
+            syncNow?.isEnabled = false
+            Sync.runInBackground { result in
+                syncNow?.isEnabled = true
+                describe(result)
+            }
+        }
+        syncNow.action = #selector(Trampoline.fire(_:))
+        syncNow.setAccessibilityLabel("Sync typing history now")
         let statusRow = NSStackView(views: [syncStatus, NSView(), syncNow])
-        statusRow.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.spacing = LT.Space.lg
+        statusRow.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
 
         return [
             section("Alternative Words", [
@@ -600,20 +675,26 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let screen = ScreenContext.permitted
         let active = ModelStore.shared.activeName
         let haveModel = ModelStore.installedURL(for: active) != nil
-        let modelStatus = NSTextField(labelWithString: haveModel ? "✓ " + active : "No model selected")
-        modelStatus.textColor = haveModel ? .systemGreen : .systemOrange
+        let modelStatus = ltLabel(haveModel ? active : "No model selected", font: LT.Text.calloutMedium,
+                                  color: haveModel ? LT.Palette.success : LT.Palette.warning)
         modelStatus.lineBreakMode = .byTruncatingMiddle
         modelStatus.widthAnchor.constraint(lessThanOrEqualToConstant: 260).isActive = true
-        let manage = NSButton(title: "Manage…", target: action { _ in ModelsWindow.shared.show() }, action: #selector(Trampoline.fire(_:)))
-        manage.bezelStyle = .rounded
-        let modelRow = NSStackView(views: [modelStatus, manage]); modelRow.spacing = 8
+        let manage = ltButton("Manage…")
+        manage.controlSize = .small
+        manage.target = action { _ in ModelsWindow.shared.show() }
+        manage.action = #selector(Trampoline.fire(_:))
+        manage.setAccessibilityLabel("Manage models")
+        let modelRow = NSStackView(views: [modelStatus, manage])
+        modelRow.orientation = .horizontal
+        modelRow.alignment = .centerY
+        modelRow.spacing = LT.Space.md
         let predictionOn = SettingsWindow.inlinePredictionOn
         let ready = ax && haveModel && !predictionOn
         return [
             section(nil, [
                 row(ready ? "All set" : "Almost there",
                     ready ? "LocalType is ready. The items below are here if you want to check or change them."
-                          : "Fix the orange items below for LocalType to work well.", nil),
+                          : "Fix the highlighted items below for LocalType to work well.", nil),
             ]),
             section("Required", [
                 row("Accessibility permission", "Lets LocalType read the text before your cursor and type the suggestions you accept.",
@@ -746,37 +827,50 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     private func personalization() -> [NSView] {
-        let count = NSTextField(labelWithString: "")
+        let count = ltLabel("", font: LT.Text.callout, color: LT.Palette.inkMuted)
         let updateCount = {
-            count.stringValue = History.shared.ensureLoaded()
+            let text = History.shared.ensureLoaded()
                 ? "\(History.shared.count) texts have been recorded so far." : "Typing history is unavailable."
+            count.stringValue = text
+            count.setAccessibilityLabel(text)
         }
         updateCount()
         let slider = NSSlider(value: Settings.personalization, minValue: 0, maxValue: 1, target: nil, action: nil)
         slider.target = action { s in Settings.personalization = (s as? NSSlider)?.doubleValue ?? 0.5 }
         slider.action = #selector(Trampoline.fire(_:))
         slider.widthAnchor.constraint(equalToConstant: 160).isActive = true
-        let sliderRow = NSStackView(views: [NSTextField(labelWithString: "Off"), slider, NSTextField(labelWithString: "Max")])
-        sliderRow.spacing = 6
+        slider.setAccessibilityLabel("Personalize word choice")
+        let sliderRow = NSStackView(views: [ltLabel("Off", font: LT.Text.caption, color: LT.Palette.inkMuted),
+                                            slider,
+                                            ltLabel("Max", font: LT.Text.caption, color: LT.Palette.inkMuted)])
+        sliderRow.orientation = .horizontal
+        sliderRow.alignment = .centerY
+        sliderRow.spacing = LT.Space.sm
 
-        let existing = row("Existing data", nil, nil)
-        _ = existing
-        let del = NSButton(title: "Delete All…", target: action { _ in
+        let del = ltButton("Delete All…", destructive: true)
+        del.controlSize = .small
+        del.target = action { _ in
             let a = NSAlert()
             a.messageText = "Delete all recorded writing?"
             a.informativeText = "This removes the local history used for personalization. It can't be undone."
             a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
             if a.runModal() == .alertFirstButtonReturn { History.shared.deleteAll(); updateCount() }
-        }, action: #selector(Trampoline.fire(_:)))
-        del.bezelStyle = .rounded
+        }
+        del.action = #selector(Trampoline.fire(_:))
+        del.setAccessibilityLabel("Delete all recorded writing")
         let existingRow = NSStackView(views: [count, NSView(), del])
-        existingRow.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
         existingRow.orientation = .horizontal
+        existingRow.alignment = .centerY
+        existingRow.spacing = LT.Space.lg
+        existingRow.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
 
-        let reset = NSButton(title: "Reset to Default", target: action { _ in
-            Settings.instructions = ""; self.reload()
-        }, action: #selector(Trampoline.fire(_:)))
+        let reset = ltButton("Reset to Default")
         reset.controlSize = .small
+        reset.target = action { _ in
+            Settings.instructions = ""; self.reload()
+        }
+        reset.action = #selector(Trampoline.fire(_:))
+        reset.setAccessibilityLabel("Reset custom AI instructions to default")
 
         return [
             section("Typing History", [
@@ -871,40 +965,50 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func listRow(icon: NSImage?, _ title: String, _ subtitle: String?, _ controls: [NSView]) -> NSView {
         let img = NSImageView(image: icon ?? NSImage())
         img.imageScaling = .scaleProportionallyUpOrDown
+        img.translatesAutoresizingMaskIntoConstraints = false
         img.widthAnchor.constraint(equalToConstant: 22).isActive = true
         img.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        let t = NSTextField(labelWithString: title)
+        img.contentTintColor = LT.Palette.inkMuted
+        img.setAccessibilityElement(false)
+        let t = ltLabel(title, font: LT.Text.body)
         var texts: [NSView] = [t]
         if let subtitle {
-            let st = NSTextField(labelWithString: subtitle)
-            st.font = .systemFont(ofSize: 11); st.textColor = .secondaryLabelColor
+            let st = ltLabel(subtitle, font: LT.Text.caption, color: LT.Palette.inkMuted)
             st.lineBreakMode = .byTruncatingMiddle
             texts.append(st)
         }
-        let col = NSStackView(views: texts); col.orientation = .vertical; col.alignment = .leading; col.spacing = 1
+        let col = NSStackView(views: texts)
+        col.orientation = .vertical
+        col.alignment = .leading
+        col.spacing = LT.Space.xxs
         col.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let spacer = NSView(); spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         for c in controls { c.setContentHuggingPriority(.required, for: .horizontal) }
         let h = NSStackView(views: [img, col, spacer] + controls)
-        h.alignment = .centerY; h.spacing = 10
-        h.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        h.orientation = .horizontal
+        h.alignment = .centerY
+        h.spacing = LT.Space.lg
+        h.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
         return h
     }
 
-    private func onOffSwitch(_ on: Bool, _ set: @escaping (Bool) -> Void) -> NSSwitch {
+    private func onOffSwitch(_ on: Bool, label: String, _ set: @escaping (Bool) -> Void) -> NSSwitch {
         let sw = NSSwitch()
         sw.controlSize = .small
         sw.state = on ? .on : .off
         sw.target = action { s in set((s as? NSSwitch)?.state == .on) }
         sw.action = #selector(Trampoline.fire(_:))
+        sw.setAccessibilityLabel(label)
         return sw
     }
 
     /// "⋯" pull-down with named actions.
-    private func moreMenu(_ items: [(String, () -> Void)]) -> NSPopUpButton {
+    private func moreMenu(label: String, _ items: [(String, () -> Void)]) -> NSPopUpButton {
         let p = NSPopUpButton(frame: .zero, pullsDown: true)
         p.bezelStyle = .texturedRounded
         p.addItem(withTitle: "⋯")
+        p.setAccessibilityLabel(label)
         for (title, f) in items {
             let mi = NSMenuItem(title: title, action: #selector(Trampoline.fire(_:)), keyEquivalent: "")
             mi.target = action { _ in f() }
@@ -973,28 +1077,36 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                 }), at: 0)
             }
             return listRow(icon: app.info.icon, app.info.name, n > 0 ? "\(app.id) · \(n) texts recorded" : app.id, [
-                onOffSwitch(app.on) { on in var r = Settings.appRules; r[app.id] = on; Settings.appRules = r },
-                moreMenu(menu),
+                onOffSwitch(app.on, label: "Completions in \(app.info.name)") { on in var r = Settings.appRules; r[app.id] = on; Settings.appRules = r },
+                moreMenu(label: "More actions for \(app.info.name)", menu),
             ])
         }
         if appRows.isEmpty {
             appRows = [row("No apps yet", "Every app follows the default above. Add an app to give it its own setting, or use “Disable in …” in the menu-bar menu.", nil)]
         }
-        let addAppBtn = NSButton(title: "Add App…", target: action { _ in self.addApp() }, action: #selector(Trampoline.fire(_:)))
-        addAppBtn.bezelStyle = .rounded
+        let addAppBtn = ltButton("Add App…")
+        addAppBtn.target = action { _ in self.addApp() }
+        addAppBtn.action = #selector(Trampoline.fire(_:))
+        let addAppRow = NSStackView(views: [NSView(), addAppBtn])
+        addAppRow.orientation = .horizontal
+        addAppRow.edgeInsets = NSEdgeInsets(top: LT.Space.sm, left: 0, bottom: 0, right: 0)
 
         let sites = Settings.domainRules.sorted { $0.key < $1.key }
         var siteRows: [NSView] = sites.map { site in
             listRow(icon: NSImage(systemSymbolName: "globe", accessibilityDescription: nil), site.key, nil, [
-                onOffSwitch(site.value) { on in var r = Settings.domainRules; r[site.key] = on; Settings.domainRules = r },
-                moreMenu([("Remove from list", { var r = Settings.domainRules; r[site.key] = nil; Settings.domainRules = r; self.reload() })]),
+                onOffSwitch(site.value, label: "Completions on \(site.key)") { on in var r = Settings.domainRules; r[site.key] = on; Settings.domainRules = r },
+                moreMenu(label: "More actions for \(site.key)", [("Remove from list", { var r = Settings.domainRules; r[site.key] = nil; Settings.domainRules = r; self.reload() })]),
             ])
         }
         if siteRows.isEmpty {
             siteRows = [row("No websites yet", "A website rule applies in every browser and wins over the browser's own app setting.", nil)]
         }
-        let addSiteBtn = NSButton(title: "Add Website…", target: action { _ in self.addWebsite() }, action: #selector(Trampoline.fire(_:)))
-        addSiteBtn.bezelStyle = .rounded
+        let addSiteBtn = ltButton("Add Website…")
+        addSiteBtn.target = action { _ in self.addWebsite() }
+        addSiteBtn.action = #selector(Trampoline.fire(_:))
+        let addSiteRow = NSStackView(views: [NSView(), addSiteBtn])
+        addSiteRow.orientation = .horizontal
+        addSiteRow.edgeInsets = NSEdgeInsets(top: LT.Space.sm, left: 0, bottom: 0, right: 0)
 
         return [
             section(nil, [
@@ -1002,9 +1114,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                        get: { Settings.enabledByDefault }, set: { Settings.enabledByDefault = $0 }),
             ]),
             section("Apps", appRows),
-            NSStackView(views: [NSView(), addAppBtn]),
+            addAppRow,
             section("Websites", siteRows),
-            NSStackView(views: [NSView(), addSiteBtn]),
+            addSiteRow,
         ]
     }
 
@@ -1014,63 +1126,79 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     /// A big number with a caption under it.
     private func tile(_ value: String, _ caption: String) -> NSView {
-        let v = NSTextField(labelWithString: value)
-        let base = NSFont.systemFont(ofSize: 26, weight: .semibold)
-        v.font = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 26) } ?? base
-        let c = NSTextField(labelWithString: caption)
-        c.font = .systemFont(ofSize: 11); c.textColor = .secondaryLabelColor
-        let st = NSStackView(views: [v, c]); st.orientation = .vertical; st.alignment = .leading; st.spacing = 2
+        let v = ltLabel(value, font: LT.Text.numeric(26, weight: .semibold), color: LT.Palette.ink)
+        let c = ltLabel(caption, font: LT.Text.caption, color: LT.Palette.inkMuted)
+        let st = NSStackView(views: [v, c])
+        st.orientation = .vertical
+        st.alignment = .leading
+        st.spacing = LT.Space.xxs
         return st
+    }
+
+    private func statistic(_ value: Int) -> NSView {
+        let l = ltLabel("\(value)", font: LT.Text.numeric(13, weight: .medium), color: LT.Palette.ink, alignment: .right)
+        l.setContentHuggingPriority(.required, for: .horizontal)
+        return l
     }
 
     private func statistics() -> [NSView] {
         let today = Stats.shared.today
         let tiles = NSStackView(views: [tile("\(today.completions)", "Completions"), tile("\(today.words)", "Words"),
                                         tile("\(today.chars)", "Characters")])
+        tiles.orientation = .horizontal
+        tiles.alignment = .top
         tiles.distribution = .fillEqually
-        tiles.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        tiles.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
 
         let spans = [(7, "Last 7 Days"), (30, "Last 30 Days"), (90, "Last 90 Days"), (365, "Last 12 Months")]
         let chart = BarChartView()
         chart.grouping = statsGrouping
         chart.unit = statsMetric.title.lowercased()
         chart.data = Stats.shared.series(span: statsSpan, grouping: statsGrouping, metric: statsMetric)
+        chart.setAccessibilityLabel("\(statsMetric.title) chart, \(spans.first { $0.0 == statsSpan }?.1 ?? "")")
         let sum = Stats.shared.summary(span: statsSpan, metric: statsMetric)
-        func picker(_ items: [String], _ sel: Int, _ f: @escaping (Int) -> Void) -> NSPopUpButton {
+        func picker(_ items: [String], _ sel: Int, label: String, _ f: @escaping (Int) -> Void) -> NSPopUpButton {
             let p = self.styledPopup()
-            p.addItems(withTitles: items); p.selectItem(at: sel)
+            p.addItems(withTitles: items)
+            p.selectItem(at: sel)
+            p.setAccessibilityLabel(label)
             p.target = action { s in f((s as? NSPopUpButton)?.indexOfSelectedItem ?? 0); self.reload() }
             p.action = #selector(Trampoline.fire(_:))
             return p
         }
         let pickers = NSStackView(views: [
-            picker(spans.map(\.1), spans.firstIndex { $0.0 == statsSpan } ?? 1) { self.statsSpan = spans[$0].0 },
-            picker(Stats.Grouping.allCases.map(\.title), statsGrouping.rawValue) { self.statsGrouping = Stats.Grouping(rawValue: $0)! },
-            picker(Stats.Metric.allCases.map(\.title), statsMetric.rawValue) { self.statsMetric = Stats.Metric(rawValue: $0)! },
+            picker(spans.map(\.1), spans.firstIndex { $0.0 == statsSpan } ?? 1, label: "Time span") { self.statsSpan = spans[$0].0 },
+            picker(Stats.Grouping.allCases.map(\.title), statsGrouping.rawValue, label: "Group by") { self.statsGrouping = Stats.Grouping(rawValue: $0)! },
+            picker(Stats.Metric.allCases.map(\.title), statsMetric.rawValue, label: "Measure") { self.statsMetric = Stats.Metric(rawValue: $0)! },
         ])
-        pickers.spacing = 8
-        pickers.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 0, right: 14)
+        pickers.orientation = .horizontal
+        pickers.alignment = .centerY
+        pickers.spacing = LT.Space.md
+        pickers.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 0, right: 16)
         let chartBox = NSStackView(views: [chart])
-        chartBox.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
-        chart.widthAnchor.constraint(equalTo: chartBox.widthAnchor, constant: -28).isActive = true
+        chartBox.orientation = .horizontal
+        chartBox.edgeInsets = NSEdgeInsets(top: LT.Space.md, left: 16, bottom: LT.Space.md, right: 16)
+        chart.widthAnchor.constraint(equalTo: chartBox.widthAnchor, constant: -32).isActive = true
         let summary = NSStackView(views: [tile("\(sum.total)", "Total \(statsMetric.title.lowercased())"),
                                           tile("\(sum.perActiveDay)", "Daily average (active days)"),
                                           tile(Stats.timeSaved(words: sum.words), "Estimated time saved")])
+        summary.orientation = .horizontal
+        summary.alignment = .top
         summary.distribution = .fillEqually
-        summary.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 12, right: 14)
+        summary.edgeInsets = NSEdgeInsets(top: LT.Space.md, left: 16, bottom: 16, right: 16)
 
         let rate = Settings.shown > 0 ? String(format: "%.0f%%", Double(Settings.accepted) / Double(Settings.shown) * 100) : "–"
         return [
             section("Today", [tiles]),
             section("Completion Statistics", [pickers, chartBox, summary]),
             section("All Time (stored only on this Mac)", [
-                row("Suggestions shown", nil, NSTextField(labelWithString: "\(Settings.shown)")),
-                row("Suggestions accepted", nil, NSTextField(labelWithString: "\(Settings.accepted)")),
-                row("Acceptance rate", nil, NSTextField(labelWithString: rate)),
+                row("Suggestions shown", nil, statistic(Settings.shown)),
+                row("Suggestions accepted", nil, statistic(Settings.accepted)),
+                row("Acceptance rate", nil, ltLabel(rate, font: LT.Text.numeric(13, weight: .medium), color: LT.Palette.ink, alignment: .right)),
                 row("Words inserted", Settings.wordsAccepted > 0 ? Stats.timeSaved(words: Settings.wordsAccepted) + " of typing saved" : nil,
-                    NSTextField(labelWithString: "\(Settings.wordsAccepted)")),
-                row("Typo fixes applied", nil, NSTextField(labelWithString: "\(Settings.fixesApplied)")),
-                row("Emoji inserted", nil, NSTextField(labelWithString: "\(Settings.emojiInserted)")),
+                    statistic(Settings.wordsAccepted)),
+                row("Typo fixes applied", nil, statistic(Settings.fixesApplied)),
+                row("Emoji inserted", nil, statistic(Settings.emojiInserted)),
                 button("Reset statistics", "Clears all numbers on this page, including the daily history.", "Reset…") {
                     let a = NSAlert()
                     a.messageText = "Reset all statistics?"

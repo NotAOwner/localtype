@@ -62,16 +62,26 @@ final class ShortcutRecorder: NSButton {
     convenience init() {
         self.init(title: "", target: nil, action: nil)
         bezelStyle = .rounded
+        font = LT.Text.mono(12, weight: .medium)
         target = self; action = #selector(toggle)
-        widthAnchor.constraint(equalToConstant: 150).isActive = true
+        widthAnchor.constraint(equalToConstant: 168).isActive = true
+        setAccessibilityLabel("Shortcut")
+        refresh()
     }
 
-    private func refresh() { title = value?.display ?? "Record Shortcut" }
+    private func refresh() {
+        let recording = monitor != nil
+        title = recording ? "Press keys…" : (value?.display ?? "Record Shortcut")
+        font = recording ? LT.Text.bodyEmphasis : LT.Text.mono(12, weight: .medium)
+        contentTintColor = recording ? LT.Palette.accentText : LT.Palette.ink
+        setAccessibilityValue(recording ? "Recording" : (value?.display ?? "Not set"))
+        setAccessibilityHelp("Click, then press the new keys. Escape cancels; Delete clears.")
+    }
 
     @objc private func toggle() {
         if monitor != nil { stop(); return }
-        title = "Press keys…"
         ShortcutRecorder.isRecording = true
+        refresh()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self else { return e }
             if e.keyCode == 53 { self.stop(); return nil }                    // Esc: cancel

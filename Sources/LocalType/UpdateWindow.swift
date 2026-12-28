@@ -11,10 +11,13 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
     private let subheading = NSTextField(wrappingLabelWithString: "")
     private let notes = NSTextView()
     private let bar = NSProgressIndicator()
-    private let status = NSTextField(labelWithString: "")
-    private let install = NSButton(title: "Install and Relaunch", target: nil, action: nil)
-    private let later = NSButton(title: "Later", target: nil, action: nil)
-    private let github = NSButton(title: "View on GitHub", target: nil, action: nil)
+    private let progressRow = NSStackView()
+    private let progressLabel = NSTextField(labelWithString: "")
+    private let statusSlot = NSView()
+    private let status = InlineNotice()
+    private let install = ltButton("Install and Relaunch", primary: true)
+    private let later = ltButton("Later")
+    private let github = ltButton("View on GitHub")
 
     func show(_ release: Updates.Release) {
         if window == nil { build() }
@@ -25,7 +28,7 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
     }
 
     private func build() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 470),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 590),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.title = "Software Update"
         w.titleVisibility = .hidden
@@ -33,69 +36,120 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
         w.isMovableByWindowBackground = true
         w.isReleasedWhenClosed = false
         w.delegate = self
+        LT.styleWindow(w)
 
-        let icon = NSImageView(image: NSApp.applicationIconImage ?? NSImage())
-        icon.widthAnchor.constraint(equalToConstant: 64).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 64).isActive = true
-        heading.font = .systemFont(ofSize: 17, weight: .bold)
-        subheading.font = .systemFont(ofSize: 12)
-        subheading.textColor = .secondaryLabelColor
+        let icon = ltAppIconView(size: 56)
+        heading.font = LT.Text.title
+        heading.textColor = LT.Palette.ink
+        heading.lineBreakMode = .byTruncatingTail
+        subheading.font = LT.Text.callout
+        subheading.textColor = LT.Palette.inkMuted
+        subheading.maximumNumberOfLines = 0
+        subheading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let titles = NSStackView(views: [heading, subheading])
-        titles.orientation = .vertical; titles.alignment = .leading; titles.spacing = 3
-        let header = NSStackView(views: [icon, titles]); header.alignment = .centerY; header.spacing = 14
+        titles.orientation = .vertical
+        titles.alignment = .leading
+        titles.spacing = LT.Space.xs
+        let header = NSStackView(views: [icon, titles])
+        header.orientation = .horizontal
+        header.alignment = .top
+        header.spacing = LT.Space.lg
+        header.setAccessibilityLabel("Software update")
 
         notes.isEditable = false
+        notes.isSelectable = true
         notes.drawsBackground = false
-        notes.textContainerInset = NSSize(width: 10, height: 10)
+        notes.textContainerInset = NSSize(width: 14, height: 14)
+        notes.textContainer?.lineFragmentPadding = 0
         notes.isVerticallyResizable = true
         notes.autoresizingMask = [.width]
         notes.textContainer?.widthTracksTextView = true
+        notes.setAccessibilityLabel("Release notes")
         let sv = NSScrollView()
         sv.documentView = notes
         sv.hasVerticalScroller = true
+        sv.autohidesScrollers = true
         sv.drawsBackground = false
         sv.borderType = .noBorder
-        sv.heightAnchor.constraint(equalToConstant: 230).isActive = true
-        let card = CardView()
         sv.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(sv)
+        let notesCard = CardView()
+        notesCard.setContentHuggingPriority(.defaultLow, for: .vertical)
+        notesCard.addSubview(sv)
         NSLayoutConstraint.activate([
-            sv.topAnchor.constraint(equalTo: card.topAnchor, constant: 2), sv.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -2),
-            sv.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 2), sv.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -2),
+            sv.topAnchor.constraint(equalTo: notesCard.topAnchor),
+            sv.bottomAnchor.constraint(equalTo: notesCard.bottomAnchor),
+            sv.leadingAnchor.constraint(equalTo: notesCard.leadingAnchor),
+            sv.trailingAnchor.constraint(equalTo: notesCard.trailingAnchor),
+            notesCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 210),
         ])
 
         bar.style = .bar
-        bar.minValue = 0; bar.maxValue = 1
+        bar.isIndeterminate = true
+        bar.controlSize = .small
         bar.isHidden = true
-        status.font = .systemFont(ofSize: 11)
-        status.textColor = .secondaryLabelColor
-        status.lineBreakMode = .byTruncatingTail
+        progressLabel.font = LT.Text.numeric(12, weight: .medium)
+        progressLabel.textColor = LT.Palette.inkMuted
+        progressLabel.alignment = .right
+        progressLabel.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        progressLabel.setAccessibilityLabel("Update progress")
+        progressRow.orientation = .horizontal
+        progressRow.alignment = .centerY
+        progressRow.spacing = LT.Space.md
+        progressRow.addArrangedSubview(bar)
+        progressRow.addArrangedSubview(progressLabel)
+        bar.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        progressRow.heightAnchor.constraint(equalToConstant: 20).isActive = true
+
+        statusSlot.translatesAutoresizingMaskIntoConstraints = false
+        statusSlot.setContentHuggingPriority(.required, for: .vertical)
+        statusSlot.heightAnchor.constraint(greaterThanOrEqualToConstant: 38).isActive = true
+        status.translatesAutoresizingMaskIntoConstraints = false
+        status.isHidden = true
+        statusSlot.addSubview(status)
+        NSLayoutConstraint.activate([
+            status.topAnchor.constraint(equalTo: statusSlot.topAnchor),
+            status.bottomAnchor.constraint(equalTo: statusSlot.bottomAnchor),
+            status.leadingAnchor.constraint(equalTo: statusSlot.leadingAnchor),
+            status.trailingAnchor.constraint(equalTo: statusSlot.trailingAnchor),
+        ])
 
         install.target = self; install.action = #selector(installNow)
-        install.keyEquivalent = "\r"
         later.target = self; later.action = #selector(close)
         later.keyEquivalent = "\u{1b}"
         github.target = self; github.action = #selector(openGitHub)
-        for b in [install, later, github] { b.bezelStyle = .push }
+        install.setAccessibilityLabel("Install and Relaunch")
+        later.setAccessibilityLabel("Later")
+        github.setAccessibilityLabel("View this release on GitHub")
         let buttons = NSStackView(views: [github, NSView(), later, install])
-        buttons.spacing = 8
+        buttons.orientation = .horizontal
+        buttons.alignment = .centerY
+        buttons.spacing = LT.Space.md
 
-        let views: [NSView] = [header, card, bar, status, buttons]
+        let views: [NSView] = [header, notesCard, progressRow, statusSlot, buttons]
         let stack = NSStackView(views: views)
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
-        stack.setCustomSpacing(18, after: header)
-        stack.edgeInsets = NSEdgeInsets(top: 38, left: 24, bottom: 20, right: 24)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = LT.Space.lg
+        stack.setCustomSpacing(LT.Space.xxl, after: header)
+        stack.setCustomSpacing(LT.Space.md, after: notesCard)
+        stack.setCustomSpacing(LT.Space.md, after: statusSlot)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true }
-        let cv = NSView()
-        cv.addSubview(stack)
+        for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        let content = NSView()
+        content.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: cv.topAnchor), stack.bottomAnchor.constraint(equalTo: cv.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: cv.leadingAnchor), stack.trailingAnchor.constraint(equalTo: cv.trailingAnchor),
-            cv.widthAnchor.constraint(equalToConstant: 560),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 36),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 28),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24),
         ])
-        w.contentView = cv
+        w.contentView = content
         window = w
+    }
+
+    private func setNotice(_ text: String, kind: StatusKind) {
+        status.set(text, kind: kind)
+        status.isHidden = text.isEmpty
     }
 
     private func fill() {
@@ -117,16 +171,40 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
             ?? NSAttributedString(string: text)
         let styled = NSMutableAttributedString(attributedString: md)
         let all = NSRange(location: 0, length: styled.length)
-        styled.addAttribute(.foregroundColor, value: NSColor.labelColor, range: all)
-        styled.enumerateAttribute(.font, in: all) { value, range, _ in
-            let bold = (value as? NSFont)?.fontDescriptor.symbolicTraits.contains(.bold) == true
-            styled.addAttribute(.font, value: NSFont.systemFont(ofSize: 12, weight: bold ? .semibold : .regular), range: range)
+        if styled.length == 0 || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let empty = NSMutableParagraphStyle()
+            empty.lineSpacing = 3
+            notes.textStorage?.setAttributedString(NSAttributedString(string: "No release notes were provided for this release.", attributes: [
+                .font: LT.Text.callout, .foregroundColor: LT.Palette.inkMuted, .paragraphStyle: empty,
+            ]))
+        } else {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 4
+            paragraph.paragraphSpacing = 6
+            styled.addAttribute(.paragraphStyle, value: paragraph, range: all)
+            styled.addAttribute(.foregroundColor, value: LT.Palette.ink, range: all)
+            styled.enumerateAttribute(.font, in: all) { value, range, _ in
+                let bold = (value as? NSFont)?.fontDescriptor.symbolicTraits.contains(.bold) == true
+                styled.addAttribute(.font, value: NSFont.systemFont(ofSize: 12, weight: bold ? .semibold : .regular), range: range)
+            }
+            styled.enumerateAttribute(.link, in: all) { value, range, _ in
+                if value != nil { styled.addAttribute(.foregroundColor, value: LT.Palette.accentText, range: range) }
+            }
+            notes.textStorage?.setAttributedString(styled)
         }
-        notes.textStorage?.setAttributedString(styled)
+        notes.scrollToBeginningOfDocument(nil)
+        bar.stopAnimation(nil)
         bar.isHidden = true
-        status.stringValue = r.zip == nil ? "This release has no download attached; use View on GitHub." : ""
+        bar.isIndeterminate = true
+        progressLabel.stringValue = ""
+        if r.zip == nil {
+            setNotice("This release has no download attached. Use View on GitHub to get it.", kind: .warning)
+        } else {
+            setNotice("", kind: .neutral)
+        }
         install.isEnabled = r.zip != nil
         later.isEnabled = true
+        github.isEnabled = true
     }
 
     @objc private func installNow() {
@@ -136,27 +214,42 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
         bar.isHidden = false
         bar.isIndeterminate = true
         bar.startAnimation(nil)
+        progressLabel.stringValue = ""
         let u = Updater()
         updater = u
         u.install(r) { [weak self] step in
             guard let self else { return }
             switch step {
             case .downloading(let f):
-                if let f { self.bar.isIndeterminate = false; self.bar.doubleValue = f
-                    self.status.stringValue = "Downloading… \(Int(f * 100))%" }
-                else { self.status.stringValue = "Downloading…" }
+                if let f {
+                    self.bar.stopAnimation(nil)
+                    self.bar.isIndeterminate = false
+                    self.bar.doubleValue = f
+                    self.progressLabel.stringValue = "\(Int((f * 100).rounded()))%"
+                    self.setNotice("Downloading update…", kind: .working)
+                } else {
+                    self.bar.isIndeterminate = true
+                    self.bar.startAnimation(nil)
+                    self.progressLabel.stringValue = ""
+                    self.setNotice("Downloading update…", kind: .working)
+                }
             case .verifying:
-                self.bar.isIndeterminate = true; self.bar.startAnimation(nil)
-                self.status.stringValue = "Verifying the download…"
+                self.bar.isIndeterminate = true
+                self.bar.startAnimation(nil)
+                self.progressLabel.stringValue = ""
+                self.setNotice("Verifying the download…", kind: .working)
             case .installing:
-                self.status.stringValue = "Installing…"
+                self.setNotice("Installing update…", kind: .working)
+                self.progressLabel.stringValue = ""
             case .relaunching:
-                self.status.stringValue = "Relaunching…"
+                self.setNotice("Relaunching LocalType…", kind: .working)
+                self.progressLabel.stringValue = ""
             case .failed(let why):
                 self.updater = nil
+                self.bar.stopAnimation(nil)
                 self.bar.isHidden = true
-                self.status.stringValue = why
-                self.status.textColor = .systemOrange
+                self.progressLabel.stringValue = ""
+                self.setNotice("Update failed: \(why)", kind: .error)
                 self.install.isEnabled = true
                 self.later.isEnabled = true
             }
