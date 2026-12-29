@@ -457,11 +457,11 @@ final class EmptyStateView: NSView {
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = LT.Space.md
-        stack.setCustomSpacing(LT.Space.sm, after: titleLabel)
         stack.addArrangedSubview(badge)
         stack.addArrangedSubview(titleLabel)
         stack.addArrangedSubview(messageLabel)
         stack.addArrangedSubview(actionButton)
+        stack.setCustomSpacing(LT.Space.sm, after: titleLabel)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
