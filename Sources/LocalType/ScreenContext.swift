@@ -43,8 +43,15 @@ final class ScreenContext {
     /// The last finished capture, usable or not: one that didn't cover the caret (a sheet, a floating panel) isn't
     /// waited for again until something changes.
     private var attempt: (pid: pid_t, title: String?, changes: Int, date: Date, caret: CGPoint?)?
+    /// Tracks failed proactive refreshes so repeated keystrokes back off instead of spamming captures.
+    private var lastRefreshFailure: (pid: pid_t, title: String?, changes: Int, date: Date)?
+    /// Internal test hook called on main after each capture finishes updating cache state.
+    var onCaptureFinished: (() -> Void)?
     /// A new message may arrive without a click or a change of window.
     private static let maxAge: TimeInterval = 4
+    /// Refresh proactively in the background once a still-fresh capture reaches this age so active typing never stalls.
+    private static let refreshAge: TimeInterval = 2.8
+    private static let refreshBackoff: TimeInterval = 1.5
     private static let maxPixelWidth: CGFloat = 2400
 
     /// Limit expensive permission checks while still noticing a change during the session.
@@ -69,6 +76,8 @@ final class ScreenContext {
         dispatchPrecondition(condition: .onQueue(.main))
         changes += 1
         cache = nil
+        lastRefreshFailure = nil
+        Self.clearMessageCache()
     }
 
     /// Center of the window in the cache (for the self-test, which has no caret).
@@ -86,7 +95,19 @@ final class ScreenContext {
     func prepare(pid: pid_t, caret: CGPoint?, title: String?, timeout: TimeInterval, _ done: @escaping () -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard hasPermission() else { screenMayHaveChanged(); return done() }
-        if let caret, usable(pid: pid, caret: caret, title: title) != nil { return done() }
+        if let caret, let current = usable(pid: pid, caret: caret, title: title) {
+            let currentTime = now()
+            if currentTime.timeIntervalSince(current.date) >= Self.refreshAge {
+                let backedOff = lastRefreshFailure.map { f in
+                    f.pid == pid && f.title == title && f.changes == changes
+                        && (0..<Self.refreshBackoff).contains(currentTime.timeIntervalSince(f.date))
+                } ?? false
+                if !backedOff {
+                    capture(pid: pid, caret: caret, title: title)
+                }
+            }
+            return done()
+        }
         if !inFlight, let a = attempt, a.pid == pid, a.title == title, a.changes == changes,
            a.caret == caret, (0..<Self.maxAge).contains(now().timeIntervalSince(a.date)) { return done() }
         let stamp = changes
@@ -116,12 +137,22 @@ final class ScreenContext {
             await MainActor.run {
                 self.inFlight = false
                 self.attempt = (pid, title, stamp, start, caret)
-                if let result, stamp == self.changes, self.hasPermission() {
-                    self.cache = Capture(pid: pid, frame: result.frame, title: title, date: start, lines: result.lines, changes: stamp)
+                if !self.hasPermission() {
+                    self.cache = nil
+                    self.lastRefreshFailure = nil
+                    Self.clearMessageCache()
+                } else if let result {
+                    self.lastRefreshFailure = nil
+                    if stamp == self.changes {
+                        self.cache = Capture(pid: pid, frame: result.frame, title: title, date: start, lines: result.lines, changes: stamp)
+                    }
+                } else if stamp == self.changes {
+                    self.lastRefreshFailure = (pid, title, stamp, self.now())
                 }
                 let w = self.waiting
                 self.waiting = []
                 w.forEach { $0() }
+                self.onCaptureFinished?()
             }
         }
     }
@@ -214,8 +245,44 @@ final class ScreenContext {
         #"(read|seen|delivered|visto|leído|today|yesterday|hoy|ayer) (at |a las )?\d"#,
     ].joined(separator: "|") + ")"
 
+    private static let messageCacheLock = NSLock()
+    private static var messageCache: (screen: String, lines: [String])?
+    private static var messageCacheGeneration: UInt64 = 0
+
+    static func clearMessageCache() {
+        messageCacheLock.lock()
+        messageCacheGeneration &+= 1
+        messageCache = nil
+        messageCacheLock.unlock()
+    }
+
+    static var currentMessageCacheGeneration: UInt64 {
+        messageCacheLock.lock()
+        defer { messageCacheLock.unlock() }
+        return messageCacheGeneration
+    }
+
+    static var hasCachedMessageLines: Bool {
+        messageCacheLock.lock()
+        defer { messageCacheLock.unlock() }
+        return messageCache != nil
+    }
+
     /// Keep the latest occurrence of a message when a chat preview duplicates the conversation.
-    private static func messageLines(_ screen: String) -> [String] {
+    /// When `expectedGeneration` is supplied, rejects invalidated screen text before parsing or caching.
+    private static func messageLines(_ screen: String, expectedGeneration: UInt64? = nil) -> [String] {
+        messageCacheLock.lock()
+        if let expectedGeneration, messageCacheGeneration != expectedGeneration {
+            messageCacheLock.unlock()
+            return []
+        }
+        if let cached = messageCache, cached.screen == screen {
+            let lines = cached.lines
+            messageCacheLock.unlock()
+            return lines
+        }
+        let gen = expectedGeneration ?? messageCacheGeneration
+        messageCacheLock.unlock()
         var seen = Set<String>(), lines: [String] = []
         for raw in screen.split(whereSeparator: \.isNewline).reversed() {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -232,7 +299,13 @@ final class ScreenContext {
             lines.append(line)
             if lines.count == 6 { break }
         }
-        return lines.reversed()
+        let result = Array(lines.reversed())
+        messageCacheLock.lock()
+        if messageCacheGeneration == gen {
+            messageCache = (screen, result)
+        }
+        messageCacheLock.unlock()
+        return result
     }
 
     static func latestMessage(in screen: String) -> String? {
@@ -249,8 +322,8 @@ final class ScreenContext {
     }
 
     /// Filter once so the most recent sentence and the rest of the background always refer to the same lines.
-    static func background(_ screen: String, for prefix: String) -> (text: String, latest: String)? {
-        let messages = messageLines(screen)
+    static func background(_ screen: String, for prefix: String, expectedGeneration: UInt64? = nil) -> (text: String, latest: String)? {
+        let messages = messageLines(screen, expectedGeneration: expectedGeneration)
         guard !messages.isEmpty else { return nil }
         let lines = relevantLines(messages, for: prefix)
         guard let last = lines.last else { return nil }

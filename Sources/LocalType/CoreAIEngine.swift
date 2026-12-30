@@ -660,17 +660,11 @@ final class CoreAIEngine {
 
         private final class Stream {
             private let runtime: Runtime
-            private let condition = NSCondition()
-            private let parseJSON: Bool
-            private var preview: ((String) -> Void)?
-            private var text = ""
-            private var final = false
-            private var error: Failure?
+            private let buffer: StreamBuffer
 
             init(runtime: Runtime, preview: ((String) -> Void)?, parseJSON: Bool = true) {
                 self.runtime = runtime
-                self.preview = preview
-                self.parseJSON = parseJSON
+                self.buffer = StreamBuffer(preview: preview, parseJSON: parseJSON)
             }
 
             func receive(_ chunk: Handle) {
@@ -680,42 +674,82 @@ final class CoreAIEngine {
                 _ = runtime.chunkError(chunk, &chunkError)
                 _ = runtime.chunkText(chunk, &chunkText)
                 _ = runtime.chunkFinal(chunk, &last)
-
-                condition.lock()
-                defer { condition.unlock() }
-                if let chunkError { error = Failure(String(cString: chunkError)) }
-                if let chunkText {
-                    let raw = String(cString: chunkText)
-                    if parseJSON {
-                        let data = Data(raw.utf8)
-                        let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                        let parts = message?["content"] as? [[String: Any]]
-                        text += parts?.filter { ($0["type"] as? String) == "text" }
-                            .compactMap { $0["text"] as? String }.joined() ?? ""
-                    } else {
-                        text += raw
-                    }
-                }
-                if last || error != nil { final = true }
-                condition.signal()
+                buffer.append(text: chunkText.map { String(cString: $0) },
+                              error: chunkError.map { String(cString: $0) },
+                              isFinal: last)
             }
 
             func wait() throws -> String {
-                condition.lock()
-                defer { condition.unlock() }
-                while !final {
-                    if let preview, let boundary = text.drop(while: \.isWhitespace).firstIndex(where: \.isWhitespace) {
-                        let word = String(text[..<boundary])
-                        self.preview = nil
-                        condition.unlock()
-                        preview(word)
-                        condition.lock()
-                    }
-                    if !final { condition.wait() }
-                }
-                if let error { throw error }
-                return text
+                try buffer.wait()
             }
+        }
+    }
+
+    /// Thread-safe stream accumulator used by the LiteRT-LM runtime; exposed internally for unit testing.
+    final class StreamBuffer {
+        private let condition = NSCondition()
+        private let parseJSON: Bool
+        private var preview: ((String) -> Void)?
+        private var text = ""
+        private var final = false
+        private var error: Failure?
+
+        init(preview: ((String) -> Void)?, parseJSON: Bool = true) {
+            self.preview = preview
+            self.parseJSON = parseJSON
+        }
+
+        func append(text raw: String?, error errorMessage: String? = nil, isFinal: Bool = false) {
+            condition.lock()
+            defer { condition.unlock() }
+            if let errorMessage { error = Failure(errorMessage) }
+            if let raw {
+                if parseJSON {
+                    let data = Data(raw.utf8)
+                    let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    let parts = message?["content"] as? [[String: Any]]
+                    text += parts?.filter { ($0["type"] as? String) == "text" }
+                        .compactMap { $0["text"] as? String }.joined() ?? ""
+                } else {
+                    text += raw
+                }
+            }
+            if isFinal || error != nil { final = true }
+            condition.signal()
+        }
+
+        func wait() throws -> String {
+            condition.lock()
+            defer { condition.unlock() }
+            var emittedLength = 0
+            while !final {
+                if let preview {
+                    let trimmedLead = text.drop(while: \.isWhitespace)
+                    if let nl = trimmedLead.firstIndex(where: \.isNewline) {
+                        let line = String(text[..<nl])
+                        self.preview = nil
+                        if line.count > emittedLength {
+                            emittedLength = line.count
+                            condition.unlock()
+                            preview(line)
+                            condition.lock()
+                            continue
+                        }
+                    } else if let lastSpace = trimmedLead.lastIndex(where: \.isWhitespace) {
+                        let completed = String(text[..<lastSpace])
+                        if completed.count > emittedLength {
+                            emittedLength = completed.count
+                            condition.unlock()
+                            preview(completed)
+                            condition.lock()
+                            continue
+                        }
+                    }
+                }
+                if !final { condition.wait() }
+            }
+            if let error { throw error }
+            return text
         }
     }
 

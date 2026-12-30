@@ -234,4 +234,220 @@ final class ScreenContextTests: XCTestCase {
         XCTAssertEqual(background?.text, "I checked the budget.\nThe new budget is ready.")
         XCTAssertEqual(background?.latest, "The new budget is ready.")
     }
+
+    private actor AsyncGate {
+        private var opened = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func wait() async {
+            if opened { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        func open() {
+            opened = true
+            let pending = waiters
+            waiters.removeAll()
+            pending.forEach { $0.resume() }
+        }
+    }
+
+    @MainActor
+    func testProactiveBackgroundRefreshAvoidsStallingActiveTyping() async {
+        let frame = CGRect(x: 0, y: 0, width: 900, height: 500)
+        let caret = CGPoint(x: 295, y: 470)
+        let t0 = Date()
+        var current = t0
+        var reads = 0
+        let screen = ScreenContext(readWindow: { _, _, _ in
+            await MainActor.run {
+                reads += 1
+                let label = reads == 1 ? "Initial message" : "Updated message"
+                return (frame, [.init(text: label, rect: CGRect(x: 260, y: 80, width: 150, height: 14))])
+            }
+        }, hasPermission: { true }, now: { current })
+
+        await withCheckedContinuation { continuation in
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) { continuation.resume() }
+        }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(screen.text(pid: 7, caret: caret, title: "Slack", field: nil, excluding: ""), "Initial message")
+
+        // At t = 3.2 s (still < 4 s maxAge, >= 2.8 s refreshAge): prepare returns immediately AND starts a background refresh.
+        current = t0.addingTimeInterval(3.2)
+        var immediate = false
+        await withCheckedContinuation { refreshDone in
+            screen.onCaptureFinished = {
+                screen.onCaptureFinished = nil
+                refreshDone.resume()
+            }
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) { immediate = true }
+            XCTAssertTrue(immediate)
+        }
+        XCTAssertEqual(reads, 2)
+        // Even at t = 5.5 s (past original t0 + 4 s), the refreshed capture stays fresh with zero stall.
+        current = t0.addingTimeInterval(5.5)
+        XCTAssertEqual(screen.text(pid: 7, caret: caret, title: "Slack", field: nil, excluding: ""), "Updated message")
+    }
+
+    @MainActor
+    func testRevokingPermissionDuringProactiveRefreshClearsBothCaches() async {
+        defer { ScreenContext.clearMessageCache() }
+        let frame = CGRect(x: 0, y: 0, width: 900, height: 500)
+        let caret = CGPoint(x: 295, y: 470)
+        let t0 = Date()
+        var current = t0
+        var permitted = true
+        var reads = 0
+        let refreshStarted = AsyncGate()
+        let allowRefreshFinish = AsyncGate()
+
+        let screen = ScreenContext(readWindow: { _, _, _ in
+            let count = await MainActor.run { () -> Int in
+                reads += 1
+                return reads
+            }
+            if count == 2 {
+                await refreshStarted.open()
+                await allowRefreshFinish.wait()
+            }
+            let text = count == 1 ? "Confidential message here." : "Newer confidential message."
+            return (frame, [.init(text: text, rect: CGRect(x: 260, y: 80, width: 220, height: 14))])
+        }, hasPermission: { permitted }, now: { current })
+
+        await withCheckedContinuation { done in
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) { done.resume() }
+        }
+        XCTAssertEqual(ScreenContext.latestMessage(in: "Confidential message here."), "Confidential message here.")
+        XCTAssertTrue(ScreenContext.hasCachedMessageLines)
+        XCTAssertNotNil(screen.lastFrameCenter)
+
+        current = t0.addingTimeInterval(3.2)
+        await withCheckedContinuation { finished in
+            screen.onCaptureFinished = {
+                screen.onCaptureFinished = nil
+                finished.resume()
+            }
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) {}
+            Task { @MainActor in
+                await refreshStarted.wait()
+                permitted = false
+                await allowRefreshFinish.open()
+            }
+        }
+        XCTAssertNil(screen.lastFrameCenter)
+        XCTAssertFalse(ScreenContext.hasCachedMessageLines)
+        permitted = true
+        XCTAssertNil(screen.text(pid: 7, caret: caret, title: "Slack", field: nil, excluding: ""))
+    }
+
+    @MainActor
+    func testScreenMayHaveChangedDuringRefreshPreventsStaleWriteAndClearsMessageCache() async {
+        defer { ScreenContext.clearMessageCache() }
+        let frame = CGRect(x: 0, y: 0, width: 900, height: 500)
+        let caret = CGPoint(x: 295, y: 470)
+        let t0 = Date()
+        var current = t0
+        var reads = 0
+        let refreshStarted = AsyncGate()
+        let allowRefreshFinish = AsyncGate()
+
+        let screen = ScreenContext(readWindow: { _, _, _ in
+            let count = await MainActor.run { () -> Int in
+                reads += 1
+                return reads
+            }
+            if count == 2 {
+                await refreshStarted.open()
+                await allowRefreshFinish.wait()
+            }
+            let text = count == 1 ? "Initial chat message." : "Stale chat message."
+            return (frame, [.init(text: text, rect: CGRect(x: 260, y: 80, width: 220, height: 14))])
+        }, hasPermission: { true }, now: { current })
+
+        await withCheckedContinuation { done in
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) { done.resume() }
+        }
+        XCTAssertEqual(ScreenContext.latestMessage(in: "Initial chat message."), "Initial chat message.")
+        XCTAssertTrue(ScreenContext.hasCachedMessageLines)
+
+        current = t0.addingTimeInterval(3.2)
+        await withCheckedContinuation { finished in
+            screen.onCaptureFinished = {
+                screen.onCaptureFinished = nil
+                finished.resume()
+            }
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) {}
+            Task { @MainActor in
+                await refreshStarted.wait()
+                screen.screenMayHaveChanged()
+                XCTAssertFalse(ScreenContext.hasCachedMessageLines)
+                XCTAssertNil(screen.lastFrameCenter)
+                await allowRefreshFinish.open()
+            }
+        }
+        XCTAssertNil(screen.lastFrameCenter)
+        XCTAssertFalse(ScreenContext.hasCachedMessageLines)
+        XCTAssertNil(screen.text(pid: 7, caret: caret, title: "Slack", field: nil, excluding: ""))
+    }
+
+    @MainActor
+    func testFailedProactiveRefreshBacksOffInsteadOfSpammingCaptures() async {
+        let frame = CGRect(x: 0, y: 0, width: 900, height: 500)
+        let caret = CGPoint(x: 295, y: 470)
+        let t0 = Date()
+        var current = t0
+        var reads = 0
+        let screen = ScreenContext(readWindow: { _, _, _ in
+            await MainActor.run {
+                reads += 1
+                if reads == 1 {
+                    return (frame, [.init(text: "Initial message", rect: CGRect(x: 260, y: 80, width: 150, height: 14))])
+                }
+                return nil
+            }
+        }, hasPermission: { true }, now: { current })
+
+        await withCheckedContinuation { done in
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) { done.resume() }
+        }
+        XCTAssertEqual(reads, 1)
+
+        // First proactive refresh at t = 3.0 s fails (returns nil).
+        current = t0.addingTimeInterval(3.0)
+        await withCheckedContinuation { finished in
+            screen.onCaptureFinished = {
+                screen.onCaptureFinished = nil
+                finished.resume()
+            }
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) {}
+        }
+        XCTAssertEqual(reads, 2)
+
+        // Repeated typing within 1.5 s backoff must NOT spawn more background captures.
+        for offset in [3.2, 3.5, 3.8] {
+            current = t0.addingTimeInterval(offset)
+            var immediate = false
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) { immediate = true }
+            XCTAssertTrue(immediate)
+        }
+        await Task.yield()
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(screen.text(pid: 7, caret: caret, title: "Slack", field: nil, excluding: ""), "Initial message")
+
+        // A screen change clears backoff so a fresh capture runs when requested.
+        screen.screenMayHaveChanged()
+        await withCheckedContinuation { done in
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) { done.resume() }
+        }
+        XCTAssertEqual(reads, 3)
+
+        // Delayed background processing after invalidation must reject stale screen text and keep messageCache empty.
+        ScreenContext.clearMessageCache()
+        let oldGen = ScreenContext.currentMessageCacheGeneration
+        ScreenContext.clearMessageCache()
+        let stale = ScreenContext.background("Can you review the private budget tomorrow?", for: "Sure, ", expectedGeneration: oldGen)
+        XCTAssertNil(stale)
+        XCTAssertFalse(ScreenContext.hasCachedMessageLines)
+    }
 }

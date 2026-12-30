@@ -60,21 +60,28 @@ enum Emoji {
         return out
     }()
 
-    /// Common shortcodes (English, Spanish, and work/dev terms) whose Unicode names differ from what people type.
+    /// Common shortcodes (EN, ES, FR, DE, IT, PT, and work/dev terms) whose Unicode names differ from what people type.
     private static let aliases: [String: String] = [
         "smile": "😄", "joy": "😂", "lol": "😂", "laughing": "😆", "heart": "❤️", "love": "😍", "thumbsup": "👍", "+1": "👍",
-        "thumbsdown": "👎", "-1": "👎", "ok": "👌", "tada": "🎉", "party": "🥳", "fire": "🔥", "rocket": "🚀", "eyes": "👀",
+        "thumbs_up": "👍", "thumbsdown": "👎", "thumbs_down": "👎", "-1": "👎", "ok": "👌", "ok_hand": "👌", "tada": "🎉",
+        "party": "🥳", "party_popper": "🎉", "fire": "🔥", "rocket": "🚀", "eyes": "👀",
         "wave": "👋", "pray": "🙏", "clap": "👏", "100": "💯", "sob": "😭", "cry": "😢", "thinking": "🤔", "shrug": "🤷",
-        "wink": "😉", "check": "✅", "x": "❌", "warning": "⚠️", "star": "⭐", "sparkles": "✨", "muscle": "💪",
+        "wink": "😉", "check": "✅", "white_check_mark": "✅", "done": "✅", "x": "❌", "cross_mark": "❌",
+        "warning": "⚠️", "star": "⭐", "sparkles": "✨", "sparkle": "✨", "muscle": "💪",
         "sunglasses": "😎", "cool": "😎", "angry": "😠", "skull": "💀", "facepalm": "🤦", "kiss": "😘", "hug": "🤗",
         "coffee": "☕", "beer": "🍺", "sad": "😞", "happy": "😊", "blush": "😊", "grin": "😁", "sweat_smile": "😅",
         "upside_down": "🙃", "rofl": "🤣", "heart_eyes": "😍", "zzz": "💤", "poop": "💩", "money": "💰", "bug": "🐛", "red_heart": "❤️",
-        "lgtm": "👍", "ship": "🚀", "shipit": "🚀", "idea": "💡", "bulb": "💡", "memo": "📝", "calendar": "📅",
+        "lgtm": "👍", "ship": "🚀", "shipit": "🚀", "wip": "🚧", "todo": "📝", "fix": "🔧", "pr": "🔀",
+        "idea": "💡", "bulb": "💡", "memo": "📝", "calendar": "📅",
         "clock": "🕐", "lock": "🔒", "key": "🔑", "pin": "📌", "link": "🔗", "email": "📧", "phone": "📱",
         "fuego": "🔥", "corazon": "❤️", "risa": "😂", "gracias": "🙏", "fiesta": "🎉", "aplauso": "👏",
         "cafe": "☕", "cerveza": "🍺", "llorar": "😢", "beso": "😘", "abrazo": "🤗", "estrella": "⭐",
         "cohete": "🚀", "ojos": "👀", "pensando": "🤔", "sol": "☀️", "luna": "🌙", "lluvia": "🌧️",
         "musica": "🎵", "dinero": "💰", "comida": "🍽️", "perro": "🐶", "gato": "🐱",
+        "feu": "🔥", "coeur": "❤️", "merci": "🙏", "pouce": "👍", "fete": "🎉", "soleil": "☀️", "pluie": "🌧️",
+        "herz": "❤️", "danke": "🙏", "daumen": "👍", "sonne": "☀️", "regen": "🌧️", "kaffee": "☕", "bier": "🍺",
+        "cuore": "❤️", "grazie": "🙏", "festa": "🎉", "sole": "☀️", "pioggia": "🌧️",
+        "obrigado": "🙏", "coracao": "❤️", "fogo": "🔥",
     ]
 
     /// Text emoticons and their emoji, longest first so ":-)" wins over ":)".

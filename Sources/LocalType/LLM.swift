@@ -73,15 +73,18 @@ final class LLM: SuggestionSource {
             if tail.count >= 2 { extraWords.append(contentsOf: History.shared.completions(of: tail, limit: 6)) }
         }
         dynamic += ChatCompletion.unfinishedWordHint(prefix, extraWords: extraWords) ?? ""
+        // Snapshot the screen-cache generation before leaving the main thread so an invalidated capture
+        // cannot be processed or restored into `ScreenContext`'s cache by a queued background task.
+        let screenGen = screen == nil ? nil : ScreenContext.currentMessageCacheGeneration
         // Loading a language tagger for the first screen can take longer than the interval between keystrokes.
         // The reserved generation prevents this work from superseding a newer request.
-        let submit = { [clipboard, dynamic, appRule, profile, extraWords] in
+        let submit = { [clipboard, dynamic, appRule, profile, extraWords, screenGen] in
             var stable = appName.map { "[Writing in \($0)]\n" } ?? ""
             if let appRule {
                 stable += "[Instructions for this app: \(appRule)]\n"
             }
             var cue = ""
-            if let screen, let background = ScreenContext.background(screen, for: prefix) {
+            if let screen, let background = ScreenContext.background(screen, for: prefix, expectedGeneration: screenGen) {
                 stable += "[On screen:\n\(background.text)]\n[Latest message on screen: \(background.latest)]\n"
                 cue = ScreenContext.replyCue(for: prefix, latest: background.latest, screen: background.text)
             }
@@ -149,6 +152,147 @@ final class LLM: SuggestionSource {
         return false
     }
 
+    private static let uncertainPreviewWords: Set<String> = [
+        "i", "im", "id", "ill", "sure", "certainly", "sorry", "yes", "no", "youre",
+        "you", "glad", "happy", "could", "as", "afraid", "claro", "sí", "lo", "entiendo",
+    ]
+
+    private static let previewSingleWordHoldbacks: Set<String> = [
+        "a", "an", "of", "how", "is", "can", "about", "around", "approximately", "roughly", "nearly", "almost",
+        "de", "con", "por", "aproximadamente", "oui", "non", "avec", "en", "comme", "je",
+        "ja", "nein", "gern", "gerne", "kein", "als", "ich", "sì", "prego", "come", "sono",
+        "sim", "não", "nao", "como", "estou", "estoy",
+        "عفوا", "على", "نعم", "لا", "بكل", "يسعدني",
+        "אין", "אני", "כן", "לא", "בטח", "כמובן", "בשמחה", "שמח",
+    ]
+
+    private static let previewQuantityWords: Set<String> = [
+        "zero", "one",
+        "hundred", "hundreds", "thousand", "thousands", "million", "millions", "billion", "billions",
+        "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+        "few", "several", "many",
+        "cero", "uno", "una",
+        "cien", "ciento", "cientos", "mil", "miles", "millón", "millon", "millones",
+        "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "once", "doce",
+        "veinte", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa",
+        "unos", "unas", "varios", "varias", "algunos", "algunas",
+    ]
+
+    private static let previewBlockedOpening = #"^("# + [
+        #"you('re| are) (very|so)\b"#,
+        #"you('re| are) (very |so )?welcome(?! to\b)"#,
+        #"i('m| am) sorry (to|for( the( inconvenience)?)?|about( that)?)\b"#,
+        #"sorry (to|for( the( inconvenience)?)?|about( that)?)\b"#,
+        #"i apologize\b"#,
+        #"no problem\b"#,
+        #"no worries\b"#,
+        #"happy to\b"#,
+        #"glad (to|i)\b"#,
+        #"as an? (ai|language|assistant)\b"#,
+        #"how can i\b"#,
+        #"is there anything\b"#,
+        #"of course\b"#,
+        #"de nada\b"#,
+        #"con (mucho )?gusto\b"#,
+        #"lo siento\b"#,
+        #"no entiendo\b"#,
+        #"de rien\b"#,
+        #"avec plaisir\b"#,
+        #"je vous en prie\b"#,
+        #"pas de problème\b"#,
+        #"gern geschehen\b"#,
+        #"kein problem\b"#,
+        #"bitte sehr\b"#,
+        #"por nada\b"#,
+        #"di niente\b"#,
+        #"عفوا(?:\s|$|[.!?؟,،])"#,
+        #"على الرحب(?:\s|$|[.!?؟,،])"#,
+        #"لا شكر(?:\s|$|[.!?؟,،])"#,
+        #"אין בעד(?:\s|$|[.!?؟,،])"#,
+        #"אני שמח(?:ה)?(?:\s|$|[.!?؟,،])"#,
+        #"שמח לעזור(?:\s|$|[.!?؟,،])"#,
+    ].joined(separator: "|") + #")"#
+
+    private static let previewIncompleteOpening = #"^("# + [
+        #"you('re| are)"#,
+        #"i('m| am)( (sorry|glad|happy|afraid|here( to)?|not( sure( what)?)?|doing|sure))?"#,
+        #"i understand( (that|this|it|your|you('re| are)?|how|why))?( (is|can|must|may|was|will|can be|must be|still|waiting|frustrat\w*))?"#,
+        #"i (don't|do not)( understand)?"#,
+        #"as an?( (ai|language|assistant|model))?"#,
+        #"how can"#,
+        #"is there"#,
+        #"(can|could) you( please)?"#,
+        #"con mucho"#,
+        #"no estoy( segur[oa])?"#,
+        #"en tant( qu'ia)?"#,
+        #"comme modèle"#,
+        #"je suis( là)?"#,
+        #"als (ki|sprachmodell)"#,
+        #"ich bin( hier)?"#,
+        #"come (una? )?(ia|modello)"#,
+        #"como (u[nm]a? )?(ia|modelo)"#,
+        #"sono qui"#,
+        #"estoy aqu[ií]( para)?"#,
+        #"estou aqui( para)?"#,
+    ].joined(separator: "|") + #")$"#
+
+    private static func stripRTLMarks(_ text: String) -> String {
+        String(text.unicodeScalars.filter { s in
+            !((0x0591...0x05C7).contains(s.value) || (0x064B...0x065F).contains(s.value) || s.value == 0x0670)
+        })
+    }
+
+    private static func isUnsafePreviewPhrase(_ raw: String) -> Bool {
+        let clean = stripRTLMarks(raw)
+            .replacingOccurrences(of: "’", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "¡¿\"“«'‘"))
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard !clean.isEmpty else { return false }
+        let unpunctuated = clean.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?؟،"))
+        return clean.range(of: previewBlockedOpening, options: .regularExpression) != nil
+            || unpunctuated.range(of: previewBlockedOpening, options: .regularExpression) != nil
+            || unpunctuated.range(of: previewIncompleteOpening, options: .regularExpression) != nil
+    }
+
+    private static func isPartialPrefixEcho(_ partial: String, prefix: String) -> Bool {
+        func norm(_ w: Substring) -> String {
+            stripRTLMarks(String(w)).lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let pw = prefix.split(whereSeparator: \.isWhitespace).map(norm).filter { !$0.isEmpty }
+        let rw = partial.split(whereSeparator: \.isWhitespace).map(norm).filter { !$0.isEmpty }
+        guard !rw.isEmpty, rw.count <= pw.count, let last = rw.last else { return false }
+        for i in 0...(pw.count - rw.count)
+        where pw[i...].starts(with: rw.dropLast()) && pw[i + rw.count - 1].hasPrefix(last) {
+            return true
+        }
+        return false
+    }
+
+    private static func hasUnresolvedTrailingAmount(_ partial: String, context: String) -> Bool {
+        let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawLast = trimmed.split(whereSeparator: \.isWhitespace).last else { return false }
+        let cleanLast = rawLast.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?\"'“”‘’()[]"))
+            .lowercased()
+        guard !cleanLast.isEmpty else { return false }
+        let parts = cleanLast.split(separator: "-").map(String.init)
+        let endsInAmount = cleanLast.last?.isNumber == true
+            || previewQuantityWords.contains(cleanLast)
+            || (parts.count > 1 && parts.contains(where: { previewQuantityWords.contains($0) }))
+        guard endsInAmount else { return false }
+        let words = trimmed.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 2 else { return true }
+        let pattern = #"(?i)(?<![\p{L}\d:$€£¥])"#
+            + words.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: #"\s+"#)
+            + #"(?![\p{L}\d])"#
+        return context.range(of: pattern, options: .regularExpression) == nil
+    }
+
     /// Wait for the full text when the first token might be a reply to the writer or an echo of the draft.
     static func previewWord(_ reply: String, context: String, prefix: String, extraWords: [String] = []) -> String? {
         guard prefix.contains(where: { !$0.isWhitespace }), !ChatCompletion.endsSentence(prefix),
@@ -157,9 +301,7 @@ final class LLM: SuggestionSource {
             word.lowercased().filter { $0.isLetter || $0.isNumber }
         }
         let word = normalized(reply)
-        let uncertain: Set<String> = ["i", "im", "id", "ill", "sure", "certainly", "sorry", "yes", "no", "youre",
-                                      "you", "glad", "happy", "could", "as", "afraid", "claro", "sí", "lo", "entiendo"]
-        guard !word.isEmpty, !uncertain.contains(word),
+        guard !word.isEmpty, !uncertainPreviewWords.contains(word),
               !prefix.split(whereSeparator: \.isWhitespace).contains(where: { normalized($0) == word })
         else { return nil }
         let candidate = ChatCompletion.finish(reply, cut: false, context: context, prefix: prefix, extraWords: extraWords)
@@ -167,18 +309,72 @@ final class LLM: SuggestionSource {
         return wordOnly.contains(where: \.isLetter) ? String(wordOnly) : nil
     }
 
+    /// Progressive streaming preview for word-bounded partial output. Single-word chunks stay conservative;
+    /// multi-word chunks run through `ChatCompletion.finish` so echoes, replies, figures, and language switches never flash.
+    static func previewChunk(_ partial: String, context: String, prefix: String, suffix: String = "",
+                             extraWords: [String] = []) -> String? {
+        let groundedContext = context + "\n" + prefix
+        guard prefix.contains(where: { !$0.isWhitespace }),
+              suffix.allSatisfy(\.isWhitespace),
+              !ChatCompletion.endsInQuestion(prefix),
+              !partial.contains("["),
+              ChatCompletion.dropInventedFigures(partial, context: context + prefix + suffix) == partial,
+              !isUnsafePreviewPhrase(partial),
+              !isPartialPrefixEcho(partial, prefix: prefix),
+              !hasUnresolvedTrailingAmount(partial, context: groundedContext) else { return nil }
+        let words = partial.split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return nil }
+        if words.count == 1 {
+            let singleNorm = stripRTLMarks(String(words[0])).lowercased().filter { $0.isLetter || $0.isNumber }
+            if previewSingleWordHoldbacks.contains(singleNorm) { return nil }
+            return previewWord(partial, context: context, prefix: prefix, extraWords: extraWords)
+        }
+        let candidate = ChatCompletion.finish(partial, cut: false, context: context, prefix: prefix,
+                                              suffix: suffix, extraWords: extraWords)
+        guard candidate.contains(where: \.isLetter),
+              !isUnsafePreviewPhrase(candidate),
+              !hasUnresolvedTrailingAmount(candidate, context: groundedContext) else { return nil }
+        let candWords = candidate.split(whereSeparator: \.isWhitespace)
+        if candWords.count == 1 {
+            if ChatCompletion.endsSentence(prefix) { return nil }
+            let norm = stripRTLMarks(String(candWords[0])).lowercased().filter { $0.isLetter || $0.isNumber }
+            if uncertainPreviewWords.contains(norm) || previewSingleWordHoldbacks.contains(norm) { return nil }
+        }
+        return candidate
+    }
+
+    /// Stateful streaming preview filter: emits new safe chunks and sends `""` to explicitly withdraw
+    /// an earlier preview whenever a subsequent token invalidates it.
+    static func previewStream(context: String, prefix: String, suffix: String = "",
+                              extraWords: [String] = [],
+                              emit: @escaping (String) -> Void) -> (String) -> Void {
+        var lastEmitted = ""
+        var hadPreview = false
+        return { reply in
+            if suffix.contains(where: { !$0.isWhitespace }) { return }
+            if let chunk = previewChunk(reply, context: context, prefix: prefix, suffix: suffix, extraWords: extraWords) {
+                if chunk != lastEmitted {
+                    lastEmitted = chunk
+                    hadPreview = true
+                    emit(chunk)
+                }
+            } else if hadPreview {
+                hadPreview = false
+                lastEmitted = ""
+                emit("")
+            }
+        }
+    }
+
     private static func complete(url: URL, context: String, stableContext: String?, prefix: String, suffix: String,
                                  maxTokens: Int, generation: UInt64, retryText: String?, extraWords: [String],
                                  preview: ((String) -> Void)?, completion: @escaping (String?) -> Void) {
         let messages = ChatCompletion.messages(context: context, text: retryText ?? prefix, suffix: suffix)
-        let firstWord: ((String) -> Void)? = preview.map { preview in
-            return { reply in
-                if suffix.contains(where: { !$0.isWhitespace }) { return }
-                if let word = previewWord(reply, context: context, prefix: prefix, extraWords: extraWords) { preview(word) }
-            }
+        let streamPreview: ((String) -> Void)? = preview.map { preview in
+            previewStream(context: context, prefix: prefix, suffix: suffix, extraWords: extraWords, emit: preview)
         }
         CoreAIEngine.shared.generate(url: url, messages: messages, maxTokens: maxTokens,
-                                     request: .completion, generation: generation, stableContext: stableContext, preview: firstWord) { result in
+                                     request: .completion, generation: generation, stableContext: stableContext, preview: streamPreview) { result in
             guard let result else { return completion(nil) }
             switch result {
             case .success(let reply):
@@ -186,6 +382,7 @@ final class LLM: SuggestionSource {
                 // A guessed amount or email was the entire continuation. Give the model one chance to use words instead.
                 if retryText == nil, out.isEmpty, maxTokens > 5,
                    ChatCompletion.dropInventedFigures(reply, context: context + prefix + suffix) != reply {
+                    preview?("")
                     let cue = "The figure is unknown. Use a short grammatical phrase without making claims about the value. Omit numbers, estimates, emails and currencies.\n"
                     return Self.complete(url: url, context: context + cue, stableContext: stableContext, prefix: prefix,
                                          suffix: suffix, maxTokens: max(24, maxTokens), generation: generation,
@@ -195,12 +392,14 @@ final class LLM: SuggestionSource {
                     let joined = ChatCompletion.join(reply, after: prefix, cut: true, extraWords: extraWords)
                     if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         if ChatCompletion.dropInvalidPreposition(joined, prefix: prefix).isEmpty {
+                            preview?("")
                             let cue = "Continue with a place or event after 'at', not a day of the week or 'tomorrow'.\n"
                             return Self.complete(url: url, context: context + cue, stableContext: stableContext, prefix: prefix,
                                                  suffix: suffix, maxTokens: max(24, maxTokens), generation: generation,
                                                  retryText: prefix, extraWords: extraWords, preview: nil, completion: completion)
                         }
                         if ChatCompletion.dropAssistantReply(joined, prefix: prefix).isEmpty {
+                            preview?("")
                             let cue = "The draft is the start of a phrase, not a message to you. Continue the writer's text directly with 2 to 4 ordinary words.\n"
                             return Self.complete(url: url, context: context + cue, stableContext: stableContext, prefix: prefix,
                                                  suffix: suffix, maxTokens: max(24, maxTokens), generation: generation,
@@ -223,6 +422,7 @@ final class LLM: SuggestionSource {
                     let exact = prefix.last?.isLetter == true && reply.trimmingCharacters(in: .whitespacesAndNewlines) == prefix
                         && ChatCompletion.fragment(prefix) == nil
                     guard maxTokens < 48 || exact || repeatedQuestion else { return completion(out) }
+                    preview?("")
                     let room = exact ? max(32, maxTokens) : min(64, max(maxTokens * 2, maxTokens + 24))
                     let lastWord = String(prefix.reversed().prefix { $0.isLetter }.reversed())
                     let canExtendWord = exact && lastWord.count >= 2

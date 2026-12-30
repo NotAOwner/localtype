@@ -1,3 +1,4 @@
+import ApplicationServices
 import CryptoKit
 import XCTest
 @testable import LocalType
@@ -582,5 +583,278 @@ final class StorageTests: IsolatedSettingsTestCase {
         let tooDeep = classify(Array(repeating: ("AXGroup", nil, true), count: 5), maxDepth: 4)
         XCTAssertEqual(tooDeep, .unknown)
         XCTAssertFalse(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: tooDeep.domain, isWebField: tooDeep.isWebOrUnknown))
+    }
+
+    func testPerDomainHistoryCountAndDeletion() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256)
+        let history = History(directory: dir) { key }
+
+        history.add("First sentence typed on GitHub pull request.", app: "com.google.Chrome", domain: "www.GITHUB.com")
+        history.add("Second sentence typed on GitHub issue comment.", app: "com.google.Chrome", domain: "github.com")
+        history.add("Third sentence typed on Gmail compose box.", app: "com.google.Chrome", domain: "mail.google.com")
+        history.add("Fourth sentence typed in native TextEdit.", app: "com.apple.TextEdit", domain: nil)
+
+        XCTAssertEqual(history.count(domain: "www.github.com."), 2)
+        XCTAssertEqual(history.count(domain: "mail.google.com"), 1)
+        XCTAssertTrue(history.delete(domain: "GITHUB.COM"))
+        XCTAssertEqual(history.count(domain: "github.com"), 0)
+        XCTAssertEqual(history.count(domain: "mail.google.com"), 1)
+        XCTAssertEqual(history.count, 2)
+        XCTAssertEqual(history.deleted.count, 2)
+    }
+
+    func testFieldEligibilityFailsClosedOnErrorsProtectedFieldsUnverifiedWebAreaAndNilBundleID() {
+        // Valid plain text field with .noValue subrole and settable AXValue passes.
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: kAXTextFieldRole, subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .success, valueSettable: true,
+                allowWebArea: true, bundleID: "com.apple.Notes"
+            ),
+            .eligible
+        )
+        // Plain text area with .attributeUnsupported settable passes only with positive AXEditable == true.
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: kAXTextAreaRole, subroleStatus: .attributeUnsupported, subrole: nil,
+                valueSettableStatus: .attributeUnsupported, valueSettable: false,
+                editableStatus: .success, isEditable: true,
+                allowWebArea: false, bundleID: "com.apple.TextEdit"
+            ),
+            .eligible
+        )
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: kAXTextAreaRole, subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .attributeUnsupported, valueSettable: false,
+                editableStatus: .attributeUnsupported, isEditable: false,
+                allowWebArea: false, bundleID: "com.apple.TextEdit"
+            ),
+            .ineligible(.protectedField(kind: "unverified field"))
+        )
+
+        // Failed subrole lookups MUST fail closed before reading any text.
+        for err: AXError in [.cannotComplete, .apiDisabled, .invalidUIElement, .failure] {
+            XCTAssertEqual(
+                AX.evaluateEligibility(
+                    role: kAXTextFieldRole, subroleStatus: err, subrole: nil,
+                    valueSettableStatus: .success, valueSettable: true,
+                    allowWebArea: true, bundleID: "com.apple.Notes"
+                ),
+                .ineligible(.protectedField(kind: "unverified field"))
+            )
+        }
+        // Password and search subroles fail closed.
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: kAXTextFieldRole, subroleStatus: .success, subrole: kAXSecureTextFieldSubrole,
+                valueSettableStatus: .success, valueSettable: true,
+                allowWebArea: true, bundleID: "com.apple.Safari"
+            ),
+            .ineligible(.protectedField(kind: "password field"))
+        )
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: kAXTextFieldRole, subroleStatus: .success, subrole: "AXSearchField",
+                valueSettableStatus: .success, valueSettable: true,
+                allowWebArea: true, bundleID: "com.apple.Safari"
+            ),
+            .ineligible(.protectedField(kind: "search field"))
+        )
+
+        // Read-only field and failed settable checks fail closed.
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: kAXTextAreaRole, subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .success, valueSettable: false,
+                allowWebArea: true, bundleID: "com.apple.Notes"
+            ),
+            .ineligible(.protectedField(kind: "read-only field"))
+        )
+        for err: AXError in [.cannotComplete, .apiDisabled, .invalidUIElement, .noValue] {
+            XCTAssertEqual(
+                AX.evaluateEligibility(
+                    role: kAXTextFieldRole, subroleStatus: .noValue, subrole: nil,
+                    valueSettableStatus: err, valueSettable: false,
+                    allowWebArea: true, bundleID: "com.apple.Notes"
+                ),
+                .ineligible(.protectedField(kind: "unverified field"))
+            )
+        }
+
+        // AXWebArea requires positive editability proof (AXEditable == true OR settable AXValue == true).
+        XCTAssertFalse(
+            AX.evaluateEligibility(
+                role: "AXWebArea", subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .attributeUnsupported, valueSettable: false,
+                editableStatus: .attributeUnsupported, isEditable: false,
+                allowWebArea: true, bundleID: "com.google.Chrome"
+            ).isEligible
+        )
+        XCTAssertFalse(
+            AX.evaluateEligibility(
+                role: "AXWebArea", subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .success, valueSettable: false,
+                editableStatus: .success, isEditable: false,
+                allowWebArea: true, bundleID: "com.google.Chrome"
+            ).isEligible
+        )
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: "AXWebArea", subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .attributeUnsupported, valueSettable: false,
+                editableStatus: .success, isEditable: true,
+                allowWebArea: true, bundleID: "com.google.Chrome"
+            ),
+            .eligible
+        )
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: "AXWebArea", subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .success, valueSettable: true,
+                editableStatus: .attributeUnsupported, isEditable: false,
+                allowWebArea: true, bundleID: "com.google.Chrome"
+            ),
+            .eligible
+        )
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: "AXWebArea", subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .success, valueSettable: true,
+                editableStatus: .success, isEditable: true,
+                allowWebArea: false, bundleID: "com.google.Chrome"
+            ),
+            .ineligible(.unsupportedRole("AXWebArea"))
+        )
+
+        // Missing or empty bundle ID fails closed so unresolved processes never bypass app rules.
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: kAXTextFieldRole, subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .success, valueSettable: true,
+                allowWebArea: true, bundleID: nil
+            ),
+            .ineligible(.blockedApp(name: "unknown app", sensitive: false))
+        )
+        XCTAssertEqual(
+            AX.evaluateEligibility(
+                role: kAXTextFieldRole, subroleStatus: .noValue, subrole: nil,
+                valueSettableStatus: .success, valueSettable: true,
+                allowWebArea: true, bundleID: ""
+            ),
+            .ineligible(.blockedApp(name: "unknown app", sensitive: false))
+        )
+    }
+
+    func testDomainCacheBypassedWhenWebsiteExclusionsExistAndWebAncestryDeadlineFailsClosed() {
+        let savedDomain = Settings.domainRules
+        let savedScreen = Settings.domainScreenRules
+        let savedRec = Settings.domainRecordRules
+        defer {
+            Settings.domainRules = savedDomain
+            Settings.domainScreenRules = savedScreen
+            Settings.domainRecordRules = savedRec
+            AX.invalidateDomainCache()
+        }
+        Settings.domainRules = [:]
+        Settings.domainScreenRules = [:]
+        Settings.domainRecordRules = [:]
+        AX.invalidateDomainCache()
+
+        let el = AXUIElementCreateApplication(getpid())
+        let t0 = Date()
+        var calls = 0
+
+        // Without website exclusions, repeated lookups within 1.5 s reuse domainCache.
+        XCTAssertFalse(AX.hasAnyWebsiteExclusion)
+        let cached1 = AX.resolveWebInfo(of: el, title: "Browser", now: t0) {
+            calls += 1
+            return .web(domain: "docs.example")
+        }
+        XCTAssertEqual(cached1, .web(domain: "docs.example"))
+        XCTAssertEqual(calls, 1)
+        let cached2 = AX.resolveWebInfo(of: el, title: "Browser", now: t0.addingTimeInterval(0.5)) {
+            calls += 1
+            return .web(domain: "bank.example")
+        }
+        XCTAssertEqual(cached2, .web(domain: "docs.example"))
+        XCTAssertEqual(calls, 1)
+
+        // Adding ANY website exclusion (completion, screen, or recording) bypasses domainCache immediately.
+        let exclusionSetups: [() -> Void] = [
+            { Settings.domainRules = ["bank.example": false]; Settings.domainScreenRules = [:]; Settings.domainRecordRules = [:] },
+            { Settings.domainRules = [:]; Settings.domainScreenRules = ["bank.example": false]; Settings.domainRecordRules = [:] },
+            { Settings.domainRules = [:]; Settings.domainScreenRules = [:]; Settings.domainRecordRules = ["bank.example": false] },
+        ]
+        for setup in exclusionSetups {
+            setup()
+            XCTAssertTrue(AX.hasAnyWebsiteExclusion)
+            let before = calls
+            let fresh = AX.resolveWebInfo(of: el, title: "Browser", now: t0.addingTimeInterval(0.6)) {
+                calls += 1
+                return .web(domain: "bank.example")
+            }
+            XCTAssertEqual(fresh, .web(domain: "bank.example"))
+            XCTAssertEqual(calls, before + 1)
+        }
+
+        // Ancestor traversal exceeding the 0.15 s wall-clock deadline fails closed as .unknown.
+        var clock: TimeInterval = 0
+        var idx = 0
+        let slowChain: [(role: String?, url: URL?, hasNext: Bool)] = [
+            (kAXTextAreaRole, nil, true),
+            ("AXGroup", nil, true),
+            ("AXGroup", nil, true),
+            ("AXWebArea", URL(string: "https://docs.example/page"), false),
+        ]
+        let timedOut = AX.classifyWebAncestry(maxDepth: 40, deadline: 0.15, now: { clock }) {
+            guard idx < slowChain.count else { return nil }
+            clock += 0.06
+            defer { idx += 1 }
+            return slowChain[idx]
+        }
+        XCTAssertEqual(timedOut, .unknown)
+
+        // Fast traversal within the deadline succeeds normally.
+        clock = 0
+        idx = 0
+        let fast = AX.classifyWebAncestry(maxDepth: 40, deadline: 0.15, now: { clock }) {
+            guard idx < slowChain.count else { return nil }
+            clock += 0.02
+            defer { idx += 1 }
+            return slowChain[idx]
+        }
+        XCTAssertEqual(fast, .web(domain: "docs.example"))
+
+        // Conflicting AXWebArea editability results: hard error on AXValue settable must fail closed even if AXEditable is true.
+        let conflicting = AX.evaluateEligibility(
+            roleStatus: .success, role: "AXWebArea",
+            subroleStatus: .noValue, subrole: nil,
+            valueSettableStatus: .cannotComplete, valueSettable: false,
+            editableStatus: .success, isEditable: true,
+            allowWebArea: true, bundleID: "com.google.Chrome", appName: "Chrome"
+        )
+        XCTAssertEqual(conflicting, .ineligible(.protectedField(kind: "unverified field")))
+
+        let unsupportedWithEditable = AX.evaluateEligibility(
+            roleStatus: .success, role: "AXWebArea",
+            subroleStatus: .noValue, subrole: nil,
+            valueSettableStatus: .attributeUnsupported, valueSettable: false,
+            editableStatus: .success, isEditable: true,
+            allowWebArea: true, bundleID: "com.google.Chrome", appName: "Chrome"
+        )
+        XCTAssertEqual(unsupportedWithEditable, .eligible)
+
+        let editableHardError = AX.evaluateEligibility(
+            roleStatus: .success, role: "AXWebArea",
+            subroleStatus: .noValue, subrole: nil,
+            valueSettableStatus: .attributeUnsupported, valueSettable: false,
+            editableStatus: .cannotComplete, isEditable: false,
+            allowWebArea: true, bundleID: "com.google.Chrome", appName: "Chrome"
+        )
+        XCTAssertEqual(editableHardError, .ineligible(.protectedField(kind: "unverified field")))
     }
 }

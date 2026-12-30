@@ -85,6 +85,28 @@ final class Stats {
         return (total, active > 0 ? total / active : 0, words)
     }
 
+    /// Top apps by accepted word count over the last `span` days, highest first.
+    func topApps(span: Int, limit: Int = 5) -> [(bundleID: String, words: Int)] {
+        guard span > 0, limit > 0 else { return [] }
+        let cal = Calendar.current
+        let end = cal.startOfDay(for: Date())
+        guard let start = cal.date(byAdding: .day, value: -(span - 1), to: end) else { return [] }
+        var totals: [String: Int] = [:]
+        var cursor = start
+        while cursor <= end {
+            if let day = days[Stats.key(cursor)] {
+                for (app, words) in day.apps where words > 0 {
+                    totals[app, default: 0] += words
+                }
+            }
+            cursor = cal.date(byAdding: .day, value: 1, to: cursor)!
+        }
+        return totals
+            .sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
+            .prefix(limit)
+            .map { (bundleID: $0.key, words: $0.value) }
+    }
+
     /// Typing time saved for `words`, as a range at 40 and 30 words per minute.
     static func timeSaved(words: Int) -> String {
         guard words > 0 else { return "–" }

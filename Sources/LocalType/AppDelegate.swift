@@ -9,7 +9,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let perApp = NSMenuItem(title: "", action: #selector(toggleFrontmostApp), keyEquivalent: "")
     private let perSite = NSMenuItem(title: "", action: #selector(toggleFrontmostSite), keyEquivalent: "")
     private let perScreenContext = NSMenuItem(title: "", action: #selector(toggleFrontmostScreenContext), keyEquivalent: "")
+    private let perRecording = NSMenuItem(title: "", action: #selector(toggleFrontmostRecording), keyEquivalent: "")
+    private let perLengthItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let perLengthSubmenu = NSMenu()
     private let perInstructions = NSMenuItem(title: "", action: #selector(editFrontmostInstructions), keyEquivalent: "")
+    private let fieldNotice = NSMenuItem(title: "", action: #selector(resolveFieldNotice), keyEquivalent: "")
+    private var lastFieldDiagnostic: AX.FieldDiagnostic?
     private var frontmostDomain: String?
     private var frontmostName: String?
     private let models = NSMenuItem(title: "Models…", action: #selector(openModels), keyEquivalent: "m")
@@ -42,6 +47,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let m = NSMenu()
         m.delegate = self
         m.addItem(statusLine)
+        fieldNotice.target = self
+        fieldNotice.isHidden = true
+        m.addItem(fieldNotice)
         today.isEnabled = false
         m.addItem(today)
         m.addItem(.separator())
@@ -50,9 +58,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let p60 = NSMenuItem(title: "For 1 Hour", action: #selector(pause1Hour), keyEquivalent: "")
         for p in [p15, p60] { p.target = self; pauseSubmenu.addItem(p) }
         pauseItem.submenu = pauseSubmenu
-        for i in [toggle, pauseItem, perApp, perSite, perScreenContext, perInstructions, models, settings, setup] { i.target = self; m.addItem(i) }
+        perLengthItem.submenu = perLengthSubmenu
+        for i in [toggle, pauseItem, perApp, perSite, perLengthItem, perScreenContext, perRecording, perInstructions, models, settings, setup] { i.target = self; m.addItem(i) }
         let symbols: [(NSMenuItem, String)] = [(toggle, "power"), (pauseItem, "pause.circle"), (perApp, "app.dashed"),
-                                               (perSite, "globe"), (perScreenContext, "text.viewfinder"), (perInstructions, "text.quote"),
+                                               (perSite, "globe"), (perLengthItem, "text.alignleft"),
+                                               (perScreenContext, "text.viewfinder"), (perRecording, "record.circle"),
+                                               (perInstructions, "text.quote"),
                                                (models, "cpu"), (settings, "gearshape"), (setup, "checkmark.seal"),
                                                (update, "arrow.down.circle")]
         for (i, sym) in symbols { i.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil) }
@@ -137,14 +148,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item?.isVisible = Settings.showMenuBarIcon
     }
 
+    /// Fails closed to `.unknown` when an external app is active but its focused element cannot be read.
+    static func resolveMenuWebContext(hasExternalApp: Bool, focused: AXUIElement?,
+                                      lookup: (AXUIElement) -> AX.WebContext = AX.webInfo(of:)) -> AX.WebContext {
+        guard hasExternalApp else { return .native }
+        guard let focused else { return .unknown }
+        return lookup(focused)
+    }
+
     // Frontmost app is unchanged while our menu is open (we're an accessory app).
     func menuNeedsUpdate(_ menu: NSMenu) {
         let app = NSWorkspace.shared.frontmostApplication.flatMap { $0.processIdentifier == getpid() ? nil : $0 }
-        let domain = app.flatMap { AX.focusedElement(ofApp: $0.processIdentifier) }.flatMap(AX.webDomain(of:))
-        updateMenu(words: Stats.shared.today.words, bundleID: app?.bundleIdentifier, name: app?.localizedName, domain: domain)
+        let focused = app.flatMap { AX.focusedElement(ofApp: $0.processIdentifier) }
+        let web = Self.resolveMenuWebContext(hasExternalApp: app != nil, focused: focused)
+        let diagnostic: AX.FieldDiagnostic?
+        if Settings.enabled, !controller.isTemporarilyPaused, secureInputOwner() == nil, let focused {
+            diagnostic = AX.diagnoseField(element: focused, allowing: { self.controller.isAllowed($0, domain: $1, isWebField: $2) })
+        } else {
+            diagnostic = nil
+        }
+        updateMenu(words: Stats.shared.today.words, bundleID: app?.bundleIdentifier, name: app?.localizedName,
+                   domain: web.domain, webContext: web, diagnostic: diagnostic)
     }
 
-    func updateMenu(words: Int, bundleID: String?, name: String?, domain: String?) {
+    private static let menuLengths: [(label: String, short: String, tokens: Int)] = [
+        ("Current word only", "Word only", 0),
+        ("Short (~1 – 2 words)", "Short", 6),
+        ("Medium (~2 – 4 words)", "Medium", 12),
+        ("Long (a phrase)", "Long", 32),
+        ("Extra long (a sentence)", "Extra long", 64),
+    ]
+
+    private static func matchingDomainKey<T>(for host: String, in rules: [String: T]) -> String? {
+        var h = Settings.canonicalHost(host)
+        while true {
+            if rules[h] != nil { return h }
+            guard let dot = h.firstIndex(of: "."), h[h.index(after: dot)...].contains(".") else { return nil }
+            h = String(h[h.index(after: dot)...])
+        }
+    }
+
+    private func rebuildLengthSubmenu(targetLabel: String, overrideValue: Int?, fallbackTokens: Int = Settings.maxTokens) {
+        perLengthSubmenu.removeAllItems()
+        let safeFallback = (0...64).contains(fallbackTokens) ? fallbackTokens : Settings.maxTokens
+        let safeOverride = overrideValue.flatMap { (0...64).contains($0) ? $0 : nil }
+        let defaultName = Self.menuLengths.min { abs($0.tokens - safeFallback) < abs($1.tokens - safeFallback) }?.short ?? "Medium"
+        let defItem = NSMenuItem(title: "Use Default (\(defaultName))", action: #selector(selectFrontmostLength(_:)), keyEquivalent: "")
+        defItem.target = self
+        defItem.tag = -1
+        defItem.state = safeOverride == nil ? .on : .off
+        perLengthSubmenu.addItem(defItem)
+        perLengthSubmenu.addItem(.separator())
+        for option in Self.menuLengths {
+            let mi = NSMenuItem(title: option.label, action: #selector(selectFrontmostLength(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.tag = option.tokens
+            mi.state = safeOverride == option.tokens ? .on : .off
+            perLengthSubmenu.addItem(mi)
+        }
+        let activeName = safeOverride.flatMap { v in Self.menuLengths.min { abs($0.tokens - v) < abs($1.tokens - v) }?.short }
+        perLengthItem.title = activeName.map { "Completion Length for \(targetLabel) (\($0))" }
+            ?? "Completion Length for \(targetLabel)"
+    }
+
+    func updateMenu(words: Int, bundleID: String?, name: String?, domain: String?,
+                    webContext: AX.WebContext? = nil, diagnostic: AX.FieldDiagnostic? = nil) {
         toggle.state = Settings.enabled ? .on : .off
         if Settings.enabled, let owner = secureInputOwner() {
             let label = owner.isEmpty ? "Paused · Secure Input active" : "Paused · Secure Input in \(owner)"
@@ -154,6 +222,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             renderStatus("Paused until \(until)", ok: nil, fix: ("Resume", #selector(resumePause)))
         } else if let baseStatus {
             renderStatus(baseStatus.text, ok: baseStatus.ok, fix: baseStatus.fix)
+        }
+        lastFieldDiagnostic = diagnostic
+        if Settings.enabled, !controller.isTemporarilyPaused, let diagnostic, let summary = diagnostic.menuSummary {
+            fieldNotice.isHidden = false
+            let actionable: String?
+            switch diagnostic {
+            case .midLineBlocked: actionable = "Enable"
+            case .notTrusted: actionable = "Setup…"
+            case .blockedApp(_, true): actionable = "Settings…"
+            default: actionable = nil
+            }
+            let notice = NSMutableAttributedString(string: summary,
+                                                   attributes: [.foregroundColor: LT.Palette.inkMuted, .font: NSFont.menuFont(ofSize: 0)])
+            if let actionable {
+                notice.append(NSAttributedString(string: " — \(actionable)",
+                                                 attributes: [.foregroundColor: LT.Palette.accentText, .font: NSFont.menuFont(ofSize: 0)]))
+                fieldNotice.isEnabled = true
+                fieldNotice.action = #selector(resolveFieldNotice)
+            } else {
+                fieldNotice.isEnabled = false
+                fieldNotice.action = nil
+            }
+            fieldNotice.attributedTitle = notice
+        } else {
+            fieldNotice.isHidden = true
         }
         if !Settings.enabled {
             pauseItem.isHidden = true
@@ -184,12 +277,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             perApp.isHidden = true
         }
         // Website of the page being typed in, if the frontmost app shows one.
+        let resolvedWeb: AX.WebContext
+        switch webContext {
+        case .web(let d):
+            resolvedWeb = .web(domain: Settings.canonicalHost(d))
+        case .native:
+            resolvedWeb = .native
+        case .unknown:
+            resolvedWeb = .unknown
+        case nil:
+            resolvedWeb = domain.map { .web(domain: Settings.canonicalHost($0)) } ?? .native
+        }
         let blocked = Settings.isSensitive(bundleID) && !Settings.allowed(bundleID: bundleID)
-        frontmostDomain = blocked ? nil : domain.map(Settings.canonicalHost)
-        if let domain = frontmostDomain {
+        perScreenContext.isEnabled = true
+        perScreenContext.action = #selector(toggleFrontmostScreenContext)
+        perRecording.isEnabled = true
+        perRecording.action = #selector(toggleFrontmostRecording)
+
+        if blocked {
+            frontmostDomain = nil
+            perSite.isHidden = true
+            perLengthItem.isHidden = true
+            perScreenContext.isHidden = true
+            perRecording.isHidden = true
+            perInstructions.isHidden = true
+            return
+        }
+
+        switch resolvedWeb {
+        case .web(let domain):
+            frontmostDomain = domain
             let site = Settings.domainRule(for: domain)?.domain ?? domain
             perSite.isHidden = false
             perSite.title = Settings.allowed(bundleID: frontmostID, domain: domain) ? "Disable on \(site)" : "Enable on \(site)"
+            let lengthRule = Settings.domainLengthRule(for: domain)
+            let lengthSite = lengthRule?.domain ?? site
+            let fallbackTokens = Settings.fallbackMaxTokens(bundleID: frontmostID, removingDomain: lengthSite)
+            perLengthItem.isHidden = false
+            rebuildLengthSubmenu(targetLabel: lengthSite, overrideValue: lengthRule?.maxTokens, fallbackTokens: fallbackTokens)
             if Settings.useScreen {
                 let screenSite = Settings.domainScreenRule(for: domain)?.domain ?? site
                 let allowed = Settings.screenRuleAllows(bundleID: frontmostID, domain: domain)
@@ -198,12 +323,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 perScreenContext.isHidden = true
             }
-            let hasInstr = Settings.domainInstructions[site]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if Settings.recordWriting {
+                let recSite = Settings.domainRecordRule(for: domain)?.domain ?? site
+                let allowed = Settings.recordingRuleAllows(bundleID: frontmostID, domain: domain)
+                perRecording.isHidden = false
+                perRecording.title = allowed ? "Disable Recording on \(recSite)" : "Enable Recording on \(recSite)"
+            } else {
+                perRecording.isHidden = true
+            }
+            let instrSite = Self.matchingDomainKey(for: domain, in: Settings.domainInstructions) ?? site
+            let hasInstr = Settings.domainInstructions[instrSite]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             perInstructions.isHidden = false
-            perInstructions.title = hasInstr ? "Edit Instructions for \(site)…" : "Instructions for \(site)…"
-        } else {
+            perInstructions.title = hasInstr ? "Edit Instructions for \(instrSite)…" : "Instructions for \(instrSite)…"
+
+        case .unknown:
+            frontmostDomain = nil
             perSite.isHidden = true
-            if let id = frontmostID, let name, !blocked {
+            perLengthItem.isHidden = true
+            perInstructions.isHidden = true
+            if let id = frontmostID, let name {
+                if Settings.useScreen {
+                    perScreenContext.isHidden = false
+                    if Settings.hasDomainScreenExclusion {
+                        perScreenContext.title = "Screen Context Paused (website URL unavailable)"
+                        perScreenContext.isEnabled = false
+                        perScreenContext.action = nil
+                    } else {
+                        let allowed = Settings.screenRuleAllows(bundleID: id, domain: nil, isWebField: true)
+                        perScreenContext.title = allowed ? "Disable Screen Context in \(name)" : "Enable Screen Context in \(name)"
+                    }
+                } else {
+                    perScreenContext.isHidden = true
+                }
+                if Settings.recordWriting {
+                    perRecording.isHidden = false
+                    if Settings.hasDomainRecordingExclusion {
+                        perRecording.title = "Recording Paused (website URL unavailable)"
+                        perRecording.isEnabled = false
+                        perRecording.action = nil
+                    } else {
+                        let allowed = Settings.recordingRuleAllows(bundleID: id, domain: nil, isWebField: true)
+                        perRecording.title = allowed ? "Disable Recording in \(name)" : "Enable Recording in \(name)"
+                    }
+                } else {
+                    perRecording.isHidden = true
+                }
+            } else {
+                perScreenContext.isHidden = true
+                perRecording.isHidden = true
+            }
+
+        case .native:
+            frontmostDomain = nil
+            perSite.isHidden = true
+            if let id = frontmostID, let name {
+                perLengthItem.isHidden = false
+                rebuildLengthSubmenu(targetLabel: name, overrideValue: Settings.appLengths[id], fallbackTokens: Settings.maxTokens)
                 if Settings.useScreen {
                     let allowed = Settings.screenRuleAllows(bundleID: id, domain: nil)
                     perScreenContext.isHidden = false
@@ -211,13 +386,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else {
                     perScreenContext.isHidden = true
                 }
+                if Settings.recordWriting {
+                    let allowed = Settings.recordingRuleAllows(bundleID: id, domain: nil)
+                    perRecording.isHidden = false
+                    perRecording.title = allowed ? "Disable Recording in \(name)" : "Enable Recording in \(name)"
+                } else {
+                    perRecording.isHidden = true
+                }
                 let hasInstr = Settings.appInstructions[id]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                 perInstructions.isHidden = false
                 perInstructions.title = hasInstr ? "Edit Instructions for \(name)…" : "Instructions for \(name)…"
             } else {
+                perLengthItem.isHidden = true
                 perScreenContext.isHidden = true
+                perRecording.isHidden = true
                 perInstructions.isHidden = true
             }
+        }
+    }
+
+    @objc private func resolveFieldNotice() {
+        switch lastFieldDiagnostic {
+        case .midLineBlocked:
+            Settings.completeInside = true
+            StatusHUD.shared.show("Mid-Line Completions Enabled", symbol: "text.insert", accent: true)
+        case .notTrusted:
+            openSetup()
+        case .blockedApp(_, true):
+            SettingsWindow.shared.show(page: "App Settings")
+        default:
+            break
+        }
+    }
+
+    @objc private func selectFrontmostLength(_ sender: NSMenuItem) {
+        let value: Int? = sender.tag < 0 ? nil : sender.tag
+        let label = value.flatMap { v in Self.menuLengths.first { $0.tokens == v }?.short } ?? "Default"
+        if let domain = frontmostDomain {
+            let site = Settings.domainLengthRule(for: domain)?.domain ?? Settings.domainRule(for: domain)?.domain ?? domain
+            var dict = Settings.domainLengths
+            dict[site] = value
+            Settings.domainLengths = dict
+            StatusHUD.shared.show("Length on \(site): \(label)", symbol: "text.alignleft", accent: true)
+        } else if let id = frontmostID, let name = frontmostName {
+            var dict = Settings.appLengths
+            dict[id] = value
+            Settings.appLengths = dict
+            StatusHUD.shared.show("Length in \(name): \(label)", symbol: "text.alignleft", accent: true)
+        }
+    }
+
+    @objc private func toggleFrontmostRecording() {
+        if let domain = frontmostDomain {
+            let site = Settings.domainRecordRule(for: domain)?.domain ?? Settings.domainRule(for: domain)?.domain ?? domain
+            let next = !Settings.recordingRuleAllows(bundleID: frontmostID, domain: domain)
+            var rules = Settings.domainRecordRules
+            rules[site] = next
+            Settings.domainRecordRules = rules
+            StatusHUD.shared.show(next ? "Recording On for \(site)" : "Recording Off for \(site)",
+                                  symbol: "record.circle", accent: next)
+        } else if let id = frontmostID, let name = frontmostName {
+            let next = !Settings.recordingRuleAllows(bundleID: id, domain: nil)
+            var rules = Settings.appRecordRules
+            rules[id] = next
+            Settings.appRecordRules = rules
+            StatusHUD.shared.show(next ? "Recording On in \(name)" : "Recording Off in \(name)",
+                                  symbol: "record.circle", accent: next)
         }
     }
 
@@ -240,7 +474,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func editFrontmostInstructions() {
         if let domain = frontmostDomain {
-            let site = Settings.domainRule(for: domain)?.domain ?? domain
+            let site = Self.matchingDomainKey(for: domain, in: Settings.domainInstructions)
+                ?? Settings.domainRule(for: domain)?.domain ?? domain
             let current = Settings.domainInstructions[site] ?? ""
             SettingsWindow.editCustomInstructions(for: site, current: current) { text in
                 var dict = Settings.domainInstructions

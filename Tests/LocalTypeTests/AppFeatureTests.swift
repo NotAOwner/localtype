@@ -305,4 +305,116 @@ final class AppFeatureTests: IsolatedSettingsTestCase {
         XCTAssertEqual(AX.resolveCaretRect(insertionPoint: nil, previousChar: prev, isRTL: false).x, 112)
         XCTAssertEqual(AX.resolveCaretRect(insertionPoint: nil, previousChar: prev, isRTL: true).x, 100)
     }
+
+    func testStatsTopAppsRanksBySpanAndTieBreaksDeterministically() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stats = Stats(directory: dir)
+        let today = Date()
+        let twoDaysAgo = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -2, to: today))
+        let tenDaysAgo = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -10, to: today))
+
+        stats.record("old message outside seven day span", app: "com.old.app", at: tenDaysAgo)
+        stats.record("one two three four", app: "com.apple.mail", at: today)
+        stats.record("five six", app: "com.apple.mail", at: twoDaysAgo)
+        stats.record("alpha beta gamma", app: "com.tinyspeck.slackmacgap", at: today)
+        stats.record("one two three", app: "com.apple.Notes", at: today)
+        stats.record("hello world", app: "com.zeta.app", at: today)
+        stats.record("hi", app: "com.beta.app", at: today)
+        stats.record("yo", app: "com.alpha.app", at: today)
+
+        let top = stats.topApps(span: 7, limit: 5)
+        XCTAssertEqual(top.map(\.bundleID), [
+            "com.apple.mail",
+            "com.apple.Notes",
+            "com.tinyspeck.slackmacgap",
+            "com.zeta.app",
+            "com.alpha.app",
+        ])
+        XCTAssertEqual(top.map(\.words), [6, 3, 3, 2, 1])
+        XCTAssertTrue(stats.topApps(span: 0, limit: 5).isEmpty)
+        XCTAssertTrue(stats.topApps(span: 7, limit: 0).isEmpty)
+    }
+
+    func testMultilingualAndDevEmojiAliases() {
+        let cases: [(String, String)] = [
+            ("feu", "🔥"), ("coeur", "❤️"), ("merci", "🙏"),
+            ("herz", "❤️"), ("danke", "🙏"), ("kaffee", "☕"),
+            ("cuore", "❤️"), ("grazie", "🙏"),
+            ("obrigado", "🙏"), ("fogo", "🔥"),
+            ("wip", "🚧"), ("todo", "📝"), ("done", "✅"), ("pr", "🔀"), ("thumbs_up", "👍"),
+        ]
+        for (query, expected) in cases {
+            XCTAssertEqual(Emoji.search(query).first?.char, expected, "Emoji alias :\(query)")
+        }
+    }
+
+    @MainActor
+    func testStatisticsTopAppsDividesByTotalSpanWordsAndLayoutsAtMinimumWidth() throws {
+        _ = NSApplication.shared
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stats = Stats(directory: dir)
+        let today = Date()
+        func makeWords(_ count: Int) -> String {
+            Array(repeating: "word", count: count).joined(separator: " ")
+        }
+
+        let longApp = "com.organization.extremely.long.enterprise.application.identifier.for.minimum.width.statistics.layout.verification"
+        // Record 100 words total across 8 apps (top 5 sum = 80, remaining 3 apps = 20).
+        stats.record(makeWords(26), app: longApp, at: today)
+        stats.record(makeWords(20), app: "com.test.second", at: today)
+        stats.record(makeWords(14), app: "com.test.third", at: today)
+        stats.record(makeWords(11), app: "com.test.fourth", at: today)
+        stats.record(makeWords(9), app: "com.test.fifth", at: today)
+        stats.record(makeWords(8), app: "com.test.sixth", at: today)
+        stats.record(makeWords(7), app: "com.test.seventh", at: today)
+        stats.record(makeWords(5), app: "com.test.eighth", at: today)
+
+        let settings = SettingsWindow(rememberWindow: false, stats: stats, hasSyncKey: { false })
+        let window = try XCTUnwrap(settings.prepare(page: 9))
+        XCTAssertEqual(window.title, "Statistics")
+        XCTAssertFalse(window.isVisible)
+
+        window.setContentSize(window.minSize)
+        let content = try XCTUnwrap(window.contentView)
+        content.layoutSubtreeIfNeeded()
+
+        func collectLabels(_ view: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = view as? NSTextField { out.append(tf) }
+            for sub in view.subviews { out += collectLabels(sub) }
+            return out
+        }
+        let labels = collectLabels(content)
+        let strings = Set(labels.map(\.stringValue))
+
+        // Percentages must divide by total span words (100), not the top-5 sum (80, which would give 33%, 25%, 18%, 14%, 11%).
+        for expected in ["26 words (26%)", "20 words (20%)", "14 words (14%)", "11 words (11%)", "9 words (9%)"] {
+            XCTAssertTrue(strings.contains(expected), "Missing expected Top Apps share label: \(expected) in \(strings)")
+        }
+        XCTAssertFalse(strings.contains("8 words (8%)"))
+
+        // Verify minimum-width layout keeps the page column inside the scroll clip view without clipping the percentage label.
+        func findContentScroll(_ view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView, !(sv.documentView is NSTableView), !(sv.documentView is NSTextView) {
+                return sv
+            }
+            return view.subviews.lazy.compactMap(findContentScroll).first
+        }
+        let pageScroll = try XCTUnwrap(findContentScroll(content))
+        let doc = try XCTUnwrap(pageScroll.documentView)
+        doc.layoutSubtreeIfNeeded()
+        let pageStack = try XCTUnwrap(doc.subviews.first)
+        XCTAssertLessThanOrEqual(pageStack.frame.width, doc.frame.width + 1)
+
+        let longTitleField = try XCTUnwrap(labels.first { $0.stringValue == longApp })
+        let topCountField = try XCTUnwrap(labels.first { $0.stringValue == "26 words (26%)" })
+        XCTAssertGreaterThan(longTitleField.frame.width, 40)
+        XCTAssertGreaterThanOrEqual(topCountField.frame.width + 1, topCountField.intrinsicContentSize.width)
+    }
 }

@@ -35,18 +35,40 @@ enum ChatCompletion {
         "viele grüße", "viele grüsse", "beste grüße", "beste grüsse", "liebe grüße", "liebe grüsse",
         "cordiali saluti", "distinti saluti", "cari saluti", "a presto,", "grazie,",
         "atenciosamente", "com os melhores cumprimentos", "cumprimentos", "abraços", "um abraço", "obrigado,", "obrigada,",
+        "مع تحياتي", "مع تحياتي،", "تحياتي", "بالتوفيق", "مع خالص الشكر", "شكرا,", "شكراً,", "شكرا،", "شكراً،",
+        "בברכה", "כל טוב", "בתודה", "תודה רבה,",
     ]
 
-    private static let writerName = try? NSRegularExpression(pattern:
-        #"(?i:(?:^|[.!?;\r\n])\h*(?:my name is|me llamo|mi nombre es|je m['’]appelle|mon nom est|ich hei(?:ß|ss)e|mein name ist|mi chiamo|il mio nome è|meu nome é|chamo-me|sign (?:my emails )?as|firma como|(?:name|nombre|nom|nome):))\h+["“«]?(\p{Lu}[\p{L}\p{M}’'-]*(?:\h+(?:(?:de|la|del|da|dos|das|di|du|van|von)\h+){0,2}\p{Lu}[\p{L}\p{M}’'-]*){0,4})"#)
+    private static let rtlLetter = #"(?![\p{Nd}\p{P}\p{S}])[\p{Arabic}\p{Hebrew}]"#
+    private static let rtlNameWord = rtlLetter + #"(?:"# + rtlLetter + #"|\p{M})*(?:['’-](?:"# + rtlLetter + #"|\p{M})+)*"#
+    private static let writerName: NSRegularExpression? = {
+        let latinIntros = #"my name is|me llamo|mi nombre es|je m['’]appelle|mon nom est|ich hei(?:ß|ss)e|mein name ist|mi chiamo|il mio nome è|meu nome é|chamo-me|sign (?:my emails )?as|firma como|(?:name|nombre|nom|nome):"#
+        let latinName = #"(\p{Lu}[\p{L}\p{M}’'-]*(?:\h+(?:(?:de|la|del|da|dos|das|di|du|van|von)\h+){0,2}\p{Lu}[\p{L}\p{M}’'-]*){0,4})"#
+        let rtlIntros = #"اسمي|שמי|קוראים\h+לי"#
+        // Reject attached Arabic/Hebrew conjunction prefixes ("و...", "ו...") and whole-word verbs/prepositions as a second name word.
+        let rtlWordEnd = #"(?=$|[\h.!?؟,،;:\r\n"”»)])"#
+        let rtlDisallowedSecond = #"(?!(?:[وו](?="# + rtlLetter + #"|$[\h.!?؟,،;:\r\n"”»)])|(?:أعمل|اعمل|أشتغل|اشتغل|أكتب|اكتب|أعيش|اعيش|أدرس|ادرس|أنا|انا|من|في|على|عن|لكن|אני|אבל|שלי|עובד|עובדת|כותב|כותבת|גר|גרה|לומד|לומדת)"# + rtlWordEnd + "))"
+        let rtlBoundary = #"(?=\h*(?:$|[.!?؟,،;:\r\n"”»)]))"#
+        let rtlName = "(" + rtlNameWord + #"(?:\h+"# + rtlDisallowedSecond + rtlNameWord + ")?)" + rtlBoundary
+        let rtlLatinName = #"(\p{Lu}[\p{L}\p{M}’'-]*(?:\h+\p{Lu}[\p{L}\p{M}’'-]*){0,2})"#
+            + #"(?=\h*(?:$|[.!?؟,،;:\r\n"”»)])|\h+[^\p{Lu}])"#
+        let pattern = #"(?i:(?:^|[.!?؟;\r\n])\h*(?:(?:"# + latinIntros + #")\h+["“«]?"# + latinName
+            + #"|(?:"# + rtlIntros + #")\h+["“«]?(?:"# + rtlName + "|" + rtlLatinName + ")))"
+        return try? NSRegularExpression(pattern: pattern)
+    }()
 
     private static let writerEmail = try? NSRegularExpression(pattern:
         #"(?i:(?:^|[.!?;\r\n])\h*(?:(?:my\h+)?e-?mail(?:\h+address)?\h*(?:is|:)|(?:mi\h+)?(?:dirección\h+de\h+)?correo(?:\h+electrónico)?\h*(?:es|:)))\h+["“«]?([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"#)
 
     static func profileName(in profile: String) -> String? {
-        guard let match = writerName?.firstMatch(in: profile, range: NSRange(profile.startIndex..., in: profile)),
-              let range = Range(match.range(at: 1), in: profile) else { return nil }
-        return String(profile[range])
+        guard let match = writerName?.firstMatch(in: profile, range: NSRange(profile.startIndex..., in: profile)) else { return nil }
+        for group in 1..<match.numberOfRanges {
+            let r = match.range(at: group)
+            if r.location != NSNotFound, let range = Range(r, in: profile) {
+                return String(profile[range])
+            }
+        }
+        return nil
     }
 
     static func profileEmail(in profile: String) -> String? {
@@ -61,7 +83,8 @@ enum ChatCompletion {
         guard let newline = tail.lastIndex(where: \.isNewline) else { return nil }
         let closing = tail[..<newline].split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             .last?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
-        guard closings.contains(closing) || (closing.last == "," && closings.contains(String(closing.dropLast()))) else { return nil }
+        guard closings.contains(closing)
+            || ((closing.last == "," || closing.last == "،") && closings.contains(String(closing.dropLast()))) else { return nil }
         guard suffix.allSatisfy(\.isWhitespace), let name = profileName(in: profile) else { return "" }
         let typed = tail[tail.index(after: newline)...].drop(while: \.isWhitespace)
         guard name.lowercased().hasPrefix(typed.lowercased()) else { return "" }
@@ -113,10 +136,13 @@ enum ChatCompletion {
         let lower = tail.lowercased()
         let space = prefix.last?.isWhitespace == true ? "" : " "
         let nextVisible = suffix.prefix { !$0.isNewline }.first(where: { !$0.isWhitespace })
+        let nextTokenChar = suffix.prefix { !$0.isNewline }.first(where: { !$0.isWhitespace && !"\"“«'‘([".contains($0) })
 
-        if lower.range(of: #"(?:^|[\s,.;:!?¡¿"“«'‘(\-])(?:my name is|me llamo|mi nombre es|je m['’]appelle|mon nom est|ich hei(?:ß|ss)e|mein name ist|mi chiamo|il mio nome è|meu nome é|chamo-me)\s*$"#,
+        if lower.range(of: #"(?:^|[\s,،.;:!?¡¿؟"“«'‘(\-])(?:my name is|me llamo|mi nombre es|je m['’]appelle|mon nom est|ich hei(?:ß|ss)e|mein name ist|mi chiamo|il mio nome è|meu nome é|chamo-me|اسمي|שמי|קוראים\h+לי)\s*$"#,
                        options: .regularExpression) != nil {
-            guard nextVisible?.isUppercase != true, let name = profileName(in: profile) else { return "" }
+            guard nextTokenChar?.isUppercase != true,
+                  nextTokenChar.map({ !isRightToLeft(String($0)) }) ?? true,
+                  let name = profileName(in: profile) else { return "" }
             return stripSuffixOverlap(space + name, suffix: suffix)
         }
 
@@ -217,7 +243,7 @@ enum ChatCompletion {
             return "The draft is an outgoing thank-you. Continue as the sender, not the recipient.\n"
         case .spanish:
             return "The draft thanks someone. Add a sentence about why the sender appreciates their help.\n"
-        case .french, .german, .italian, .portuguese:
+        case .french, .german, .italian, .portuguese, .arabic, .hebrew:
             return "The draft is an outgoing thank-you. Continue as the sender, not the recipient.\n"
         default: return ""
         }
@@ -248,6 +274,8 @@ enum ChatCompletion {
         if sentence.range(of: #"(?i)^\s*(danke( sehr| schön)?|vielen dank)\b"#, options: .regularExpression) != nil { return .german }
         if sentence.range(of: #"(?i)^\s*(grazie( mille)?)\b"#, options: .regularExpression) != nil { return .italian }
         if sentence.range(of: #"(?i)^\s*(muito )?obrigad[oa]\b"#, options: .regularExpression) != nil { return .portuguese }
+        if sentence.range(of: #"^\s*(شكراً|شكرا|أشكرك|مشكور)(?:\s|$)"#, options: .regularExpression) != nil { return .arabic }
+        if sentence.range(of: #"^\s*(תודה(\s+רבה)?)(?:\s|$)"#, options: .regularExpression) != nil { return .hebrew }
         return nil
     }
 
@@ -669,9 +697,11 @@ enum ChatCompletion {
         #"ja|nein|natürlich|gerne|mir geht es (sehr )?gut|wie kann ich (dir|ihnen) helfen"#,
         #"sì|certo|volentieri|sto (molto )?bene|come posso aiutart[ei]"#,
         #"sim|não|com certeza|tudo bem|como posso (te )?ajudar"#,
-    ].joined(separator: "|") + #")\b"#
+        #"نعم|لا|بالتأكيد|بالطبع|بكل سرور|كيف يمكنني مساعدتك"#,
+        #"כן|לא|בטח|כמובן|בשמחה|איך אוכל לעזור"#,
+    ].joined(separator: "|") + #")(?:\b|[\s,.;:!?؟]|$)"#
 
-    private static let assistantPhrases = #"\b("# + [
+    private static let assistantPhrases = #"(?:^|\b|\s)("# + [
         #"as an ai|as a language model|i('m| am) here to help|i'm not sure what you|what (you|do you) mean by"#,
         #"can't understand what you mean|can't (finish|complete|continue) (this|that|the|your) (sentence|text|draft|message)"#,
         #"what to (write|say) next|without (more|additional) context|so i can (better )?assist you"#,
@@ -681,7 +711,9 @@ enum ChatCompletion {
         #"als ki|als sprachmodell|ich bin hier um zu helfen|was meinst du mit"#,
         #"come (una )?ia|come modello linguistico|sono qui per aiutare|cosa intendi con"#,
         #"como (uma )?ia|como modelo de linguagem|estou aqui para ajudar|o que você quer dizer"#,
-    ].joined(separator: "|") + #")\b"#
+        #"كنموذج لغوي|كذكاء اصطناعي|أنا هنا للمساعدة"#,
+        #"כמודל שפה|כבינה מלאכותית|אני כאן כדי לעזור|אני שמח לעזור"#,
+    ].joined(separator: "|") + #")(?:\b|[\s,.;:!?؟]|$)"#
 
     private static let replyOpening = #"^("# + [
         #"i (apologize|understand(?=[,!.]))|i('m| am) sorry(?=[,!]| for the inconvenience| to hear that| about that)"#,
@@ -719,7 +751,7 @@ enum ChatCompletion {
         if start.range(of: assistantPhrases, options: .regularExpression) != nil ||
             start.range(of: replyOpening, options: .regularExpression) != nil { return "" }
         if thankYouLanguage(prefix) != nil {
-            let welcome = #"^¡?(no problem|anytime|my pleasure|it was (a |my )?pleasure|i('m| am) (happy|glad) to (help|assist)|de nada|con gusto|fue un placer|un placer|me alegra (mucho )?(poder|haber)|de rien|avec plaisir|je vous en prie|pas de problème|gern geschehen|gerne|kein problem|bitte sehr|prego|di niente|figurati|por nada|disponha)\b"#
+            let welcome = #"^¡?(no problem|anytime|my pleasure|it was (a |my )?pleasure|i('m| am) (happy|glad) to (help|assist)|de nada|con gusto|fue un placer|un placer|me alegra (mucho )?(poder|haber)|de rien|avec plaisir|je vous en prie|pas de problème|gern geschehen|gerne|kein problem|bitte sehr|prego|di niente|figurati|por nada|disponha|عفواً|عفوا|على الرحب والسعة|لا شكر على واجب|يسعدني مساعدتك|بكل سرور|אין בעד מה|בבקשה|בשמחה|שמח לעזור|אני שמח לעזור|על לא דבר)(?:\b|[\s,.;:!?؟]|$)"#
             if start.range(of: welcome, options: .regularExpression) != nil { return "" }
         }
         if endsSentence(prefix),
@@ -805,15 +837,32 @@ enum ChatCompletion {
             r.processString(s)
             return r.languageHypotheses(withMaximum: 1).first.map { ($0.key, $0.value) }
         }
-        let tail = String(prefix.suffix(200))
-        guard suggestion.split(separator: " ").count >= 3, let (sugLang, p2) = language(suggestion), p2 > 0.6 else { return suggestion }
+        func stripMarkdownMarkers(_ s: String) -> String {
+            s.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { line in
+                var l = String(line)
+                if let r = l.range(of: #"^\s*(?:[-*•–]\s+(?:\[[ xX]\]\s+)?|>\s+|\d+[.)]\s+)"#, options: .regularExpression) {
+                    l.removeSubrange(r)
+                }
+                return l
+            }.joined(separator: "\n")
+        }
+        let cleanSug = stripMarkdownMarkers(suggestion)
+        let sugWords = cleanSug.split(whereSeparator: \.isWhitespace).filter { $0.contains(where: \.isLetter) }
+        guard sugWords.count >= 3, let (sugLang, p2) = language(cleanSug), p2 > 0.6 else { return suggestion }
+        let tail = stripMarkdownMarkers(String(prefix.suffix(200)))
+        let tailWords = tail.split(whereSeparator: \.isWhitespace).filter { $0.contains(where: \.isLetter) }
+        let preferred = Set(Spelling.languages.map { String($0.prefix { $0 != "_" }) })
         let textLang: String?
-        switch tail.split(separator: " ").count {
+        switch tailWords.count {
         case 0: textLang = nil
         // A one-word reply ("Claro, " + "I'll bring the postre."): among the person's own languages only, where
         // most single words are clear.
         case 1: textLang = Spelling.language(of: tail).map { String($0.prefix { $0 != "_" }) }
-        default: textLang = language(tail).flatMap { $0.1 > 0.6 ? $0.0.rawValue : nil }
+        default:
+            textLang = language(tail).flatMap { lang, prob in
+                let threshold = preferred.contains(lang.rawValue) ? 0.6 : 0.85
+                return prob > threshold ? lang.rawValue : nil
+            }
         }
         guard let textLang, textLang != sugLang.rawValue else { return suggestion }
         let finish = String(suggestion.prefix { $0.isLetter })   // the part that completes a half-typed word
@@ -869,8 +918,14 @@ enum ChatCompletion {
         if last.isWhitespace {
             let line = prefix.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last ?? ""
             let marker = line.trimmingCharacters(in: .whitespaces)
-            if ["-", "*", "•", "–"].contains(marker),
-               let r = t.range(of: #"^[-*•–]\s+"#, options: .regularExpression) {
+            if ["- [ ]", "- [x]", "- [X]", "* [ ]", "* [x]", "* [X]"].contains(marker),
+               let r = t.range(of: #"^(?:[-*]\s+\[[ xX]\]|[-*•–])\s+"#, options: .regularExpression) {
+                t.removeSubrange(r)
+            } else if marker == ">",
+                      let r = t.range(of: #"^>\s+"#, options: .regularExpression) {
+                t.removeSubrange(r)
+            } else if ["-", "*", "•", "–"].contains(marker),
+                      let r = t.range(of: #"^[-*•–]\s+"#, options: .regularExpression) {
                 t.removeSubrange(r)
             }
             return t
@@ -904,11 +959,20 @@ enum ChatCompletion {
         return " " + t
     }
 
-    /// At the start of a line under a list item, small models often drop the marker ("bread" after "- milk") or
-    /// repeat the previous number ("2. Click Notifications" after "2. Click Settings"). Fix it from the previous item.
+    /// At the start of a line under a list item or blockquote, small models often drop the marker ("bread" after
+    /// "- milk") or repeat the previous number ("2. Click Notifications" after "2. Click Settings"). Fix it from the previous item.
     private static func continueList(_ reply: String, after prefix: String) -> String {
         func item(_ line: Substring) -> (marker: String, text: Substring)? {
             let body = line.drop(while: \.isWhitespace)
+            if body.hasPrefix("- [ ] ") || body.hasPrefix("- [x] ") || body.hasPrefix("- [X] ") {
+                return ("- [ ]", body.dropFirst(6).drop(while: \.isWhitespace))
+            }
+            if body.hasPrefix("* [ ] ") || body.hasPrefix("* [x] ") || body.hasPrefix("* [X] ") {
+                return ("* [ ]", body.dropFirst(6).drop(while: \.isWhitespace))
+            }
+            if body.hasPrefix("> ") {
+                return (">", body.dropFirst(2).drop(while: \.isWhitespace))
+            }
             guard let space = body.firstIndex(where: \.isWhitespace) else { return nil }
             let marker = body[..<space]
             let text = body[space...].drop(while: \.isWhitespace)

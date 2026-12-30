@@ -117,16 +117,171 @@ enum AX {
         return el
     }
 
-    /// Check the field and the app rules before requesting any text from an external process.
-    private static func editable(_ el: AXUIElement, allowWebArea: Bool = false) -> Bool {
-        let role: String? = attr(el, kAXRoleAttribute)
-        let subrole: String? = attr(el, kAXSubroleAttribute)
-        guard subrole != kAXSecureTextFieldSubrole, subrole != "AXSearchField" else { return false }
-        if allowWebArea && role == "AXWebArea" { return true }
-        guard role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole else { return false }
+    private static func copyAttr<T>(_ el: AXUIElement, _ name: String) -> (status: AXError, value: T?) {
+        var v: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(el, name as CFString, &v)
+        guard status == .success else { return (status, nil) }
+        return (.success, v as? T)
+    }
+
+    private static func copyBoolAttr(_ el: AXUIElement, _ name: String) -> (status: AXError, value: Bool) {
+        var v: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(el, name as CFString, &v)
+        guard status == .success else { return (status, false) }
+        if let v, CFGetTypeID(v) == CFBooleanGetTypeID() {
+            return (.success, CFBooleanGetValue((v as! CFBoolean)))
+        }
+        if let b = v as? Bool { return (.success, b) }
+        return (.failure, false)
+    }
+
+    enum FieldEligibility: Equatable {
+        case eligible
+        case ineligible(FieldDiagnostic)
+
+        var isEligible: Bool { self == .eligible }
+    }
+
+    /// Pure fail-closed field eligibility evaluator shared by `readContext`, `readSelection`, `diagnoseField`,
+    /// and `editableTextFrame`. Never permits reading text when subrole, editability, or bundle ID cannot be verified.
+    static func evaluateEligibility(
+        roleStatus: AXError = .success,
+        role: String?,
+        subroleStatus: AXError,
+        subrole: String?,
+        valueSettableStatus: AXError,
+        valueSettable: Bool,
+        editableStatus: AXError = .attributeUnsupported,
+        isEditable: Bool = false,
+        allowWebArea: Bool,
+        bundleID: String?,
+        appName: String? = nil
+    ) -> FieldEligibility {
+        switch subroleStatus {
+        case .success:
+            guard let subrole else { return .ineligible(.protectedField(kind: "unverified field")) }
+            if subrole == kAXSecureTextFieldSubrole { return .ineligible(.protectedField(kind: "password field")) }
+            if subrole == "AXSearchField" { return .ineligible(.protectedField(kind: "search field")) }
+        case .noValue, .attributeUnsupported:
+            break
+        default:
+            return .ineligible(.protectedField(kind: "unverified field"))
+        }
+
+        let resolvedRole: String
+        switch roleStatus {
+        case .success:
+            guard let role else { return .ineligible(.protectedField(kind: "unverified field")) }
+            resolvedRole = role
+        case .noValue, .attributeUnsupported:
+            return .ineligible(.unsupportedRole(""))
+        default:
+            return .ineligible(.protectedField(kind: "unverified field"))
+        }
+
+        if resolvedRole == "AXWebArea" {
+            guard allowWebArea else { return .ineligible(.unsupportedRole(resolvedRole)) }
+            let settableHardError = valueSettableStatus != .success && valueSettableStatus != .noValue && valueSettableStatus != .attributeUnsupported
+            let editableHardError = editableStatus != .success && editableStatus != .noValue && editableStatus != .attributeUnsupported
+            if settableHardError || editableHardError {
+                return .ineligible(.protectedField(kind: "unverified field"))
+            }
+            let editableProof = (valueSettableStatus == .success && valueSettable)
+                || (editableStatus == .success && isEditable)
+            if !editableProof {
+                if (editableStatus == .success && !isEditable) || (valueSettableStatus == .success && !valueSettable) {
+                    return .ineligible(.protectedField(kind: "read-only field"))
+                }
+                return .ineligible(.protectedField(kind: "unverified field"))
+            }
+        } else if resolvedRole == kAXTextFieldRole || resolvedRole == kAXTextAreaRole || resolvedRole == kAXComboBoxRole {
+            switch valueSettableStatus {
+            case .success:
+                if !valueSettable { return .ineligible(.protectedField(kind: "read-only field")) }
+            case .attributeUnsupported:
+                switch editableStatus {
+                case .success:
+                    if !isEditable { return .ineligible(.protectedField(kind: "read-only field")) }
+                default:
+                    return .ineligible(.protectedField(kind: "unverified field"))
+                }
+            default:
+                return .ineligible(.protectedField(kind: "unverified field"))
+            }
+        } else {
+            return .ineligible(.unsupportedRole(resolvedRole))
+        }
+
+        guard let bundleID, !bundleID.isEmpty else {
+            let name = (appName?.isEmpty == false) ? appName! : "unknown app"
+            return .ineligible(.blockedApp(name: name, sensitive: false))
+        }
+
+        return .eligible
+    }
+
+    /// Check the field and process identity before requesting any text from an external process.
+    private static func checkEligibility(_ el: AXUIElement, pid: pid_t, allowWebArea: Bool) -> (eligibility: FieldEligibility, app: NSRunningApplication?, bundleID: String?) {
+        let app = NSRunningApplication(processIdentifier: pid)
+        let bundleID = app?.bundleIdentifier
+        let appName = app?.localizedName
+
+        let subroleResult: (status: AXError, value: String?) = copyAttr(el, kAXSubroleAttribute)
+        if subroleResult.status != .noValue && subroleResult.status != .attributeUnsupported {
+            if subroleResult.status != .success || subroleResult.value == nil
+                || subroleResult.value == kAXSecureTextFieldSubrole || subroleResult.value == "AXSearchField" {
+                let result = evaluateEligibility(
+                    roleStatus: .attributeUnsupported, role: nil,
+                    subroleStatus: subroleResult.status, subrole: subroleResult.value,
+                    valueSettableStatus: .attributeUnsupported, valueSettable: false,
+                    allowWebArea: allowWebArea, bundleID: bundleID, appName: appName
+                )
+                return (result, app, bundleID)
+            }
+        }
+
+        let roleResult: (status: AXError, value: String?) = copyAttr(el, kAXRoleAttribute)
+        let isTextRole = roleResult.status == .success && (
+            roleResult.value == kAXTextFieldRole || roleResult.value == kAXTextAreaRole || roleResult.value == kAXComboBoxRole
+        )
+        let isWebArea = roleResult.status == .success && roleResult.value == "AXWebArea" && allowWebArea
+        guard isTextRole || isWebArea else {
+            let result = evaluateEligibility(
+                roleStatus: roleResult.status, role: roleResult.value,
+                subroleStatus: subroleResult.status, subrole: subroleResult.value,
+                valueSettableStatus: .attributeUnsupported, valueSettable: false,
+                allowWebArea: allowWebArea, bundleID: bundleID, appName: appName
+            )
+            return (result, app, bundleID)
+        }
+
         var settable: DarwinBoolean = false
-        let result = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
-        return result != .success || settable.boolValue
+        let settableStatus = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+        let editableResult: (status: AXError, value: Bool)
+        if isWebArea {
+            if settableStatus == .success && settable.boolValue {
+                editableResult = (.attributeUnsupported, false)
+            } else if settableStatus == .attributeUnsupported || settableStatus == .noValue
+                        || (settableStatus == .success && !settable.boolValue) {
+                editableResult = copyBoolAttr(el, "AXEditable")
+            } else {
+                // Hard IPC error on AXValue settable check: fail closed without falling back.
+                editableResult = (.attributeUnsupported, false)
+            }
+        } else if settableStatus == .attributeUnsupported {
+            editableResult = copyBoolAttr(el, "AXEditable")
+        } else {
+            editableResult = (.attributeUnsupported, false)
+        }
+
+        let result = evaluateEligibility(
+            roleStatus: roleResult.status, role: roleResult.value,
+            subroleStatus: subroleResult.status, subrole: subroleResult.value,
+            valueSettableStatus: settableStatus, valueSettable: settable.boolValue,
+            editableStatus: editableResult.status, isEditable: editableResult.value,
+            allowWebArea: allowWebArea, bundleID: bundleID, appName: appName
+        )
+        return (result, app, bundleID)
     }
 
     /// Reads the focused text field. Returns nil for secure fields, selections, mid-line carets, etc.
@@ -140,11 +295,13 @@ enum AX {
         AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
 
         var pid: pid_t = 0
-        guard AXUIElementGetPid(el, &pid) == .success, pid > 0, pid != getpid(), editable(el, allowWebArea: true) else { return nil }
-        let app = NSRunningApplication(processIdentifier: pid)
+        guard AXUIElementGetPid(el, &pid) == .success, pid > 0, pid != getpid() else { return nil }
+        let checked = checkEligibility(el, pid: pid, allowWebArea: true)
+        guard checked.eligibility.isEligible, let bundleID = checked.bundleID else { return nil }
+        let app = checked.app
         let web = webInfo(of: el)
         let domain = web.domain
-        guard allowing(app?.bundleIdentifier, domain, web.isWebOrUnknown) else { return nil }
+        guard allowing(bundleID, domain, web.isWebOrUnknown) else { return nil }
 
         // Read numeric selection range first; fall back to WebKit/Chromium text markers when unavailable.
         let caret: Int
@@ -237,9 +394,22 @@ enum AX {
         return CGRect(origin: origin, size: size)
     }
 
+    /// Window containing `el` (or `el` itself if it is an `AXWindow`), with bounded Accessibility IPC timeout.
+    static func window(of el: AXUIElement) -> AXUIElement? {
+        AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
+        if let w: AXUIElement = attr(el, kAXWindowAttribute) {
+            AXUIElementSetMessagingTimeout(w, axTimeoutSeconds)
+            return w
+        }
+        if (attr(el, kAXRoleAttribute) as String?) == kAXWindowRole {
+            return el
+        }
+        return nil
+    }
+
     /// Title of the window containing `el`: in most apps it changes with the tab, chat or message shown.
     static func windowTitle(of el: AXUIElement) -> String? {
-        guard let w: AXUIElement = attr(el, kAXWindowAttribute) else { return nil }
+        guard let w = window(of: el) else { return nil }
         return attr(w, kAXTitleAttribute)
     }
 
@@ -257,14 +427,30 @@ enum AX {
     }
 
     private static var domainCache: (element: AXUIElement, title: String?, context: WebContext, date: Date)?
+    private static let webLookupDeadlineSeconds: TimeInterval = 0.15
 
     static func invalidateDomainCache() { domainCache = nil }
 
+    static var hasAnyWebsiteExclusion: Bool {
+        Settings.hasDomainCompletionExclusion
+            || Settings.hasDomainScreenExclusion
+            || Settings.hasDomainRecordingExclusion
+    }
+
     /// Classifies an element's ancestor chain. Only a chain that cleanly reaches AXWindow/AXApplication is `.native`.
-    /// A failed role/parent lookup, a depth-limit cutoff, or an AXWebArea without a readable http/https URL returns `.unknown`.
-    static func classifyWebAncestry(maxDepth: Int = 40, step: () -> (role: String?, url: URL?, hasNext: Bool)?) -> WebContext {
+    /// A failed role/parent lookup, a depth-limit cutoff, a deadline overrun, or an AXWebArea without a readable
+    /// http/https URL returns `.unknown`.
+    static func classifyWebAncestry(
+        maxDepth: Int = 40,
+        deadline: TimeInterval = webLookupDeadlineSeconds,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        step: () -> (role: String?, url: URL?, hasNext: Bool)?
+    ) -> WebContext {
+        let start = now()
         for _ in 0..<maxDepth {
+            if now() - start > deadline { return .unknown }
             guard let node = step(), let role = node.role else { return .unknown }
+            if now() - start > deadline { return .unknown }
             if role == "AXWebArea" {
                 if let url = node.url, let scheme = url.scheme?.lowercased(),
                    scheme == "http" || scheme == "https", let host = url.host {
@@ -278,28 +464,65 @@ enum AX {
         return .unknown
     }
 
-    /// Detects whether `el` is a confirmed native field, a known web page, or an unknown ancestry/URL.
-    /// Never caches `.unknown` so website exclusions cannot be bypassed by transient Accessibility failures.
-    static func webInfo(of el: AXUIElement) -> WebContext {
-        let title = windowTitle(of: el)
-        if let cached = domainCache, CFEqual(cached.element, el), cached.title == title,
-           Date().timeIntervalSince(cached.date) < 1.5 {
+    /// Resolves web context using `domainCache` only when no website exclusion exists.
+    static func resolveWebInfo(
+        of el: AXUIElement,
+        title: String?,
+        bypassCache: Bool = hasAnyWebsiteExclusion,
+        now: Date = Date(),
+        lookup: () -> WebContext
+    ) -> WebContext {
+        if !bypassCache, let cached = domainCache, CFEqual(cached.element, el), cached.title == title,
+           (0..<1.5).contains(now.timeIntervalSince(cached.date)) {
             return cached.context
         }
-        var cur: AXUIElement? = el
-        let result = classifyWebAncestry(maxDepth: 40) {
-            guard let e = cur else { return nil }
-            let role: String? = attr(e, kAXRoleAttribute)
-            let url: URL? = role == "AXWebArea" ? attr(e, kAXURLAttribute) : nil
-            let parent: AXUIElement? = (role == "AXWebArea" || role == kAXWindowRole || role == kAXApplicationRole)
-                ? nil : attr(e, kAXParentAttribute)
-            cur = parent
-            return (role, url, parent != nil)
-        }
-        if result != .unknown {
-            domainCache = (el, title, result, Date())
+        let result = lookup()
+        if !bypassCache && result != .unknown {
+            domainCache = (el, title, result, now)
+        } else if bypassCache {
+            domainCache = nil
         }
         return result
+    }
+
+    /// Detects whether `el` is a confirmed native field, a known web page, or an unknown ancestry/URL.
+    /// Never caches `.unknown`, bounds each hop to the remaining lookup deadline, and bypasses cache whenever any website exclusion exists.
+    static func webInfo(of el: AXUIElement) -> WebContext {
+        let start = ProcessInfo.processInfo.systemUptime
+        AXUIElementSetMessagingTimeout(el, Float(min(Double(axTimeoutSeconds), webLookupDeadlineSeconds)))
+        let bypass = hasAnyWebsiteExclusion
+        let title = bypass ? nil : windowTitle(of: el)
+        return resolveWebInfo(of: el, title: title, bypassCache: bypass) {
+            var cur: AXUIElement? = el
+            return classifyWebAncestry(maxDepth: 40, deadline: webLookupDeadlineSeconds) {
+                guard let e = cur else { return nil }
+                let remaining = webLookupDeadlineSeconds - (ProcessInfo.processInfo.systemUptime - start)
+                guard remaining > 0 else { return nil }
+                let hopTimeout = Float(max(0.01, min(Double(axTimeoutSeconds), remaining)))
+                AXUIElementSetMessagingTimeout(e, hopTimeout)
+                let role: String? = attr(e, kAXRoleAttribute)
+                let remainingAfterRole = webLookupDeadlineSeconds - (ProcessInfo.processInfo.systemUptime - start)
+                guard remainingAfterRole > 0 else { return nil }
+                let url: URL?
+                if role == "AXWebArea" {
+                    AXUIElementSetMessagingTimeout(e, Float(max(0.01, min(Double(axTimeoutSeconds), remainingAfterRole))))
+                    url = attr(e, kAXURLAttribute)
+                } else {
+                    url = nil
+                }
+                let parent: AXUIElement?
+                if role == "AXWebArea" || role == kAXWindowRole || role == kAXApplicationRole {
+                    parent = nil
+                } else {
+                    let remainingAfterURL = webLookupDeadlineSeconds - (ProcessInfo.processInfo.systemUptime - start)
+                    guard remainingAfterURL > 0 else { return nil }
+                    AXUIElementSetMessagingTimeout(e, Float(max(0.01, min(Double(axTimeoutSeconds), remainingAfterURL))))
+                    parent = attr(e, kAXParentAttribute)
+                }
+                cur = parent
+                return (role, url, parent != nil)
+            }
+        }
     }
 
     static func webDomain(of el: AXUIElement) -> String? { webInfo(of: el).domain }
@@ -432,9 +655,17 @@ enum AX {
         }
     }
 
+    static func forgetAccessibility(pid: pid_t) {
+        accessibilityRequested.remove(pid)
+    }
+
     /// Frame (AX coordinates) of an element if it's an editable text field LocalType could work in.
     static func editableTextFrame(_ el: AXUIElement) -> CGRect? {
-        editable(el) ? fieldFrame(of: el) : nil
+        AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(el, &pid) == .success, pid > 0, pid != getpid() else { return nil }
+        guard checkEligibility(el, pid: pid, allowWebArea: false).eligibility.isEligible else { return nil }
+        return fieldFrame(of: el)
     }
 
     static func isInsideWord(prefix: String, suffix: String) -> Bool {
@@ -521,10 +752,12 @@ enum AX {
         guard element != nil || !NSApp.isActive, let el = element ?? focusedElement() else { return nil }
         AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
         var pid: pid_t = 0
-        guard AXUIElementGetPid(el, &pid) == .success, pid > 0, pid != getpid(), editable(el) else { return nil }
+        guard AXUIElementGetPid(el, &pid) == .success, pid > 0, pid != getpid() else { return nil }
+        let checked = checkEligibility(el, pid: pid, allowWebArea: false)
+        guard checked.eligibility.isEligible, let bundleID = checked.bundleID else { return nil }
         let web = webInfo(of: el)
         let domain = web.domain
-        guard allowing(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, domain, web.isWebOrUnknown),
+        guard allowing(bundleID, domain, web.isWebOrUnknown),
               let rv: AXValue = attr(el, kAXSelectedTextRangeAttribute) else { return nil }
         var range = CFRange()
         guard AXValueGetValue(rv, .cfRange, &range), range.length > 0, range.length <= 40,
@@ -556,9 +789,305 @@ enum AX {
                          selected: selected, rect: rect, before: before, after: after)
     }
 
-    /// The focused element of a given app (works while our own menu is open).
+    /// The focused element of a given app (works while our own menu is open), with bounded IPC timeouts.
     static func focusedElement(ofApp pid: pid_t) -> AXUIElement? {
-        attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute)
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, axTimeoutSeconds)
+        guard let el: AXUIElement = attr(app, kAXFocusedUIElementAttribute) else { return nil }
+        AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
+        return el
+    }
+
+    /// Privacy-safe reason why LocalType is active or inactive in the currently focused field (never includes user text).
+    enum FieldDiagnostic: Equatable {
+        case ready(appName: String, domain: String?)
+        case notTrusted
+        case ownApp
+        case noFocusedElement
+        case protectedField(kind: String)
+        case unsupportedRole(String)
+        case blockedApp(name: String, sensitive: Bool)
+        case blockedSite(domain: String)
+        case unknownWebContext
+        case hasSelection
+        case emptyField
+        case midLineBlocked
+        case insideWord
+        case noCaretBounds
+
+        var menuSummary: String? {
+            switch self {
+            case .ready, .ownApp, .noFocusedElement, .emptyField, .unsupportedRole: return nil
+            case .notTrusted: return "Inactive: Accessibility access needed"
+            case .protectedField(let kind): return "Inactive here: \(kind)"
+            case .blockedApp(let name, true): return "Inactive in \(name) (password manager)"
+            case .blockedApp(let name, false): return "Inactive in \(name) (disabled)"
+            case .blockedSite(let domain): return "Inactive on \(domain) (disabled)"
+            case .unknownWebContext: return "Inactive here: website URL unavailable"
+            case .hasSelection: return "Inactive: text selected"
+            case .midLineBlocked: return "Inactive: text after cursor (mid-line off)"
+            case .insideWord: return "Inactive: cursor inside word"
+            case .noCaretBounds: return "Unsupported editor (no caret bounds)"
+            }
+        }
+    }
+
+    /// Explains why LocalType can or cannot suggest in `element` (or the focused field of `pid`), without returning any text.
+    static func diagnoseField(element: AXUIElement? = nil, pid targetPID: pid_t? = nil,
+                              completeInside: Bool = Settings.completeInside,
+                              allowing: (String?, String?, Bool) -> Bool = { Settings.allowed(bundleID: $0, domain: $1, isWebField: $2) }) -> FieldDiagnostic {
+        if element == nil, targetPID == nil, !trusted(prompt: false) { return .notTrusted }
+        if element == nil, targetPID == nil, NSApp.isActive { return .ownApp }
+        let el: AXUIElement?
+        if let element { el = element }
+        else if let targetPID { el = focusedElement(ofApp: targetPID) }
+        else { el = focusedElement() }
+        guard let el else { return .noFocusedElement }
+        AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
+
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(el, &pid) == .success, pid > 0 else { return .noFocusedElement }
+        if pid == getpid() { return .ownApp }
+
+        let checked = checkEligibility(el, pid: pid, allowWebArea: true)
+        if case .ineligible(let diagnostic) = checked.eligibility {
+            return diagnostic
+        }
+        guard let bundleID = checked.bundleID else {
+            return .blockedApp(name: checked.app?.localizedName ?? "unknown app", sensitive: false)
+        }
+        let app = checked.app
+        let appName = app?.localizedName ?? bundleID
+        let web = webInfo(of: el)
+        let domain = web.domain
+        if !allowing(bundleID, domain, web.isWebOrUnknown) {
+            if Settings.isSensitive(bundleID), Settings.appRules[bundleID] != true {
+                return .blockedApp(name: appName, sensitive: true)
+            }
+            if web.isWebOrUnknown, domain == nil, Settings.hasDomainCompletionExclusion {
+                return .unknownWebContext
+            }
+            if let domain, Settings.domainRule(for: domain)?.on == false {
+                return .blockedSite(domain: Settings.domainRule(for: domain)?.domain ?? domain)
+            }
+            return .blockedApp(name: appName, sensitive: false)
+        }
+
+        let caret: Int
+        let rawPrefix: String
+        let after: String
+        let trailingLength: Int
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            var range = CFRange()
+            guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range) else { return .noCaretBounds }
+            if range.length > 0 { return .hasSelection }
+            caret = range.location
+            if caret <= 0 { return .emptyField }
+            let start = max(0, caret - FieldContext.windowSize)
+            if let total: Int = attr(el, kAXNumberOfCharactersAttribute), caret <= total,
+               let windowPrefix = stringForRange(el, location: start, length: caret - start),
+               let suffix = stringForRange(el, location: caret, length: min(total - caret, 256)) {
+                rawPrefix = windowPrefix
+                trailingLength = total - caret
+                after = suffix
+            } else if let value: String = attr(el, kAXValueAttribute) {
+                let ns = value as NSString
+                guard caret <= ns.length else { return .noCaretBounds }
+                rawPrefix = ns.substring(with: NSRange(location: start, length: caret - start))
+                trailingLength = ns.length - caret
+                after = trailingLength > 0 ? ns.substring(with: NSRange(location: caret, length: min(trailingLength, 256))) : ""
+            } else {
+                return .noCaretBounds
+            }
+        } else if let marker = readMarkerText(el) {
+            caret = marker.caret
+            rawPrefix = marker.rawPrefix
+            after = marker.after
+            trailingLength = marker.trailingLength
+            if caret <= 0 { return .emptyField }
+        } else {
+            return .noCaretBounds
+        }
+
+        let restOfLine = after.prefix { !$0.isNewline }
+        if !completeInside && !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }) { return .midLineBlocked }
+        let prefix = FieldContext.visiblePrefix(rawPrefix)
+        guard prefix.contains(where: { !$0.isWhitespace }) else { return .emptyField }
+        let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
+        if isInsideWord(prefix: prefix, suffix: suffix) { return .insideWord }
+
+        let prevLen = lastCharacterUTF16Length(in: rawPrefix, caret: caret)
+        let isRTL = ChatCompletion.isRightToLeftNearCaret(rawPrefix)
+        let hasBounds = caretRect(el, caret: caret, prevChar: rawPrefix.utf16.last, prevLen: prevLen,
+                                  isRTL: isRTL, nextChar: after.utf16.first, hasNext: trailingLength > 0) != nil
+            || markerCaretRect(el) != nil
+        return hasBounds ? .ready(appName: appName, domain: domain) : .noCaretBounds
+    }
+
+    enum WindowEvent {
+        case windowMoved(AXUIElement?)
+        case windowResized(AXUIElement?)
+        case windowMiniaturized(AXUIElement?)
+        case focusedWindowChanged
+        case focusedElementChanged(AXUIElement?)
+    }
+
+    struct ObserverBackend {
+        let create: (pid_t, @escaping (UInt64, String, AXUIElement) -> Void, UInt64) -> AnyObject?
+        let addNotification: (AnyObject, String) -> AXError
+        let addSource: (AnyObject) -> Void
+        let removeSource: (AnyObject) -> Void
+        let removeNotification: (AnyObject, String) -> Void
+
+        private final class LiveHandle {
+            let observer: AXObserver
+            let appElement: AXUIElement
+            let source: CFRunLoopSource
+            let token: UInt64
+            let deliver: (UInt64, String, AXUIElement) -> Void
+
+            init(observer: AXObserver, appElement: AXUIElement, source: CFRunLoopSource,
+                 token: UInt64, deliver: @escaping (UInt64, String, AXUIElement) -> Void) {
+                self.observer = observer
+                self.appElement = appElement
+                self.source = source
+                self.token = token
+                self.deliver = deliver
+            }
+        }
+
+        static let live = ObserverBackend(
+            create: { pid, deliver, token in
+                var obs: AXObserver?
+                let callback: AXObserverCallback = { obs, element, notification, refcon in
+                    guard let refcon else { return }
+                    let handle = Unmanaged<LiveHandle>.fromOpaque(refcon).takeUnretainedValue()
+                    guard CFEqual(obs, handle.observer) else { return }
+                    handle.deliver(handle.token, notification as String, element)
+                }
+                guard AXObserverCreate(pid, callback, &obs) == .success, let obs else { return nil }
+                let app = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(app, AX.axTimeoutSeconds)
+                let src = AXObserverGetRunLoopSource(obs)
+                return LiveHandle(observer: obs, appElement: app, source: src, token: token, deliver: deliver)
+            },
+            addNotification: { raw, name in
+                guard let handle = raw as? LiveHandle else { return .failure }
+                let refcon = Unmanaged.passUnretained(handle).toOpaque()
+                return AXObserverAddNotification(handle.observer, handle.appElement, name as CFString, refcon)
+            },
+            addSource: { raw in
+                guard let handle = raw as? LiveHandle else { return }
+                CFRunLoopAddSource(CFRunLoopGetMain(), handle.source, .commonModes)
+            },
+            removeSource: { raw in
+                guard let handle = raw as? LiveHandle else { return }
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), handle.source, .commonModes)
+            },
+            removeNotification: { raw, name in
+                guard let handle = raw as? LiveHandle else { return }
+                _ = AXObserverRemoveNotification(handle.observer, handle.appElement, name as CFString)
+            }
+        )
+    }
+
+    /// Watches window movement, resize, minimization, and focus shifts in the active app so overlays never float detached.
+    final class WindowObserver {
+        static let notifications: [String] = [
+            kAXMovedNotification,
+            kAXResizedNotification,
+            kAXWindowMiniaturizedNotification,
+            kAXFocusedWindowChangedNotification,
+            kAXFocusedUIElementChangedNotification,
+        ]
+        private let backend: ObserverBackend
+        private var activeHandle: AnyObject?
+        private var registeredNotifications: [String] = []
+        private var token: UInt64 = 0
+        private(set) var observedPID: pid_t = 0
+        private let onEvent: (WindowEvent) -> Void
+
+        init(backend: ObserverBackend = .live, onEvent: @escaping (WindowEvent) -> Void) {
+            self.backend = backend
+            self.onEvent = onEvent
+        }
+
+        deinit {
+            guard activeHandle != nil else { return }
+            if Thread.isMainThread {
+                stop()
+            } else {
+                let handle = activeHandle
+                let registered = registeredNotifications
+                let backend = backend
+                DispatchQueue.main.async {
+                    if let handle {
+                        backend.removeSource(handle)
+                        for name in registered {
+                            backend.removeNotification(handle, name)
+                        }
+                    }
+                }
+            }
+        }
+
+        func observe(pid: pid_t) {
+            dispatchPrecondition(condition: .onQueue(.main))
+            guard pid != observedPID else { return }
+            stop()
+            guard pid > 0, pid != getpid() else { return }
+            token &+= 1
+            let currentToken = token
+            guard let handle = backend.create(pid, { [weak self] callbackToken, notification, element in
+                self?.dispatch(token: callbackToken, notification: notification, element: element)
+            }, currentToken) else { return }
+            var registered: [String] = []
+            for name in Self.notifications {
+                let err = backend.addNotification(handle, name)
+                if err == .success || err == .notificationAlreadyRegistered {
+                    registered.append(name)
+                }
+            }
+            guard !registered.isEmpty else { return }
+            activeHandle = handle
+            registeredNotifications = registered
+            observedPID = pid
+            backend.addSource(handle)
+        }
+
+        func stopIfObserving(pid: pid_t) {
+            dispatchPrecondition(condition: .onQueue(.main))
+            if observedPID == pid { stop() }
+        }
+
+        func stop() {
+            dispatchPrecondition(condition: .onQueue(.main))
+            token &+= 1
+            if let handle = activeHandle {
+                backend.removeSource(handle)
+                for name in registeredNotifications {
+                    backend.removeNotification(handle, name)
+                }
+            }
+            activeHandle = nil
+            registeredNotifications = []
+            observedPID = 0
+        }
+
+        private func dispatch(token callbackToken: UInt64, notification: String, element: AXUIElement) {
+            dispatchPrecondition(condition: .onQueue(.main))
+            guard activeHandle != nil, callbackToken == token else { return }
+            switch notification {
+            case kAXMovedNotification: onEvent(.windowMoved(element))
+            case kAXResizedNotification: onEvent(.windowResized(element))
+            case kAXWindowMiniaturizedNotification: onEvent(.windowMiniaturized(element))
+            case kAXFocusedWindowChangedNotification: onEvent(.focusedWindowChanged)
+            case kAXFocusedUIElementChangedNotification: onEvent(.focusedElementChanged(element))
+            default: break
+            }
+        }
     }
 
     private static func bounds(_ el: AXUIElement, _ location: Int, _ length: Int) -> CGRect? {

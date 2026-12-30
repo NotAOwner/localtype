@@ -139,7 +139,7 @@ final class Overlay {
         }
         // Emoji always get the bubble: they're a picker, not ghost text.
         last = nil
-        let keys = [acceptHint, others.isEmpty ? nil : "↓ next"].compactMap { $0 }
+        let keys = [acceptHint, others.isEmpty ? nil : "↓/→ next"].compactMap { $0 }
         present(s, hint: keys.isEmpty ? nil : keys.joined(separator: "   "), at: caret, forceBubble: true, plainSuggestion: false)
     }
 

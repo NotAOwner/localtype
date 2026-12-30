@@ -12,17 +12,26 @@ final class Controller {
     private let selectionReader: (() -> AX.Selection?)?
     private let isSecureInput: () -> Bool
     private let thermalState: () -> ProcessInfo.ThermalState
+    private let sameWindow: (AXUIElement, AXUIElement) -> Bool
     private let postEvent: (CGEvent) -> Void
     private let commitDelayMs: Int
     private let selectionDelayMs: Int
+    private let typeAheadVerifyDelayMs: Int
     private let history: History
+
+    private static func defaultSameWindow(_ a: AXUIElement, _ b: AXUIElement) -> Bool {
+        guard let wa = AX.window(of: a), let wb = AX.window(of: b) else { return true }
+        return CFEqual(wa, wb)
+    }
 
     init(llm: SuggestionSource = LLM(), readContext: (() -> FieldContext?)? = nil,
          readSelection: (() -> AX.Selection?)? = nil,
          isSecureInput: @escaping () -> Bool = { SecureInput.isEnabled },
          thermalState: @escaping () -> ProcessInfo.ThermalState = { ProcessInfo.processInfo.thermalState },
+         sameWindow: @escaping (AXUIElement, AXUIElement) -> Bool = Controller.defaultSameWindow,
          commitDelayMs: Int = 120,
          selectionDelayMs: Int = 700,
+         typeAheadVerifyDelayMs: Int = 45,
          history: History = .shared,
          postEvent: @escaping (CGEvent) -> Void = { $0.post(tap: .cgSessionEventTap) }) {
         self.llm = llm
@@ -30,8 +39,10 @@ final class Controller {
         self.selectionReader = readSelection
         self.isSecureInput = isSecureInput
         self.thermalState = thermalState
+        self.sameWindow = sameWindow
         self.commitDelayMs = commitDelayMs
         self.selectionDelayMs = selectionDelayMs
+        self.typeAheadVerifyDelayMs = typeAheadVerifyDelayMs
         self.history = history
         self.postEvent = postEvent
         choices.onSelect = { [weak self] index in
@@ -42,6 +53,9 @@ final class Controller {
 
     deinit {
         commitWork?.cancel()
+        if let observer = windowObserver, Thread.isMainThread {
+            observer.stop()
+        }
     }
 
     private func readContext() -> FieldContext? {
@@ -55,6 +69,7 @@ final class Controller {
     }
     private let overlay = Overlay()
     private var tap: CFMachPort?
+    private var windowObserver: AX.WindowObserver?
     private var debounce: DispatchWorkItem?
     private var generation = 0
     private(set) var suggestion: String?
@@ -116,26 +131,93 @@ final class Controller {
             Controller.shared.handle(type: type, event: event)
         }, userInfo: nil) else { return false }
         tap = t
+        let observer = AX.WindowObserver { [weak self] event in
+            self?.handleWindowEvent(event)
+        }
+        windowObserver = observer
         // Ask each app that comes to the front for its accessibility tree (needed by Chromium/Electron apps).
-        if let front = NSWorkspace.shared.frontmostApplication { AX.enableAccessibility(for: front) }
+        if let front = NSWorkspace.shared.frontmostApplication {
+            AX.enableAccessibility(for: front)
+            observer.observe(pid: front.processIdentifier)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                                           object: nil, queue: .main) { n in
-            if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { AX.enableAccessibility(for: app) }
+            if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                AX.enableAccessibility(for: app)
+                Controller.shared.windowObserver?.observe(pid: app.processIdentifier)
+            }
             Controller.shared.resetWritingContext()
             ScreenContext.shared.screenMayHaveChanged()
             AX.invalidateDomainCache()
             Backdrop.invalidate()
+            AccessoryButton.shared.repositionIfNeeded()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
+                                                          object: nil, queue: .main) { n in
+            if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                AX.forgetAccessibility(pid: app.processIdentifier)
+                Controller.shared.windowObserver?.stopIfObserving(pid: app.processIdentifier)
+            }
         }
         for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
                 Controller.shared.resetWritingContext()
                 ScreenContext.shared.screenMayHaveChanged()
+                AccessoryButton.shared.repositionIfNeeded()
             }
         }
         let src = CFMachPortCreateRunLoopSource(nil, t, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
         return true
+    }
+
+    private func isUnrelatedWindowEvent(_ element: AXUIElement?) -> Bool {
+        guard let current = lastContext, !current.isPractice, let element else { return false }
+        return !sameWindow(current.element, element)
+    }
+
+    /// Responds to Accessibility window/focus changes so inline overlays never float detached from a moved field.
+    func handleWindowEvent(_ event: AX.WindowEvent) {
+        switch event {
+        case .windowMoved(let element), .windowMiniaturized(let element):
+            if isUnrelatedWindowEvent(element) { return }
+            // Before the first field read after focus change, there is no stale overlay or caret yet:
+            // preserve the pending first-keystroke debounce rather than cancelling it on an unrelated window move.
+            let pendingFirstReadOnly = lastContext == nil && debounce != nil && !overlay.isVisible && !choices.isVisible && suggestion == nil
+            if !pendingFirstReadOnly {
+                dismiss()
+            }
+            ScreenContext.shared.screenMayHaveChanged()
+            Backdrop.invalidate()
+            AccessoryButton.shared.repositionIfNeeded()
+        case .windowResized(let element):
+            if isUnrelatedWindowEvent(element) { return }
+            let activeDebounceOnly = debounce != nil && !overlay.isVisible && !choices.isVisible
+            let preserveTyping = !pendingInsertions.isEmpty || verifyWork != nil || activeDebounceOnly
+            if !preserveTyping {
+                dismiss()
+            }
+            ScreenContext.shared.screenMayHaveChanged()
+            Backdrop.invalidate()
+            AccessoryButton.shared.repositionIfNeeded()
+        case .focusedWindowChanged:
+            resetWritingContext()
+            ScreenContext.shared.screenMayHaveChanged()
+            AX.invalidateDomainCache()
+            Backdrop.invalidate()
+            AccessoryButton.shared.repositionIfNeeded()
+        case .focusedElementChanged(let element):
+            AX.invalidateDomainCache()
+            if let current = lastContext, let element, !current.isPractice, CFEqual(current.element, element) {
+                AccessoryButton.shared.repositionIfNeeded()
+                return
+            }
+            resetWritingContext()
+            ScreenContext.shared.screenMayHaveChanged()
+            Backdrop.invalidate()
+            AccessoryButton.shared.repositionIfNeeded()
+        }
     }
 
     func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -428,7 +510,10 @@ final class Controller {
 
     private func schedule(afterMs ms: Int = Settings.debounceMs) {
         debounce?.cancel()
-        let w = DispatchWorkItem { [weak self] in self?.trigger() }
+        let w = DispatchWorkItem { [weak self] in
+            self?.debounce = nil
+            self?.trigger()
+        }
         debounce = w
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: w)
     }
@@ -471,6 +556,8 @@ final class Controller {
     }
 
     func trigger(force: Bool = false) {
+        debounce?.cancel()
+        debounce = nil
         guard !isSecureInput() else {
             cancelPendingCommits()
             resetWritingContext()
@@ -574,6 +661,13 @@ final class Controller {
         let knownWord = knownWordPredicate(for: ctx)
         func show(_ raw: String?, final: Bool) {
             guard gen == generation, !finished else { return }
+            if !final && raw == "" {
+                if displayed || suggestion != nil || overlay.isVisible {
+                    suggestion = nil
+                    overlay.hide()
+                }
+                return
+            }
             finished = final
             var text = raw.map { Controller.clean($0, prefix: ctx.prefix, suffix: ctx.suffix, maxTokens: limit) } ?? ""
             text = ChatCompletion.matchTypography(text, prefix: ctx.prefix, bundleID: ctx.bundleID)
@@ -587,6 +681,9 @@ final class Controller {
                     if final {
                         dismiss()
                         schedule()
+                    } else if displayed || suggestion != nil || overlay.isVisible {
+                        suggestion = nil
+                        overlay.hide()
                     }
                     return
                 }
@@ -594,7 +691,12 @@ final class Controller {
             }
             let expected = typedSoFar.isEmpty ? ctx : ctx.inserting(typedSoFar)
             guard !text.isEmpty else {
-                if final && displayed { dismiss() }
+                if final && displayed {
+                    dismiss()
+                } else if !final && (displayed || suggestion != nil || overlay.isVisible) {
+                    suggestion = nil
+                    overlay.hide()
+                }
                 return
             }
             if let now = currentContext(matching: expected) {
@@ -853,6 +955,7 @@ final class Controller {
     func dismiss() {
         closeChoices()
         debounce?.cancel()
+        debounce = nil
         verifyWork?.cancel()
         verifyWork = nil
         generation += 1
@@ -1105,8 +1208,8 @@ final class Controller {
     }
 
     /// The suggestion was used up: ask for the next one as if the person had paused there. Typing in the
-    /// meantime reschedules it. At least 150 ms, so the app has applied the inserted text before it's read back.
-    private func refill() { schedule(afterMs: max(Settings.debounceMs, 150)) }
+    /// meantime reschedules it. Keep at least 100 ms so the target editor finishes applying synthetic keystrokes.
+    private func refill() { schedule(afterMs: min(max(Settings.debounceMs, 100), 150)) }
 
     private func acceptEmoji(_ item: Emoji.Item, delete n: Int) {
         let ctx = lastContext
@@ -1292,7 +1395,7 @@ final class Controller {
                 }
             }
             verifyWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45), execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(typeAheadVerifyDelayMs), execute: work)
             return
         }
         keepRemainder(remainder, advancedBy: typed, afterMs: 35, rescheduleOnMismatch: true)
@@ -1303,6 +1406,7 @@ final class Controller {
     private func keepRemainder(_ rest: String, advancedBy inserted: String, afterMs: Int, rescheduleOnMismatch: Bool) {
         closeChoices()
         debounce?.cancel()
+        debounce = nil
         verifyWork?.cancel()
         generation += 1
         let gen = generation

@@ -10,7 +10,8 @@ The language model runs **entirely on your Mac**. LocalType is an independent pr
 - Screen context: reads the window you're typing in (ScreenCaptureKit + on-device Vision OCR) so replies fit the conversation. Only the column of the field you're in counts (not a chat list or sidebar beside it), and after a click, another tab or chat, or a sent message it reads the window again before suggesting
 - Emoji: `:fire` / `:fuego` → 🔥, `:thumbs_up:` / `:lgtm` → 👍, a lone ` :` for your most-used, emoticons (`:-)` → 🙂, `<3` → ❤️), preferred skin tone and gender (↓/↑ or →/← for other matches)
 - Inline ghost text in the field's own font (read via Accessibility), or a bubble (including automatic right-to-left bubble layout for Arabic and Hebrew); typo fixes strike through the typo
-- Set writing instructions, completion length, writing recording, suggestions, and screen access for each app or website (including one-click toggles in the menu bar and accessory button). A website rule also applies to its subdomains.
+- Set writing instructions, completion length, writing recording, suggestions, and screen access for each app or website (including one-click toggles and length menus in the menu bar and accessory button). A website rule also applies to its subdomains.
+- Live field diagnostics in the menu bar explain why suggestions are inactive in the focused field (for example, mid-line text, password field, or an unsupported editor) without exposing any text. Live Accessibility window tracking dismisses or repositions overlays automatically when windows move, resize, or change focus.
 - The most specific website rule applies. Password managers require explicit app permission (temporary overrides never bypass them). A screen exclusion also stops background color sampling. LocalType also detects macOS Secure Input and reports which app is holding it.
 - Smart Quotes matching aligns curly or straight quotes and apostrophes with your document, code editor, and macOS Smart Quotes, while keeping type-ahead tolerant of both quote styles and continuing compatible streaming generations as you type.
 - Words in your custom vocabulary list or global and per-app instructions are automatically learned for typo protection, word-only completions, and unfinished-word hints. Dismissing a typo fix with **Esc** ignores that word for the current session; Escape pauses apply only to the current field.
@@ -18,7 +19,7 @@ The language model runs **entirely on your Mac**. LocalType is an independent pr
 - To complete an email signature, give your name in writing instructions. For example, use “My name is Alex.”, “Me llamo Ana.”, “Je m'appelle Claire.”, “Ich heiße Lukas.”, “Mi chiamo Giulia.”, or “Meu nome é Tiago.”
 - For a budget or invoice total, LocalType can reuse an amount stated in the same draft. Check suggested facts before you accept them.
 - Search saved writing, copy selected sentences (⌘C or **Copy selected**), or delete them (⌫ or **Delete selected**). Deleting a sentence also removes it from future searches for writing examples.
-- Statistics: today, a 7/30/90/365-day chart by day/week/month, daily average, estimated time saved
+- Statistics: today, a 7/30/90/365-day chart by day/week/month, Top Apps breakdown, daily average, estimated time saved
 - Battery: suggestions only on demand, a smaller model, shorter completions; "current word only" length; Setup page that flags macOS inline predictions
 - Works in Chromium/Electron apps (Chrome, Slack, Discord, VS Code…): enables their accessibility tree and finds the caret through text markers
 - Background-aware look: a tiny screenshot next to the caret gives readable contrast (even when dark-mode apps report dark text color) and a solid backing over text after the cursor

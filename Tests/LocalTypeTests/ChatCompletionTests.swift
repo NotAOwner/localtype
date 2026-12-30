@@ -896,4 +896,186 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         let incident = "DeployBot: Deployment #412 succeeded\nSam: Redis cache is still failing with timeouts."
         XCTAssertNotNil(ScreenContext.background(incident, for: "The remaining issue is"))
     }
+
+    func testProgressivePreviewChunkFiltersUnsafeContentAndAllowsMultiWordRecovery() {
+        // Single uncertain or echoed words stay conservative.
+        XCTAssertNil(LLM.previewChunk("I", context: "", prefix: "Thanks for the update, "))
+        XCTAssertNil(LLM.previewChunk("Yes", context: "", prefix: "Are we still meeting tomorrow? "))
+        XCTAssertNil(LLM.previewChunk("Thanks", context: "", prefix: "Thanks for the update"))
+        XCTAssertNil(LLM.previewChunk("meet soon", context: "", prefix: "We should", suffix: " tomorrow."))
+
+        // Word-by-word streaming preview verification: every intermediate chunk of unsafe replies returns nil.
+        let unsafeStreams: [(prefix: String, chunks: [String])] = [
+            ("Thanks for the help", ["You", "You are", "You are welcome"]),
+            ("Thanks for the help", ["You're", "You're very", "You're very welcome"]),
+            ("It still doesn't work", ["I'm", "I'm sorry", "I'm sorry to", "I'm sorry to hear", "I'm sorry to hear that"]),
+            ("It still doesn't work", ["I", "I am", "I am sorry", "I am sorry to", "I am sorry to hear", "I am sorry to hear that"]),
+            ("The build failed", ["Sorry", "Sorry to", "Sorry to hear", "Sorry to hear that"]),
+            ("The build failed", ["I", "I apologize", "I apologize for"]),
+            ("The build failed", ["I", "I understand", "I understand your", "I understand your frustration"]),
+            ("Thanks for the help", ["No", "No problem", "No problem at", "No problem at all"]),
+            ("Thanks for the help", ["No", "No worries", "No worries at", "No worries at all"]),
+            ("Thanks for the help", ["Happy", "Happy to", "Happy to help"]),
+            ("Thanks for the help", ["Glad", "Glad to", "Glad to help"]),
+            ("Thanks for the help", ["Glad", "Glad I", "Glad I could", "Glad I could help"]),
+            ("Please write", ["As", "As an", "As an AI"]),
+            ("Hello,", ["How", "How can", "How can I", "How can I help"]),
+            ("Thanks,", ["Is", "Is there", "Is there anything", "Is there anything else"]),
+            ("Thanks,", ["Of", "Of course"]),
+            ("Muchas gracias", ["De", "De nada"]),
+            ("Muchas gracias", ["Con", "Con gusto"]),
+            ("No funciona", ["Lo", "Lo siento"]),
+            ("No funciona", ["No", "No entiendo"]),
+            ("Merci beaucoup", ["De", "De rien"]),
+            ("Merci beaucoup", ["Avec", "Avec plaisir"]),
+            ("Vielen Dank", ["Gern", "Gern geschehen"]),
+            ("Vielen Dank", ["Kein", "Kein Problem"]),
+            ("Muito obrigado", ["Por", "Por nada"]),
+            ("شكراً جزيلاً", ["عفوا", "عفواً"]),
+            ("شكراً جزيلاً", ["على", "على الرحب", "على الرحب والسعة"]),
+            ("תודה רבה", ["אין", "אין בעד", "אין בעד מה"]),
+            ("תודה רבה", ["אני", "אני שמח", "אני שמח לעזור"]),
+            ("The cost is", ["about", "about 50", "about 50 dollars"]),
+            ("The budget is", ["fifty", "fifty thousand", "fifty thousand dollars"]),
+            ("The price is", ["a", "a few", "a few hundred", "a few hundred euros"]),
+            ("We should meet soon", ["We", "We should", "We should meet", "We should meet soon"]),
+        ]
+        for (prefix, chunks) in unsafeStreams {
+            for chunk in chunks {
+                XCTAssertNil(LLM.previewChunk(chunk, context: "", prefix: prefix),
+                             "Expected nil preview for \(chunk.debugDescription) after \(prefix.debugDescription)")
+            }
+        }
+
+        // Multi-word chunks recover safely once intent is clear or echo is stripped.
+        XCTAssertEqual(LLM.previewChunk("I think", context: "", prefix: "Thanks for the update,"), " I think")
+        XCTAssertEqual(LLM.previewChunk("Thanks for the update, I will review", context: "",
+                                        prefix: "Thanks for the update, I"), " will review")
+        XCTAssertEqual(LLM.previewChunk("We should meet soon to finalize", context: "",
+                                        prefix: "We should meet soon"), " to finalize")
+        XCTAssertEqual(LLM.previewChunk("fifty thousand", context: "Approved budget: fifty thousand.",
+                                        prefix: "The budget is"), " fifty thousand")
+
+        // Unsafe multi-word chunks (assistant replies, invented figures, placeholders, questions) stay blocked.
+        XCTAssertNil(LLM.previewChunk("I'm sorry to hear", context: "", prefix: "Thanks for the help"))
+        XCTAssertNil(LLM.previewChunk("around $500", context: "", prefix: "The cost is"))
+        XCTAssertNil(LLM.previewChunk("Yes, sure", context: "", prefix: "Are we still meeting tomorrow?"))
+        XCTAssertNil(LLM.previewChunk("about [something]", context: "", prefix: "Let's talk"))
+
+        // Explicit withdrawal: previewStream emits "" when a later token invalidates an already shown preview.
+        var emitted: [String] = []
+        let stream = LLM.previewStream(context: "", prefix: "After talking,") { emitted.append($0) }
+        stream("we agreed")
+        stream("we agreed")
+        stream("we agreed on")
+        stream("we agreed on 50")
+        stream("we agreed on 50 dollars")
+        XCTAssertEqual(emitted, [" we agreed", " we agreed on", ""])
+
+        // Additional incomplete assistant phrases and one/zero quantity holdbacks.
+        for unsafe in ["I'm here to", "I understand this is", "about one", "about zero", "uno"] {
+            XCTAssertNil(LLM.previewChunk(unsafe, context: "", prefix: "Thanks for the update, "), unsafe)
+        }
+    }
+
+    func testArabicAndHebrewSignaturesThankYousAndAssistantReplies() {
+        XCTAssertEqual(ChatCompletion.profileName(in: "اسمي كريم."), "كريم")
+        XCTAssertEqual(ChatCompletion.profileName(in: "اسمي كريم المنصور."), "كريم المنصور")
+        XCTAssertEqual(ChatCompletion.profileName(in: "اسمي كريم منصور."), "كريم منصور")
+        XCTAssertEqual(ChatCompletion.profileName(in: "שמי דניאל כהן."), "דניאל כהן")
+        XCTAssertEqual(ChatCompletion.profileName(in: "קוראים לי נעה."), "נעה")
+        XCTAssertEqual(ChatCompletion.profileName(in: "קוראים לי נעה، אני עובדת"), "נעה")
+        XCTAssertEqual(ChatCompletion.profileName(in: "اسمي Alex"), "Alex")
+        XCTAssertEqual(ChatCompletion.profileName(in: "שמי Alex ואני עובד"), "Alex")
+        XCTAssertNil(ChatCompletion.profileName(in: "שמי דניאל ואני עובד"))
+        XCTAssertNil(ChatCompletion.profileName(in: "שמי דניאל עובד."))
+        XCTAssertNil(ChatCompletion.profileName(in: "שמי דניאל ומיכל."))
+        XCTAssertNil(ChatCompletion.profileName(in: "اسمي كريم أعمل."))
+        XCTAssertNil(ChatCompletion.profileName(in: "اسمي ١٢٣."))
+        XCTAssertNil(ChatCompletion.profileName(in: "اسمي كريم وأنا مهندس."))
+
+        XCTAssertEqual(ChatCompletion.signature(after: "شكراً لك.\n\nمع تحياتي,\n", suffix: "", profile: "اسمي كريم."), "كريم")
+        XCTAssertEqual(ChatCompletion.signature(after: "شكراً.\n\nمع تحياتي،\n", suffix: "", profile: "اسمي كريم."), "كريم")
+        XCTAssertEqual(ChatCompletion.signature(after: "شكراً،\n", suffix: "", profile: "اسمي كريم."), "كريم")
+        XCTAssertEqual(ChatCompletion.signature(after: "תודה.\n\nבברכה,\n", suffix: "", profile: "שמי דניאל."), "דניאל")
+        XCTAssertEqual(ChatCompletion.signature(after: "תודה.\n\nבברכה,\n", suffix: "", profile: ""), "")
+
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "مرحباً، اسمي", suffix: "", profile: "اسمي كريم."), " كريم")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "שלום, שמי", suffix: "", profile: "שמי דניאל."), " דניאל")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "שלום, שמי", suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "שמי", suffix: " דניאל", profile: "שמי דניאל."), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "שמי", suffix: " \"דניאל\"", profile: "שמי דניאל."), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "My name is", suffix: " \"Alex\"", profile: "My name is Alex."), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "اسمي", suffix: " كريم", profile: "اسمي كريم."), "")
+
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" عفواً", prefix: "شكراً جزيلاً!"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" على الرحب والسعة", prefix: "شكرا!"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" אני שמח לעזור.", prefix: "תודה רבה!"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" אין בעד מה!", prefix: "תודה רבה!"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" כן, בטח.", prefix: "אפשר לשלוח לי את הקובץ?"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" نعم، بالتأكيد.", prefix: "هل يمكنك إرسال الملف؟"), "")
+    }
+
+    func testCheckboxAndBlockquoteListContinuation() {
+        XCTAssertEqual(ChatCompletion.finish("Run benchmarks", cut: true, context: "",
+                                             prefix: "Todo:\n- [ ] Write tests\n"),
+                       "- [ ] Run benchmarks")
+        XCTAssertEqual(ChatCompletion.finish("- [x] Run benchmarks", cut: true, context: "",
+                                             prefix: "Todo:\n- [x] Write tests\n"),
+                       "- [ ] Run benchmarks")
+        XCTAssertEqual(ChatCompletion.finish("* [ ] Run benchmarks", cut: true, context: "",
+                                             prefix: "Todo:\n* [x] Write tests\n"),
+                       "* [ ] Run benchmarks")
+        XCTAssertEqual(ChatCompletion.finish("- [ ] Run benchmarks", cut: true, context: "",
+                                             prefix: "Todo:\n- [ ] Write tests\n- [ ] "),
+                       "Run benchmarks")
+        XCTAssertEqual(ChatCompletion.join("- Run tests", after: "Todo:\n- [ ] "), "Run tests")
+        XCTAssertEqual(ChatCompletion.finish("- Run tests", cut: true, context: "",
+                                             prefix: "Todo:\n- [ ] "),
+                       "Run tests")
+        XCTAssertEqual(ChatCompletion.join("* Run tests", after: "Todo:\n* [x] "), "Run tests")
+        XCTAssertEqual(ChatCompletion.join("• Run tests", after: "Todo:\n- [X] "), "Run tests")
+        XCTAssertEqual(ChatCompletion.finish("Write tests", cut: true, context: "",
+                                             prefix: "Todo:\n- [ ] Write tests\n"),
+                       "")
+        XCTAssertEqual(ChatCompletion.finish("- Plan the test cases first.", cut: true, context: "",
+                                             prefix: "Todo:\n- [ ] Write unit tests\n"),
+                       "- [ ] Plan the test cases first.")
+        XCTAssertEqual(ChatCompletion.finish("Second line", cut: true, context: "",
+                                             prefix: "Notes:\n> First line\n"),
+                       "> Second line")
+        XCTAssertEqual(ChatCompletion.finish("> Second line", cut: true, context: "",
+                                             prefix: "Notes:\n> First line\n> "),
+                       "Second line")
+    }
+
+    func testDropLanguageSwitchConfidenceAndWordCountBoundaries() {
+        // Fewer than 3 letter-containing words are kept (loanwords and short phrases).
+        XCTAssertEqual(ChatCompletion.dropLanguageSwitch(" por favor",
+                                                         prefix: "Please review the attached project summary"),
+                       " por favor")
+
+        // Prefix without letter words (markers/digits only) cannot establish a conflicting source language.
+        XCTAssertEqual(ChatCompletion.dropLanguageSwitch("Muchas gracias por tu ayuda hoy",
+                                                         prefix: "- [ ] 123 "),
+                       "Muchas gracias por tu ayuda hoy")
+
+        // High-confidence 3+ word cross-language switches are dropped.
+        XCTAssertEqual(ChatCompletion.dropLanguageSwitch(" muchas gracias por tu ayuda con este documento",
+                                                         prefix: "Please review the attached project summary before"),
+                       "")
+        XCTAssertEqual(ChatCompletion.dropLanguageSwitch(" شكراً جزيلاً على مساعدتك في هذا المشروع",
+                                                         prefix: "Please review the attached project summary before"),
+                       "")
+
+        // Mid-word completion followed by a language switch preserves only the partial-word tail.
+        XCTAssertEqual(ChatCompletion.dropLanguageSwitch("se muchas gracias por tu ayuda con esto",
+                                                         prefix: "Could you plea"),
+                       "se")
+
+        // Matching language inside Markdown checkbox markers stays intact.
+        XCTAssertEqual(ChatCompletion.dropLanguageSwitch("Send the updated summary before tomorrow morning",
+                                                         prefix: "- [ ] Please review the attached project report\n- [ ] "),
+                       "Send the updated summary before tomorrow morning")
+    }
 }

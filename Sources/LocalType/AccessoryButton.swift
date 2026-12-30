@@ -70,13 +70,22 @@ final class AccessoryButton {
         return NSPoint(x: visible.maxX - size - 4, y: min(screen.maxY - size, max(screen.minY, y)))
     }
 
+    /// Repositions the accessory button immediately after a window move, resize, or focus change.
+    func repositionIfNeeded() {
+        guard Settings.showAccessoryButton && Settings.enabled && !Controller.shared.isTemporarilyPaused else { return }
+        follow()
+    }
+
     private func follow() {
         guard !SecureInput.isEnabled, !Controller.shared.isTemporarilyPaused,
               let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               let el = AX.focusedElement(ofApp: app.processIdentifier),
-              let frame = AX.editableTextFrame(el),
-              Controller.shared.isAllowed(app.bundleIdentifier, domain: AX.webDomain(of: el)),
+              let frame = AX.editableTextFrame(el) else {
+            panel.orderOut(nil); return
+        }
+        let web = AX.webInfo(of: el)
+        guard Controller.shared.isAllowed(app.bundleIdentifier, domain: web.domain, isWebField: web.isWebOrUnknown),
               let height = NSScreen.screens.first?.frame.height,
               let origin = Self.position(field: frame, primaryHeight: height, screens: NSScreen.screens.map(\.visibleFrame)) else {
             panel.orderOut(nil); return

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CryptoKit
 import XCTest
 @testable import LocalType
@@ -950,5 +951,552 @@ final class ControllerTests: IsolatedSettingsTestCase {
         pausedCtrl.trigger(force: true)
         XCTAssertEqual(reads, 0)
         XCTAssertTrue(pausedEditor.replies.isEmpty)
+    }
+
+    @MainActor
+    func testWindowEventsDismissOverlayCancelInFlightAndKeepSameFocusedElement() async throws {
+        let savedRecord = Settings.recordWriting
+        defer { Settings.recordWriting = savedRecord }
+        Settings.recordWriting = false
+        Settings.enabled = true
+        Settings.appRules = ["test.editor": true]
+        Settings.pauseOnBattery = false
+        Settings.batteryOnDemand = false
+        Settings.pauseLowPower = false
+
+        let editor = Editor("We should", isPractice: false)
+        let ctrl = Controller(llm: editor, readContext: { editor.field }, readSelection: { nil },
+                              isSecureInput: { false }, postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+
+        // Window move while suggestion is visible dismisses overlay immediately.
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.first)(" check the report.")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " check the report.")
+        ctrl.handleWindowEvent(.windowMoved(nil))
+        XCTAssertNil(ctrl.suggestion)
+
+        // Window resize while generation is in flight invalidates the late response.
+        ctrl.trigger()
+        let lateReply = try XCTUnwrap(editor.replies.last)
+        ctrl.handleWindowEvent(.windowResized(nil))
+        lateReply(" late response.")
+        await drainMainQueue()
+        XCTAssertNil(ctrl.suggestion)
+
+        // Same focused element notification preserves active suggestion; different element resets it.
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.last)(" stay active.")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " stay active.")
+        ctrl.handleWindowEvent(.focusedElementChanged(editor.field.element))
+        XCTAssertEqual(ctrl.suggestion, " stay active.")
+
+        let otherElement = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier + 1)
+        ctrl.handleWindowEvent(.focusedElementChanged(otherElement))
+        XCTAssertNil(ctrl.suggestion)
+
+        // Window miniaturization also cancels active suggestions.
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.last)(" minimize test.")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " minimize test.")
+        ctrl.handleWindowEvent(.windowMiniaturized(nil))
+        XCTAssertNil(ctrl.suggestion)
+    }
+
+    @MainActor
+    func testUnrelatedWindowResizeMoveAndMiniaturizeDoNotDisturbActiveSuggestionOrTyping() async throws {
+        let savedRecord = Settings.recordWriting
+        let savedDebounce = Settings.debounceMs
+        defer { Settings.recordWriting = savedRecord; Settings.debounceMs = savedDebounce }
+        Settings.recordWriting = false
+        Settings.debounceMs = 40
+        Settings.enabled = true
+        Settings.appRules = ["test.editor": true]
+        Settings.pauseOnBattery = false
+        Settings.batteryOnDemand = false
+        Settings.pauseLowPower = false
+
+        let editor = Editor("We should", isPractice: false)
+        let otherWindowEl = AXUIElementCreateApplication(getpid() + 1)
+        var sameWindowChecks = 0
+        let ctrl = Controller(llm: editor, readContext: { editor.field }, readSelection: { nil },
+                              isSecureInput: { false }, sameWindow: { _, _ in sameWindowChecks += 1; return false },
+                              postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.first)(" check the report.")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " check the report.")
+
+        ctrl.handleWindowEvent(.windowResized(otherWindowEl))
+        ctrl.handleWindowEvent(.windowMoved(otherWindowEl))
+        ctrl.handleWindowEvent(.windowMiniaturized(otherWindowEl))
+        XCTAssertEqual(sameWindowChecks, 3)
+        XCTAssertEqual(ctrl.suggestion, " check the report.")
+        XCTAssertEqual(ctrl.finalSuggestion, " check the report.")
+
+        // Typing with a pending debounce is also undisturbed by unrelated window resize.
+        XCTAssertFalse(try consumes(0, in: ctrl, text: "a"))
+        ctrl.handleWindowEvent(.windowResized(otherWindowEl))
+        XCTAssertEqual(sameWindowChecks, 4)
+        let deadline = Date().addingTimeInterval(1.0)
+        while editor.replies.count < 2 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(editor.replies.count, 2)
+
+        // After focus clears lastContext, an unrelated move or minimize before the first field read must NOT cancel the pending first suggestion.
+        ctrl.resetWritingContext()
+        XCTAssertFalse(try consumes(0, in: ctrl, text: "a"))
+        ctrl.handleWindowEvent(.windowMoved(otherWindowEl))
+        ctrl.handleWindowEvent(.windowMiniaturized(otherWindowEl))
+        let firstReadDeadline = Date().addingTimeInterval(1.0)
+        while editor.replies.count < 3 && Date() < firstReadDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(editor.replies.count, 3)
+    }
+
+    @MainActor
+    func testActiveWindowResizePreservesDebounceAndVerifyWorkAndDismissesVisibleOverlay() async throws {
+        let savedRecord = Settings.recordWriting
+        let savedDebounce = Settings.debounceMs
+        defer { Settings.recordWriting = savedRecord; Settings.debounceMs = savedDebounce }
+        Settings.recordWriting = false
+        Settings.debounceMs = 40
+        Settings.enabled = true
+        Settings.appRules = ["test.editor": true]
+        Settings.pauseOnBattery = false
+        Settings.batteryOnDemand = false
+        Settings.pauseLowPower = false
+        Settings.resetStats()
+
+        let editor = Editor("We should", isPractice: false)
+        let ctrl = Controller(llm: editor, readContext: { editor.field }, readSelection: { nil },
+                              isSecureInput: { false }, sameWindow: { _, _ in true }, commitDelayMs: 60_000,
+                              postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+
+        // 1. Active-window resize during pending debounce preserves typing trigger.
+        XCTAssertFalse(try consumes(0, in: ctrl, text: "a"))
+        ctrl.handleWindowEvent(.windowResized(editor.field.element))
+        let deadline = Date().addingTimeInterval(1.0)
+        while editor.replies.isEmpty && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(editor.replies.count, 1)
+
+        // 2. Active-window resize during verifyWork / pendingInsertions preserves remainder and pending commits.
+        try XCTUnwrap(editor.replies.first)(" check the report.")
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(48, in: ctrl))
+        XCTAssertEqual(ctrl.suggestion, " the report.")
+        ctrl.handleWindowEvent(.windowResized(editor.field.element))
+        XCTAssertEqual(ctrl.suggestion, " the report.")
+        editor.field = editor.field.inserting(" check")
+        ctrl.verifyPendingCommits()
+        XCTAssertEqual(Settings.accepted, 1)
+        XCTAssertEqual(Settings.wordsAccepted, 1)
+
+        // 3. Active-window resize with a visible overlay (and no verifyWork) dismisses overlay without clearing pending commits.
+        Settings.resetStats()
+        ctrl.dismiss()
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.last)(" review")
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(48, in: ctrl, flags: .maskAlternate))   // queues pending commit, clears verifyWork
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.last)(" tomorrow.")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " tomorrow.")
+        ctrl.handleWindowEvent(.windowResized(editor.field.element))
+        XCTAssertNil(ctrl.suggestion)
+        editor.field = editor.field.inserting(" review")
+        ctrl.verifyPendingCommits()
+        XCTAssertEqual(Settings.accepted, 1)
+        XCTAssertEqual(Settings.wordsAccepted, 1)
+    }
+
+    @MainActor
+    func testRepeatedSameFocusedElementInvalidatesDomainCacheWhilePreservingSuggestion() async throws {
+        let savedRecord = Settings.recordWriting
+        let savedDomain = Settings.domainRules
+        let savedScreen = Settings.domainScreenRules
+        let savedRec = Settings.domainRecordRules
+        defer {
+            Settings.recordWriting = savedRecord
+            Settings.domainRules = savedDomain
+            Settings.domainScreenRules = savedScreen
+            Settings.domainRecordRules = savedRec
+            AX.invalidateDomainCache()
+        }
+        Settings.recordWriting = false
+        Settings.domainRules = [:]
+        Settings.domainScreenRules = [:]
+        Settings.domainRecordRules = [:]
+        Settings.enabled = true
+        Settings.appRules = ["test.editor": true]
+        Settings.pauseOnBattery = false
+        Settings.batteryOnDemand = false
+        Settings.pauseLowPower = false
+        AX.invalidateDomainCache()
+
+        let editor = Editor("We should", isPractice: false)
+        let ctrl = Controller(llm: editor, readContext: { editor.field }, readSelection: { nil },
+                              isSecureInput: { false }, postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+
+        var lookups = 0
+        let first = AX.resolveWebInfo(of: editor.field.element, title: "Tab") {
+            lookups += 1
+            return .web(domain: "allowed.example")
+        }
+        XCTAssertEqual(first, .web(domain: "allowed.example"))
+        XCTAssertEqual(lookups, 1)
+        // Confirm cache hit prior to focusedElementChanged.
+        let cached = AX.resolveWebInfo(of: editor.field.element, title: "Tab") {
+            lookups += 1
+            return .web(domain: "other.example")
+        }
+        XCTAssertEqual(cached, .web(domain: "allowed.example"))
+        XCTAssertEqual(lookups, 1)
+
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.first)(" stay active.")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " stay active.")
+
+        ctrl.handleWindowEvent(.focusedElementChanged(editor.field.element))
+        XCTAssertEqual(ctrl.suggestion, " stay active.")
+
+        // Domain cache must have been invalidated even though the same element kept the suggestion alive.
+        let refreshed = AX.resolveWebInfo(of: editor.field.element, title: "Tab") {
+            lookups += 1
+            return .web(domain: "bank.example")
+        }
+        XCTAssertEqual(refreshed, .web(domain: "bank.example"))
+        XCTAssertEqual(lookups, 2)
+    }
+
+    @MainActor
+    func testPreviewWithdrawalHidesEarlierPreviewAndStillAllowsFinalSuggestion() async throws {
+        let savedRecord = Settings.recordWriting
+        defer { Settings.recordWriting = savedRecord }
+        Settings.recordWriting = false
+        Settings.enabled = true
+        Settings.maxTokens = 32
+        Settings.appRules = ["test.editor": true]
+        Settings.pauseOnBattery = false
+        Settings.batteryOnDemand = false
+        Settings.pauseLowPower = false
+        Settings.resetStats()
+
+        let editor = Editor("We should", isPractice: false)
+        let ctrl = Controller(llm: editor, readContext: { editor.field }, readSelection: { nil },
+                              isSecureInput: { false }, postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+
+        ctrl.trigger()
+        let preview = try XCTUnwrap(editor.previews.first ?? nil)
+        let done = try XCTUnwrap(editor.replies.first)
+
+        preview(" review")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " review")
+        XCTAssertNil(ctrl.finalSuggestion)
+        XCTAssertEqual(Settings.shown, 1)
+
+        // Explicit withdrawal hides preview without cancelling the in-flight request/retry.
+        preview("")
+        await drainMainQueue()
+        XCTAssertNil(ctrl.suggestion)
+        XCTAssertNil(ctrl.finalSuggestion)
+
+        // Final suggestion (e.g. from retry) still arrives and displays cleanly without double-counting shown.
+        done(" check the report.")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.finalSuggestion, " check the report.")
+        XCTAssertEqual(Settings.shown, 1)
+        XCTAssertTrue(try consumes(48, in: ctrl))
+        XCTAssertEqual(editor.inserted, " check")
+
+        // Pressing Tab right after explicit withdrawal cannot accept the withdrawn preview.
+        let tabEditor = Editor("We should", isPractice: false)
+        let tabCtrl = Controller(llm: tabEditor, readContext: { tabEditor.field }, readSelection: { nil },
+                                 isSecureInput: { false }, postEvent: tabEditor.receive)
+        defer { tabCtrl.dismiss() }
+        tabCtrl.trigger()
+        let tabPreview = try XCTUnwrap(tabEditor.previews.first ?? nil)
+        tabPreview(" review")
+        await drainMainQueue()
+        XCTAssertEqual(tabCtrl.suggestion, " review")
+        tabPreview("")
+        await drainMainQueue()
+        XCTAssertNil(tabCtrl.suggestion)
+        XCTAssertFalse(try consumes(48, in: tabCtrl))
+        XCTAssertTrue(tabEditor.inserted.isEmpty)
+    }
+
+    @MainActor
+    func testStreamingIncompatibleFinalCompleteConsumptionCancellationAndDelayedAX() async throws {
+        let savedDebounce = Settings.debounceMs
+        defer { Settings.debounceMs = savedDebounce }
+        Settings.debounceMs = 30
+
+        // 1. Incompatible final chunk after type-ahead dismisses and reschedules.
+        let incompatible = Editor("We should")
+        let incompCtrl = controller(incompatible)
+        incompCtrl.trigger()
+        try XCTUnwrap(incompatible.previews.first ?? nil)(" review")
+        await drainMainQueue()
+        XCTAssertFalse(try consumes(49, in: incompCtrl, text: " "))
+        incompatible.field = incompatible.field.inserting(" ")
+        XCTAssertFalse(try consumes(15, in: incompCtrl, text: "r"))
+        incompatible.field = incompatible.field.inserting("r")
+        XCTAssertEqual(incompCtrl.suggestion, "eview")
+        try XCTUnwrap(incompatible.replies.first)(" check the report.")
+        await drainMainQueue()
+        XCTAssertNil(incompCtrl.suggestion)
+        let deadline = Date().addingTimeInterval(1.0)
+        while incompatible.replies.count < 2 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(incompatible.replies.count, 2)
+
+        // 2. Complete consumption of preview via type-ahead dismisses and ignores stale final reply.
+        let consumed = Editor("We should")
+        let consumedCtrl = controller(consumed)
+        consumedCtrl.trigger()
+        try XCTUnwrap(consumed.previews.first ?? nil)(" go")
+        await drainMainQueue()
+        XCTAssertFalse(try consumes(49, in: consumedCtrl, text: " "))
+        consumed.field = consumed.field.inserting(" ")
+        XCTAssertFalse(try consumes(5, in: consumedCtrl, text: "g"))
+        consumed.field = consumed.field.inserting("g")
+        XCTAssertEqual(consumedCtrl.suggestion, "o")
+        XCTAssertFalse(try consumes(31, in: consumedCtrl, text: "o"))
+        consumed.field = consumed.field.inserting("o")
+        XCTAssertNil(consumedCtrl.suggestion)
+        try XCTUnwrap(consumed.replies.first)(" go now.")
+        await drainMainQueue()
+        XCTAssertNil(consumedCtrl.suggestion)
+
+        // 3. Cancellation during streaming suppresses late preview and final reply.
+        let cancelled = Editor("We should")
+        let cancelCtrl = controller(cancelled)
+        cancelCtrl.trigger()
+        let cancelPreview = try XCTUnwrap(cancelled.previews.first ?? nil)
+        let cancelDone = try XCTUnwrap(cancelled.replies.first)
+        cancelPreview(" review")
+        await drainMainQueue()
+        XCTAssertEqual(cancelCtrl.suggestion, " review")
+        cancelCtrl.dismiss()
+        cancelPreview(" review soon")
+        cancelDone(" review soon.")
+        await drainMainQueue()
+        XCTAssertNil(cancelCtrl.suggestion)
+
+        // 4. Delayed AX updates during streaming, preview withdrawal, and final reply.
+        let delayed = Editor("We should")
+        let delayCtrl = Controller(llm: delayed, readContext: { delayed.field }, readSelection: { nil },
+                                   isSecureInput: { false }, typeAheadVerifyDelayMs: 60_000, postEvent: delayed.receive)
+        defer { delayCtrl.dismiss() }
+        delayCtrl.trigger()
+        let delayPreview = try XCTUnwrap(delayed.previews.first ?? nil)
+        let delayDone = try XCTUnwrap(delayed.replies.first)
+        delayPreview(" review")
+        await drainMainQueue()
+        XCTAssertFalse(try consumes(49, in: delayCtrl, text: " "))
+        // Intentionally do not update delayed.field yet so AX lags behind.
+        delayPreview(" review the")
+        await drainMainQueue()
+        XCTAssertEqual(delayCtrl.suggestion, "review the")
+        delayPreview("")
+        await drainMainQueue()
+        XCTAssertNil(delayCtrl.suggestion)
+        delayDone(" review the report.")
+        await drainMainQueue()
+        XCTAssertEqual(delayCtrl.finalSuggestion, "review the report.")
+    }
+
+    @MainActor
+    func testWindowObserverFailedPartialRegistrationShutdownOrderAndStaleCallbacks() {
+        final class MockHandle {
+            let pid: pid_t
+            let token: UInt64
+            let deliver: (UInt64, String, AXUIElement) -> Void
+            init(pid: pid_t, token: UInt64, deliver: @escaping (UInt64, String, AXUIElement) -> Void) {
+                self.pid = pid; self.token = token; self.deliver = deliver
+            }
+        }
+        var log: [String] = []
+        var createdHandles: [MockHandle] = []
+        var notificationResults: [String: AXError] = [:]
+        let backend = AX.ObserverBackend(
+            create: { pid, deliver, token in
+                let handle = MockHandle(pid: pid, token: token, deliver: deliver)
+                createdHandles.append(handle)
+                log.append("create:\(pid)")
+                return handle
+            },
+            addNotification: { _, name in
+                log.append("add:\(name)")
+                return notificationResults[name] ?? .cannotComplete
+            },
+            addSource: { _ in log.append("addSource") },
+            removeSource: { _ in log.append("removeSource") },
+            removeNotification: { _, name in log.append("remove:\(name)") }
+        )
+        var events: [String] = []
+        let observer = AX.WindowObserver(backend: backend) { event in
+            switch event {
+            case .windowMoved: events.append("moved")
+            case .windowResized: events.append("resized")
+            case .windowMiniaturized: events.append("miniaturized")
+            case .focusedWindowChanged: events.append("focusedWindow")
+            case .focusedElementChanged: events.append("focusedElement")
+            }
+        }
+        let testPID = getpid() + 1000
+        let fakeEl = AXUIElementCreateApplication(testPID)
+
+        // All notifications fail: PID is not locked in and source is not added so retry works.
+        observer.observe(pid: testPID)
+        XCTAssertEqual(observer.observedPID, 0)
+        XCTAssertFalse(log.contains("addSource"))
+
+        // Partial registration succeeds on retry.
+        log.removeAll()
+        notificationResults = [
+            kAXMovedNotification: .success,
+            kAXResizedNotification: .notificationAlreadyRegistered,
+        ]
+        observer.observe(pid: testPID)
+        XCTAssertEqual(observer.observedPID, testPID)
+        XCTAssertEqual(log.last, "addSource")
+
+        let activeHandle = createdHandles.last!
+        activeHandle.deliver(activeHandle.token, kAXMovedNotification, fakeEl)
+        activeHandle.deliver(activeHandle.token, kAXResizedNotification, fakeEl)
+        XCTAssertEqual(events, ["moved", "resized"])
+
+        // Shutdown removes runloop source FIRST, then only the registered notifications.
+        log.removeAll()
+        observer.stop()
+        XCTAssertEqual(observer.observedPID, 0)
+        XCTAssertEqual(log, [
+            "removeSource",
+            "remove:\(kAXMovedNotification)",
+            "remove:\(kAXResizedNotification)",
+        ])
+
+        // Obsolete callback from stopped observer is ignored.
+        activeHandle.deliver(activeHandle.token, kAXMovedNotification, fakeEl)
+        XCTAssertEqual(events, ["moved", "resized"])
+    }
+
+    func testCoreAIStreamBufferProcessesChunksArrivingDuringPreviewImmediately() {
+        var previews: [String] = []
+        let secondPreviewArrived = DispatchSemaphore(value: 0)
+        weak var bufferRef: CoreAIEngine.StreamBuffer?
+        let buffer = CoreAIEngine.StreamBuffer(preview: { chunk in
+            previews.append(chunk)
+            if previews.count == 1 {
+                let delivered = DispatchSemaphore(value: 0)
+                DispatchQueue.global().async {
+                    bufferRef?.append(text: "world ", isFinal: false)
+                    delivered.signal()
+                }
+                delivered.wait()
+            } else if previews.count == 2 {
+                secondPreviewArrived.signal()
+            }
+        }, parseJSON: false)
+        bufferRef = buffer
+
+        let finished = DispatchSemaphore(value: 0)
+        var output = ""
+        DispatchQueue.global().async {
+            output = (try? buffer.wait()) ?? ""
+            finished.signal()
+        }
+
+        buffer.append(text: "hello ", isFinal: false)
+        XCTAssertEqual(secondPreviewArrived.wait(timeout: .now() + 2), .success)
+        buffer.append(text: "today.", isFinal: true)
+        XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+        withExtendedLifetime(buffer) {
+            XCTAssertEqual(previews, ["hello", "hello world"])
+            XCTAssertEqual(output, "hello world today.")
+        }
+    }
+
+    @MainActor
+    func testProgressiveStreamingGrowsWordByWordAndPreservesTypeAheadWithoutDoubleCounting() async throws {
+        let savedRecord = Settings.recordWriting
+        defer { Settings.recordWriting = savedRecord }
+        Settings.recordWriting = false
+        Settings.enabled = true
+        Settings.maxTokens = 32
+        Settings.appRules = ["test.editor": true]
+        Settings.pauseOnBattery = false
+        Settings.batteryOnDemand = false
+        Settings.pauseLowPower = false
+        Settings.resetStats()
+
+        final class ProgressiveLLM: SuggestionSource {
+            var preview: ((String) -> Void)?
+            var done: ((String?) -> Void)?
+            func complete(for field: FieldContext, screen: String?, preview: ((String) -> Void)?, completion: @escaping (String?) -> Void) {
+                self.preview = preview
+                self.done = completion
+            }
+            func cancel() {}
+            func list(system: String, user: String, count: Int, completion: @escaping ([String]) -> Void) { completion([]) }
+            func cancelList() {}
+        }
+
+        let editor = Editor("We should", isPractice: false)
+        let source = ProgressiveLLM()
+        let ctrl = Controller(llm: source, readContext: { editor.field }, readSelection: { nil },
+                              isSecureInput: { false }, postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+
+        ctrl.trigger()
+        let preview = try XCTUnwrap(source.preview)
+        let done = try XCTUnwrap(source.done)
+
+        preview(" meet")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " meet")
+        XCTAssertNil(ctrl.finalSuggestion)
+        XCTAssertEqual(Settings.shown, 1)
+
+        preview(" meet soon")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " meet soon")
+        XCTAssertNil(ctrl.finalSuggestion)
+        XCTAssertEqual(Settings.shown, 1)
+
+        // User types " m" while streaming is still in progress.
+        XCTAssertFalse(try consumes(49, in: ctrl, text: " "))
+        editor.field = editor.field.inserting(" ")
+        XCTAssertFalse(try consumes(46, in: ctrl, text: "m"))
+        editor.field = editor.field.inserting("m")
+        XCTAssertEqual(ctrl.suggestion, "eet soon")
+
+        preview(" meet soon to")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, "eet soon to")
+        XCTAssertNil(ctrl.finalSuggestion)
+
+        done(" meet soon to discuss.")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.finalSuggestion, "eet soon to discuss.")
+        XCTAssertEqual(Settings.shown, 1)
     }
 }

@@ -114,12 +114,22 @@ final class History {
 
     var count: Int { entries.count }
     func count(app: String) -> Int { entries.filter { $0.app == app }.count }
+    func count(domain: String) -> Int {
+        let host = Settings.canonicalHost(domain)
+        return entries.filter { $0.domain == host }.count
+    }
 
     @discardableResult
     func deleteAll() -> Bool { remove { _ in true } }
 
     @discardableResult
     func delete(app: String) -> Bool { remove { $0.app == app } }
+
+    @discardableResult
+    func delete(domain: String) -> Bool {
+        let host = Settings.canonicalHost(domain)
+        return remove { $0.domain == host }
+    }
 
     @discardableResult
     func delete(_ selection: [Entry]) -> Bool {

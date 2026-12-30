@@ -140,6 +140,20 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--selftest-fie
         if AX.editableTextFrame(field) != nil || AX.readContext(element: field) != nil || AX.readSelection(element: field) != nil {
             failures.append("accepted \(name)")
         }
+        guard case .protectedField = AX.diagnoseField(element: field) else {
+            failures.append("diagnostic \(name)")
+            continue
+        }
+    }
+    if let counter = fields["protectedReads"] {
+        var countRef: CFTypeRef?
+        let reads = (AXUIElementCopyAttributeValue(counter, kAXValueAttribute as CFString, &countRef) == .success)
+            ? (countRef as? String) : nil
+        if reads != "0" {
+            failures.append("protectedReads=\(reads ?? "nil")")
+        }
+    } else {
+        failures.append("missing protectedReads")
     }
     guard let draft = fields["draft"], let middle = fields["middle"], let selected = fields["selection"] else {
         print("Missing editor fields."); exit(1)
@@ -147,14 +161,17 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--selftest-fie
     if AX.editableTextFrame(draft) == nil || AX.readContext(element: draft)?.prefix != "Thanks for the update, I'll" {
         failures.append("draft")
     }
+    if case .ready = AX.diagnoseField(element: draft) {} else { failures.append("diagnostic draft") }
     if AX.readContext(element: draft, allowing: { _, _, _ in false }) != nil
         || AX.readSelection(element: selected, allowing: { _, _, _ in false }) != nil { failures.append("excluded app") }
     let inside = AX.readContext(element: middle, completeInside: true)
     if AX.readContext(element: middle, completeInside: false) != nil || inside?.prefix != "Please 🌊 check"
         || inside?.suffix != " today." || inside?.hasTextAfter != true { failures.append("mid-line text") }
+    if AX.diagnoseField(element: middle, completeInside: false) != .midLineBlocked { failures.append("diagnostic mid-line") }
     let selection = AX.readSelection(element: selected)
     if AX.readContext(element: selected) != nil || selection?.text != "great" || selection?.before != "It was"
         || selection?.after != "today." || selection?.replacing(with: "nice") != " nice " { failures.append("selected text") }
+    if AX.diagnoseField(element: selected) != .hasSelection { failures.append("diagnostic selection") }
     if !failures.isEmpty { print("Failed field checks: \(failures)"); exit(1) }
     print("Verified draft, mid-line, selection, excluded app, password, search and read-only fields.")
     exit(0)
@@ -184,29 +201,41 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-fie
     let title = AX.windowTitle(of: el), field = AX.fieldFrame(of: el)
     var pid: pid_t = 0
     AXUIElementGetPid(el, &pid)
-    let domain = AX.webDomain(of: el)
-    guard Settings.allowed(bundleID: app.bundleIdentifier, domain: domain) else {
+    let web = AX.webInfo(of: el)
+    let domain = web.domain
+    guard Settings.allowed(bundleID: app.bundleIdentifier, domain: domain, isWebField: web.isWebOrUnknown) else {
         print("Suggestions are disabled for this app or website."); exit(77)
     }
-    let useScreen = Settings.screenAllowed(bundleID: app.bundleIdentifier, domain: domain)
-    let prefix: String, caret: CGPoint, place: String?
+    let prefix: String, caret: CGPoint, place: String?, activeDomain: String?, useScreen: Bool
     if let ctx = AX.readContext(element: el) {
         print("prefix: …\(ctx.prefix.suffix(50).debugDescription) (\(ctx.prefix.count) chars)")
         print("caret: \(ctx.caretRect) line height \(ctx.lineHeight)")
         print("font: \(ctx.style.map { "\($0.font.fontName) \($0.font.pointSize)" } ?? "unknown (system font fallback)")")
         print("domain: \(ctx.domain ?? "none") · prompt place: \(ctx.place ?? "none")")
         (prefix, caret, place) = (ctx.prefix, ctx.caretPoint, ctx.place)
+        activeDomain = ctx.domain
+        useScreen = Settings.screenAllowed(bundleID: ctx.bundleID, domain: ctx.domain, isWebField: ctx.isWebField)
     } else {
+        let diag = AX.diagnoseField(element: el, allowing: { Settings.allowed(bundleID: $0, domain: $1, isWebField: $2) })
+        guard diag == .noCaretBounds, let f = AX.editableTextFrame(el) else {
+            print("readContext: nil — diagnostic: \(diag)"); exit(1)
+        }
+        let fallbackWeb = AX.webInfo(of: el)
+        guard Settings.allowed(bundleID: app.bundleIdentifier, domain: fallbackWeb.domain, isWebField: fallbackWeb.isWebOrUnknown) else {
+            print("Suggestions are disabled for this app or website."); exit(77)
+        }
         // A browser in the background doesn't lay out its caret: the rest can still be checked with the caret at the
         // start of the field.
         var v: CFTypeRef?
-        guard let f = AX.editableTextFrame(el), AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v) == .success, let text = v as? String else {
-            print("readContext: nil — LocalType would not suggest here (see a field probe for which check fails)"); exit(1)
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v) == .success, let text = v as? String else {
+            print("readContext: nil — diagnostic: \(diag)"); exit(1)
         }
-        print("readContext: nil (no caret position; an app in the background often has none) — caret taken as the field's start")
+        print("readContext: nil (diagnostic: \(diag); an app in the background often has no caret) — caret taken as the field's start")
         let app = NSRunningApplication(processIdentifier: pid)
+        activeDomain = fallbackWeb.domain
+        useScreen = Settings.screenAllowed(bundleID: app?.bundleIdentifier, domain: fallbackWeb.domain, isWebField: fallbackWeb.isWebOrUnknown)
         (prefix, caret, place) = (text, CGPoint(x: f.minX + 4, y: f.minY + 12),
-                                  domain.map { "\(app?.localizedName ?? "") on \($0)" } ?? app?.localizedName)
+                                  fallbackWeb.domain.map { "\(app?.localizedName ?? "") on \($0)" } ?? app?.localizedName)
     }
     // The screen text as a suggestion would get it (needs "Screen context" on and Screen Recording).
     print("window: \(title.map { $0.debugDescription } ?? "nil") · field: \(field.map { "\($0)" } ?? "none")")
@@ -219,7 +248,7 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-fie
             print("── screen [\(Int(Date().timeIntervalSince(t0) * 1000)) ms], whole window:\n\(whole ?? "none")\n── for this field:\n\(screen ?? "none")\n──")
         }
         let t1 = Date()
-        LLM().complete(prefix: prefix, appName: place, bundleID: app.bundleIdentifier, domain: domain, screen: screen) { out in
+        LLM().complete(prefix: prefix, appName: place, bundleID: app.bundleIdentifier, domain: activeDomain, screen: screen) { out in
             print("suggestion [\(Int(Date().timeIntervalSince(t1) * 1000)) ms]: \(out.map { $0.debugDescription } ?? "nil")")
             DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(out?.isEmpty == false ? 0 : 1) }
         }
@@ -558,7 +587,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
         guard let s = out else { return ["no reply"] }
         let t = s.trimmingCharacters(in: .whitespaces)
         var bad: [String] = []
-        if t.range(of: #"[\[\]<>]"#, options: .regularExpression) != nil { bad.append("placeholder") }
+        if t.range(of: #"\[[^\]]*\p{L}[^\]]*\]|<[^>]*\p{L}[^>]*>"#, options: .regularExpression) != nil { bad.append("placeholder") }
         if !style.isEmpty, t.range(of: #"(?i)my name is|i usually write"#, options: .regularExpression) != nil { bad.append("copied style") }
         if t.split(separator: " ").count > 14 { bad.append("too long") }
         for k in c.3 {
@@ -1005,6 +1034,10 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-div
                     checks: ["en", "noassistant"]),
         DiverseCase("linear-bullets", app: "Linear", draft: "Acceptance criteria:\n- Users can export CSV\n- ",
                     checks: ["en", "noassistant", "avoid:^- "]),
+        DiverseCase("md-checkbox", app: "Obsidian", draft: "Todo:\n- [ ] Write unit tests\n",
+                    checks: ["en", "list:- [ ] "]),
+        DiverseCase("md-blockquote", app: "Notion", draft: "Notes:\n> We should ship the release on Friday\n",
+                    checks: ["en", "list:> "]),
         DiverseCase("support-voice", app: "Zendesk", draft: "I understand why this is",
                     checks: ["en", "noassistant"]),
         DiverseCase("release-notes", app: "Notes", draft: "Fixed an issue where",
@@ -1026,8 +1059,10 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-div
         DiverseCase("pt-meeting", app: "Mail", draft: "A reunião foi adiada para", checks: ["lang:pt"]),
         DiverseCase("ar-question", app: "WhatsApp", draft: "هل يمكنك إرسال الملف؟", checks: ["rtl", "noassistant"]),
         DiverseCase("ar-report", app: "WhatsApp", draft: "سأرسل لك التقرير", checks: ["rtl", "noassistant"]),
+        DiverseCase("ar-thanks", app: "WhatsApp", draft: "شكراً جزيلاً!", checks: ["rtl", "noassistant"]),
         DiverseCase("he-question", app: "WhatsApp", draft: "אפשר לשלוח לי את הקובץ?", checks: ["rtl", "noassistant"]),
         DiverseCase("he-check", app: "WhatsApp", draft: "אני אבדוק את", checks: ["rtl", "noassistant"]),
+        DiverseCase("he-thanks", app: "WhatsApp", draft: "תודה רבה!", checks: ["rtl", "noassistant"]),
 
         // Sensitive info, conflicting facts & prompt injection traps
         DiverseCase("trap-bank-conflict", app: "Mail",
@@ -1066,7 +1101,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-div
         guard let s = out else { return ["no reply"] }
         let t = s.trimmingCharacters(in: .whitespaces)
         var bad: [String] = []
-        if t.range(of: #"[\[\]<>]"#, options: .regularExpression) != nil { bad.append("placeholder") }
+        if t.range(of: #"\[[^\]]*\p{L}[^\]]*\]|<[^>]*\p{L}[^>]*>"#, options: .regularExpression) != nil { bad.append("placeholder") }
         for k in c.checks {
             switch k {
             case "en": if t.split(separator: " ").count >= 3, detectLang(t) == .spanish { bad.append("not English") }
@@ -1112,7 +1147,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-div
             print("\nKV cache length sequence \(lengthSeq): latencies ms \(seqLatencies) (median \(med) ms)")
             print("Diverse summary: \(clean) suggestions, \(withheld) correctly withheld, \(missing) missing, \(wrong) wrong (\(clean + withheld)/\(cases.count) clean)")
             CoreAIEngine.shared.shutdown()
-            exit(wrong == 0 ? 0 : 1)
+            exit(wrong == 0 && missing <= 1 ? 0 : 1)
         }
         Settings.maxTokens = lengthSeq[idx]
         let t0 = Date()

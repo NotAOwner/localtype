@@ -135,6 +135,50 @@ final class StartupTests: IsolatedSettingsTestCase {
     }
 
     @MainActor
+    func testMenuDiagnosticsPerSiteLengthAndRecordingControls() throws {
+        _ = NSApplication.shared
+        Settings.enabled = true
+        Settings.completeInside = false
+        Settings.recordWriting = true
+        Settings.maxTokens = 12
+        Settings.appRules = ["com.google.Chrome": true]
+        Settings.domainRules = ["example.test": true]
+        Settings.domainLengths = [:]
+        Settings.domainRecordRules = [:]
+
+        let delegate = AppDelegate()
+        let menu = delegate.makeMenu()
+        menu.delegate = nil
+
+        // Actionable mid-line diagnostic displays in the menu and clicking it enables mid-line completions.
+        delegate.updateMenu(words: 3, bundleID: "com.google.Chrome", name: "Chrome",
+                            domain: "mail.example.test", diagnostic: .midLineBlocked)
+        let notice = try XCTUnwrap(menu.items.first { $0.attributedTitle?.string.contains("mid-line off") == true })
+        XCTAssertFalse(notice.isHidden)
+        XCTAssertTrue(notice.isEnabled)
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(notice.action), to: notice.target, from: notice))
+        XCTAssertTrue(Settings.completeInside)
+
+        // Length submenu updates the inherited matching website rule key.
+        let lengthMenuItem = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("Completion Length for example.test") })
+        XCTAssertFalse(lengthMenuItem.isHidden)
+        let shortItem = try XCTUnwrap(lengthMenuItem.submenu?.items.first { $0.tag == 6 })
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(shortItem.action), to: shortItem.target, from: shortItem))
+        XCTAssertEqual(Settings.domainLengths["example.test"], 6)
+
+        // Recording toggle disables recording on the matching website rule key.
+        let recItem = try XCTUnwrap(menu.item(withTitle: "Disable Recording on example.test"))
+        XCTAssertFalse(recItem.isHidden)
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(recItem.action), to: recItem.target, from: recItem))
+        XCTAssertEqual(Settings.domainRecordRules["example.test"], false)
+
+        // Ready diagnostic hides the field notice.
+        delegate.updateMenu(words: 3, bundleID: "com.google.Chrome", name: "Chrome",
+                            domain: "mail.example.test", diagnostic: .ready(appName: "Chrome", domain: "mail.example.test"))
+        XCTAssertTrue(notice.isHidden)
+    }
+
+    @MainActor
     func testAccessoryButtonUsesVisiblePortionOfFieldsOnEitherDisplay() {
         _ = NSApplication.shared
         _ = AccessoryButton.shared
@@ -296,5 +340,103 @@ final class StartupTests: IsolatedSettingsTestCase {
         // Sensitive password manager without explicit opt-in hides the toggle.
         delegate.updateMenu(words: 0, bundleID: "com.apple.Passwords", name: "Passwords", domain: nil)
         XCTAssertTrue(appScreen.isHidden)
+    }
+
+    @MainActor
+    func testMenuUnknownWebContextInheritedRuleKeysLengthFallbackAndSensitiveApps() throws {
+        _ = NSApplication.shared
+        Settings.enabled = true
+        Settings.useScreen = true
+        Settings.recordWriting = true
+        Settings.maxTokens = 12
+        Settings.appRules = ["com.google.Chrome": true]
+        Settings.appLengths = ["com.google.Chrome": 6]
+        Settings.domainRules = ["example.test": true]
+        Settings.domainLengths = ["mail.example.test": 32]
+        Settings.domainScreenRules = ["bank.example.test": false, "mail.example.test": false]
+        Settings.domainRecordRules = ["bank.example.test": false, "work.mail.example.test": false]
+
+        let delegate = AppDelegate()
+        let menu = delegate.makeMenu()
+        menu.delegate = nil
+
+        // 1. Unknown website context hides site/length/instructions and pauses screen & recording controls cleanly.
+        delegate.updateMenu(words: 4, bundleID: "com.google.Chrome", name: "Chrome",
+                            domain: nil, webContext: .unknown, diagnostic: .unknownWebContext)
+        let screenItem = try XCTUnwrap(menu.item(withTitle: "Screen Context Paused (website URL unavailable)"))
+        let recItem = try XCTUnwrap(menu.item(withTitle: "Recording Paused (website URL unavailable)"))
+        XCTAssertFalse(screenItem.isHidden)
+        XCTAssertFalse(screenItem.isEnabled)
+        XCTAssertNil(screenItem.action)
+        XCTAssertFalse(recItem.isHidden)
+        XCTAssertFalse(recItem.isEnabled)
+        XCTAssertNil(recItem.action)
+        XCTAssertTrue(menu.items.filter { $0.title.contains(" on ") }.allSatisfy(\.isHidden))
+        XCTAssertTrue(menu.items.filter { $0.title.hasPrefix("Completion Length") }.allSatisfy(\.isHidden))
+        XCTAssertTrue(menu.items.filter { $0.title.contains("Instructions") }.allSatisfy(\.isHidden))
+
+        // 2. Switching back to a native field restores enabled actions and shows global length fallback ("Medium").
+        delegate.updateMenu(words: 4, bundleID: "com.google.Chrome", name: "Chrome",
+                            domain: nil, webContext: .native)
+        XCTAssertFalse(screenItem.isHidden)
+        XCTAssertTrue(screenItem.isEnabled)
+        XCTAssertNotNil(screenItem.action)
+        XCTAssertEqual(screenItem.title, "Disable Screen Context in Chrome")
+        XCTAssertFalse(recItem.isHidden)
+        XCTAssertTrue(recItem.isEnabled)
+        XCTAssertNotNil(recItem.action)
+        XCTAssertEqual(recItem.title, "Disable Recording in Chrome")
+        let appLengthItem = try XCTUnwrap(menu.item(withTitle: "Completion Length for Chrome (Short)"))
+        XCTAssertFalse(appLengthItem.isHidden)
+        XCTAssertEqual(appLengthItem.submenu?.items.first?.title, "Use Default (Medium)")
+
+        // 3. Switching to a subdomain resolves each distinct inherited rule key and uses Chrome's app override ("Short") as fallback.
+        delegate.updateMenu(words: 4, bundleID: "com.google.Chrome", name: "Chrome",
+                            domain: "work.mail.example.test", webContext: .web(domain: "work.mail.example.test"))
+        let siteItem = try XCTUnwrap(menu.item(withTitle: "Disable on example.test"))
+        XCTAssertFalse(siteItem.isHidden)
+        XCTAssertEqual(appLengthItem.title, "Completion Length for mail.example.test (Long)")
+        XCTAssertFalse(appLengthItem.isHidden)
+        XCTAssertEqual(appLengthItem.submenu?.items.first?.title, "Use Default (Short)")
+        XCTAssertTrue(screenItem.isEnabled)
+        XCTAssertNotNil(screenItem.action)
+        XCTAssertEqual(screenItem.title, "Enable Screen Context on mail.example.test")
+        XCTAssertTrue(recItem.isEnabled)
+        XCTAssertNotNil(recItem.action)
+        XCTAssertEqual(recItem.title, "Enable Recording on work.mail.example.test")
+        let instrItem = try XCTUnwrap(menu.item(withTitle: "Instructions for example.test…"))
+        XCTAssertFalse(instrItem.isHidden)
+
+        // 4. Sensitive app hides site, length, screen, recording, and instructions regardless of web context.
+        for ctx in [AX.WebContext.native, .unknown, .web(domain: "work.mail.example.test")] {
+            delegate.updateMenu(words: 1, bundleID: "com.apple.Passwords", name: "Passwords",
+                                domain: ctx.domain, webContext: ctx)
+            XCTAssertNotNil(menu.item(withTitle: "Enable in Passwords"))
+            XCTAssertTrue(siteItem.isHidden)
+            XCTAssertTrue(appLengthItem.isHidden)
+            XCTAssertTrue(screenItem.isHidden)
+            XCTAssertTrue(recItem.isHidden)
+            XCTAssertTrue(instrItem.isHidden)
+        }
+
+        // 5. Failed focus lookup for an external app resolves to .unknown (never .native).
+        XCTAssertEqual(AppDelegate.resolveMenuWebContext(hasExternalApp: true, focused: nil), .unknown)
+        XCTAssertEqual(AppDelegate.resolveMenuWebContext(hasExternalApp: false, focused: nil), .native)
+
+        // 6. Nested parent website length rule supplies the fallback label when a child website override is removed.
+        Settings.appLengths = ["com.google.Chrome": 64]
+        Settings.domainLengths = ["example.test": 6, "mail.example.test": 32]
+        delegate.updateMenu(words: 2, bundleID: "com.google.Chrome", name: "Chrome",
+                            domain: "mail.example.test", webContext: .web(domain: "mail.example.test"))
+        XCTAssertEqual(appLengthItem.title, "Completion Length for mail.example.test (Long)")
+        XCTAssertEqual(appLengthItem.submenu?.items.first?.title, "Use Default (Short)")
+
+        // 7. Invalid out-of-range stored length values (such as Int.min) cannot overflow label matching.
+        Settings.appLengths = ["com.google.Chrome": Int.min]
+        Settings.domainLengths = ["mail.example.test": Int.min]
+        delegate.updateMenu(words: 2, bundleID: "com.google.Chrome", name: "Chrome",
+                            domain: "mail.example.test", webContext: .web(domain: "mail.example.test"))
+        XCTAssertEqual(appLengthItem.title, "Completion Length for example.test")
+        XCTAssertEqual(appLengthItem.submenu?.items.first?.title, "Use Default (Medium)")
     }
 }

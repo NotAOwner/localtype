@@ -208,6 +208,28 @@ enum Settings {
     static func domainScreenRule(for host: String) -> (domain: String, on: Bool)? {
         matchDomain(host, in: domainScreenRules).map { ($0.domain, $0.value) }
     }
+    /// The most specific website completion-length rule that covers `host`, if any (ignoring out-of-range stored values).
+    static func domainLengthRule(for host: String) -> (domain: String, maxTokens: Int)? {
+        var h = canonicalHost(host)
+        while true {
+            if let v = domainLengths[h], (0...64).contains(v) { return (h, v) }
+            guard let dot = h.firstIndex(of: "."), h[h.index(after: dot)...].contains(".") else { return nil }
+            h = String(h[h.index(after: dot)...])
+        }
+    }
+    /// Effective fallback completion length if `removingDomain` is cleared from `domainLengths`.
+    static func fallbackMaxTokens(bundleID: String?, removingDomain: String) -> Int {
+        var h = canonicalHost(removingDomain)
+        while let dot = h.firstIndex(of: "."), h[h.index(after: dot)...].contains(".") {
+            h = String(h[h.index(after: dot)...])
+            if let v = domainLengths[h], (0...64).contains(v) { return v }
+        }
+        return maxTokens(bundleID: bundleID, domain: nil)
+    }
+    /// The most specific website writing-recording rule that covers `host`, if any.
+    static func domainRecordRule(for host: String) -> (domain: String, on: Bool)? {
+        matchDomain(host, in: domainRecordRules).map { ($0.domain, $0.value) }
+    }
     static var hasDomainCompletionExclusion: Bool { domainRules.values.contains(false) }
 
     static func allowed(bundleID: String?, domain: String? = nil, isWebField: Bool = false) -> Bool {

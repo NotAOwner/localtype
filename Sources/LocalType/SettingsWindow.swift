@@ -10,11 +10,13 @@ private final class FlippedView: NSView { override var isFlipped: Bool { true } 
 
 final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextViewDelegate, NSSearchFieldDelegate {
     static let shared = SettingsWindow()
+    private let stats: Stats
     private let hasSyncKey: () -> Bool
     private let rememberWindow: Bool
 
-    init(rememberWindow: Bool = true, hasSyncKey: @escaping () -> Bool = { Vault.syncKey != nil }) {
+    init(rememberWindow: Bool = true, stats: Stats = .shared, hasSyncKey: @escaping () -> Bool = { Vault.syncKey != nil }) {
         self.rememberWindow = rememberWindow
+        self.stats = stats
         self.hasSyncKey = hasSyncKey
         super.init()
     }
@@ -42,7 +44,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private var textBindings: [ObjectIdentifier: (String) -> Void] = [:]
     private let lengths: [(String, Int)] = [("Current word only", 0), ("Short (~1 – 2 words)", 6), ("Medium (~2 – 4 words)", 12),
                                             ("Long (a phrase)", 32), ("Extra long (a sentence)", 64)]
-    private let delays: [(String, Int)] = [("Fast (100 ms)", 100), ("Balanced (150 ms)", 150),
+    private let delays: [(String, Int)] = [("Instant (75 ms)", 75), ("Fast (100 ms)", 100), ("Balanced (150 ms)", 150),
                                            ("Relaxed (250 ms)", 250), ("Patient (400 ms)", 400)]
 
     /// By name, case-insensitive ("statistics", "App Settings", "app-settings").
@@ -1035,6 +1037,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             st.lineBreakMode = .byTruncatingMiddle
             texts.append(st)
         }
+        for l in texts { l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         let col = NSStackView(views: texts)
         col.orientation = .vertical
         col.alignment = .leading
@@ -1042,7 +1045,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         col.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        for c in controls { c.setContentHuggingPriority(.required, for: .horizontal) }
+        for c in controls {
+            c.setContentHuggingPriority(.required, for: .horizontal)
+            c.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
         let h = NSStackView(views: [img, col, spacer] + controls)
         h.orientation = .horizontal
         h.alignment = .centerY
@@ -1295,17 +1301,19 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             .union(Settings.domainRecordRules.keys)
             .sorted()
         var siteRows: [NSView] = siteKeys.map { domain in
+            let n = History.shared.count(domain: domain)
             let on = Settings.allowed(bundleID: nil, domain: domain)
             let customInstr = Settings.domainInstructions[domain]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let customLength = Settings.domainLengths[domain]
             let screenOn = Settings.screenRuleAllows(bundleID: nil, domain: domain)
             let recordOn = Settings.recordingRuleAllows(bundleID: nil, domain: domain)
             var parts: [String] = []
+            if n > 0 { parts.append("\(n) texts recorded") }
             if !customInstr.isEmpty { parts.append("Custom instructions") }
             if let lenName = lengthLabel(for: customLength) { parts.append("Length: \(lenName)") }
             if !screenOn { parts.append("Screen context off") }
             if !recordOn { parts.append("Recording off") }
-            let menu: [(String, () -> Void)] = [
+            var menu: [(String, () -> Void)] = [
                 (customInstr.isEmpty ? "Custom instructions…" : "Edit custom instructions…", {
                     SettingsWindow.editCustomInstructions(for: domain, current: customInstr) { text in
                         var dict = Settings.domainInstructions
@@ -1342,6 +1350,18 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                     self.reload()
                 }),
             ]
+            if n > 0 {
+                menu.insert(("Delete typing history (\(n))…", {
+                    let a = NSAlert()
+                    a.messageText = "Delete the typing history recorded on \(domain)?"
+                    a.informativeText = "\(n) recorded texts will be removed. This can't be undone."
+                    a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
+                    if a.runModal() == .alertFirstButtonReturn {
+                        if !History.shared.delete(domain: domain) { HistoryWindow.showDeleteFailure() }
+                        self.reload()
+                    }
+                }), at: 2)
+            }
             return listRow(icon: NSImage(systemSymbolName: "globe", accessibilityDescription: nil), domain,
                            parts.isEmpty ? nil : parts.joined(separator: " · "), [
                 onOffSwitch(on, label: "Completions on \(domain)") { val in var r = Settings.domainRules; r[domain] = val; Settings.domainRules = r },
@@ -1392,7 +1412,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     private func statistics() -> [NSView] {
-        let today = Stats.shared.today
+        let today = stats.today
         let tiles = NSStackView(views: [tile("\(today.completions)", "Completions"), tile("\(today.words)", "Words"),
                                         tile("\(today.chars)", "Characters")])
         tiles.orientation = .horizontal
@@ -1404,9 +1424,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let chart = BarChartView()
         chart.grouping = statsGrouping
         chart.unit = statsMetric.title.lowercased()
-        chart.data = Stats.shared.series(span: statsSpan, grouping: statsGrouping, metric: statsMetric)
+        chart.data = stats.series(span: statsSpan, grouping: statsGrouping, metric: statsMetric)
         chart.setAccessibilityLabel("\(statsMetric.title) chart, \(spans.first { $0.0 == statsSpan }?.1 ?? "")")
-        let sum = Stats.shared.summary(span: statsSpan, metric: statsMetric)
+        let sum = stats.summary(span: statsSpan, metric: statsMetric)
         func picker(_ items: [String], _ sel: Int, label: String, _ f: @escaping (Int) -> Void) -> NSPopUpButton {
             let p = self.styledPopup()
             p.addItems(withTitles: items)
@@ -1437,10 +1457,44 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         summary.distribution = .fillEqually
         summary.edgeInsets = NSEdgeInsets(top: LT.Space.md, left: 16, bottom: 16, right: 16)
 
+        let topApps = stats.topApps(span: statsSpan, limit: 5)
+        let totalAppWords = max(1, sum.words)
+        let topAppRows: [NSView] = topApps.map { entry in
+            let info = appInfo(entry.bundleID)
+            let share = min(1.0, Double(entry.words) / Double(totalAppWords))
+            let pct = Int((share * 100).rounded())
+            let track = SurfaceView(color: LT.Palette.hairline)
+            track.layer?.cornerRadius = 2.5
+            track.layer?.masksToBounds = true
+            track.translatesAutoresizingMaskIntoConstraints = false
+            let fill = SurfaceView(color: LT.Palette.accent)
+            fill.layer?.cornerRadius = 2.5
+            fill.translatesAutoresizingMaskIntoConstraints = false
+            track.addSubview(fill)
+            NSLayoutConstraint.activate([
+                track.widthAnchor.constraint(equalToConstant: 84),
+                track.heightAnchor.constraint(equalToConstant: 5),
+                fill.leadingAnchor.constraint(equalTo: track.leadingAnchor),
+                fill.topAnchor.constraint(equalTo: track.topAnchor),
+                fill.bottomAnchor.constraint(equalTo: track.bottomAnchor),
+                fill.widthAnchor.constraint(equalToConstant: max(4, CGFloat(share) * 84)),
+            ])
+            let countLabel = ltLabel("\(entry.words) word\(entry.words == 1 ? "" : "s") (\(pct)%)",
+                                     font: LT.Text.numeric(12, weight: .medium), color: LT.Palette.inkMuted, alignment: .right)
+            countLabel.setContentHuggingPriority(.required, for: .horizontal)
+            return listRow(icon: info.icon ?? NSImage(systemSymbolName: "app", accessibilityDescription: nil),
+                           info.name, nil, [track, countLabel])
+        }
+
         let rate = Settings.shown > 0 ? String(format: "%.0f%%", Double(Settings.accepted) / Double(Settings.shown) * 100) : "–"
-        return [
+        var sections: [NSView] = [
             section("Today", [tiles]),
             section("Completion Statistics", [pickers, chartBox, summary]),
+        ]
+        if !topAppRows.isEmpty {
+            sections.append(section("Top Apps", topAppRows))
+        }
+        sections.append(
             section("All Time (stored only on this Mac)", [
                 row("Suggestions shown", nil, statistic(Settings.shown)),
                 row("Suggestions accepted", nil, statistic(Settings.accepted)),
@@ -1454,10 +1508,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                     a.messageText = "Reset all statistics?"
                     a.informativeText = "This can't be undone."
                     a.addButton(withTitle: "Reset"); a.addButton(withTitle: "Cancel")
-                    if a.runModal() == .alertFirstButtonReturn { Settings.resetStats(); Stats.shared.reset(); self.reload() }
+                    if a.runModal() == .alertFirstButtonReturn { Settings.resetStats(); self.stats.reset(); self.reload() }
                 },
-            ]),
-        ]
+            ])
+        )
+        return sections
     }
 
     func windowWillClose(_ notification: Notification) { retained = []; textBindings = [:] }
