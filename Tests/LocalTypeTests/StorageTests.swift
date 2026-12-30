@@ -2,16 +2,18 @@ import CryptoKit
 import XCTest
 @testable import LocalType
 
-final class StorageTests: XCTestCase {
+final class StorageTests: IsolatedSettingsTestCase {
     private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     private var model: URL { directory.appendingPathComponent("model.litertlm") }
 
     override func setUpWithError() throws {
+        try super.setUpWithError()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     }
 
     override func tearDownWithError() throws {
         try FileManager.default.removeItem(at: directory)
+        try super.tearDownWithError()
     }
 
     // A fixed-size fixture for the staging and replacement tests. Native model
@@ -24,6 +26,49 @@ final class StorageTests: XCTestCase {
         guard let data = try? Data(contentsOf: url), data.count == 40,
               data.starts(with: Data("LITERTLM".utf8)) else { return "Invalid fixture" }
         return nil
+    }
+
+    func testModelListAndDeletionProtectFoldersAndLinkedFiles() throws {
+        let store = ModelStore(directory: directory)
+        let fm = FileManager.default
+        let folder = directory.appendingPathComponent("folder.litertlm", isDirectory: true)
+        let document = folder.appendingPathComponent("keep.txt")
+        let link = directory.appendingPathComponent("link.LITERTLM")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fixture(1).write(to: document)
+        try fixture(2).write(to: model)
+        try fm.createSymbolicLink(at: link, withDestinationURL: model)
+        try fm.createSymbolicLink(at: directory.appendingPathComponent("other.litertlm"), withDestinationURL: folder)
+        try fm.createSymbolicLink(atPath: directory.appendingPathComponent("missing.litertlm").path,
+                                  withDestinationPath: "no-such-file")
+        XCTAssertEqual(store.list().map(\.name), ["link.LITERTLM", "model.litertlm"])
+        XCTAssertEqual(store.list().map(\.size), [40, 40])
+        for name in ["folder.litertlm", "other.litertlm", "model.litertlm\0.litertlm", "folder.litertlm/../model.litertlm"] {
+            try store.delete(name)
+        }
+        XCTAssertEqual(try Data(contentsOf: document), fixture(1))
+        try store.delete(link.lastPathComponent)
+        XCTAssertFalse(fm.fileExists(atPath: link.path))
+        XCTAssertEqual(try Data(contentsOf: model), fixture(2))
+        XCTAssertEqual(store.list().map(\.name), ["model.litertlm"])
+    }
+
+    func testImportRejectsWrongTypeHeaderAndCatalogChecksumBeforeReplacingModel() throws {
+        let folder = directory.appendingPathComponent("Models", isDirectory: true)
+        let store = ModelStore(directory: folder)
+        let catalogName = try XCTUnwrap(ModelStore.catalog.first?.file)
+        let source = directory.appendingPathComponent(catalogName)
+        let installed = folder.appendingPathComponent(catalogName)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fixture(1).write(to: installed)
+        XCTAssertNotNil(store.importFile(directory.appendingPathComponent("wrong.gguf")))
+        try Data("invalid model".utf8).write(to: source)
+        XCTAssertTrue(store.importFile(source)?.contains("LiteRT-LM") == true)
+        try fixture(2).write(to: source)
+        XCTAssertTrue(store.importFile(source)?.contains("checksum") == true)
+        XCTAssertEqual(try Data(contentsOf: source), fixture(2))
+        XCTAssertEqual(try Data(contentsOf: installed), fixture(1))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [catalogName])
     }
 
     func testReimportSameFileAndAliasesIsANoOp() throws {
@@ -63,8 +108,161 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["model.litertlm"])
     }
 
+    @MainActor
+    func testCancellingModelDownloadAllowsImmediateRetryAndIgnoresOldCallbacks() async throws {
+        let store = ModelStore(directory: directory)
+        let incoming = directory.appendingPathComponent("download")
+        try fixture(1).write(to: model)
+        try fixture(2).write(to: incoming)
+        let entry = ModelStore.Entry(file: model.lastPathComponent, title: "Test", url: incoming,
+                                     sha256: String(repeating: "0", count: 64))
+        var responses: [String?] = []
+        store.download(entry, progress: { _, _ in }) { responses.append($0) }
+        XCTAssertTrue(store.isBusy)
+        store.download(entry, progress: { _, _ in }) { error in
+            XCTAssertTrue(error?.contains("already") == true)
+        }
+        store.cancelDownload()
+        XCTAssertEqual(responses, ["Download cancelled."])
+        XCTAssertFalse(store.isBusy)
+        let retry = expectation(description: "Rejected a download with the wrong checksum")
+        var verified = false
+        store.download(entry) { _, fraction in
+            if store.isInstalling {
+                verified = true
+                XCTAssertEqual(fraction, 1)
+                XCTAssertTrue(store.isBusy)
+            }
+        } done: { error in
+            XCTAssertTrue(error?.contains("checksum") == true)
+            retry.fulfill()
+        }
+        await fulfillment(of: [retry], timeout: 5)
+        XCTAssertTrue(verified)
+        XCTAssertEqual(responses, ["Download cancelled."])
+        XCTAssertFalse(store.isBusy)
+        XCTAssertFalse(store.isInstalling)
+        XCTAssertEqual(try Data(contentsOf: model), fixture(1))
+        XCTAssertEqual(try Data(contentsOf: incoming), fixture(2))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), ["download", "model.litertlm"])
+    }
+
+    @MainActor
+    func testMissingDownloadClearsProgressAndPreservesCurrentModel() async throws {
+        try fixture(3).write(to: model)
+        let store = ModelStore(directory: directory)
+        let missing = ModelStore.Entry(file: model.lastPathComponent, title: "Test",
+                                       url: directory.appendingPathComponent("missing"), sha256: "")
+        let done = expectation(description: "Failed to fetch missing model")
+        store.download(missing, progress: { _, _ in }) { error in
+            XCTAssertNotNil(error)
+            XCTAssertFalse(store.isBusy)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(try Data(contentsOf: model), fixture(3))
+    }
+
+    @MainActor
+    func testInvalidDownloadDestinationNeverStartsATransfer() {
+        let store = ModelStore(directory: directory)
+        let entry = ModelStore.Entry(file: "../test.litertlm", title: "Test", url: model, sha256: "")
+        var result: String?
+        store.download(entry, progress: { _, _ in XCTFail("Unexpected progress") }) { result = $0 }
+        XCTAssertEqual(result, "Invalid model filename.")
+        XCTAssertFalse(store.isBusy)
+    }
+
+    func testDeletingSelectedModelClearsBothChoicesAndKeepsOtherModels() throws {
+        let store = ModelStore(directory: directory)
+        try fixture(1).write(to: model)
+        try fixture(2).write(to: directory.appendingPathComponent("spare.litertlm"))
+        store.activeName = model.lastPathComponent
+        Settings.batteryModel = model.lastPathComponent
+        try store.delete("spare.litertlm")
+        XCTAssertEqual(store.activeName, model.lastPathComponent)
+        XCTAssertEqual(Settings.batteryModel, model.lastPathComponent)
+        try store.delete(model.lastPathComponent)
+        XCTAssertTrue(store.activeName.isEmpty)
+        XCTAssertTrue(Settings.batteryModel.isEmpty)
+        XCTAssertTrue(store.list().isEmpty)
+    }
+
     private var encrypted: URL { directory.appendingPathComponent("history.enc") }
     private let key = SymmetricKey(size: .bits256)
+
+    func testLegacyMigrationCopiesOnlyMissingPreferencesAndEncryptsHistoryOnce() throws {
+        let old = directory.appendingPathComponent("old", isDirectory: true)
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: false)
+        let source = old.appendingPathComponent("history.json")
+        let sentence = "This is an earlier example of my writing."
+        let entry = History.Entry(text: sentence, date: Date(), app: "TextEdit")
+        try JSONEncoder().encode([entry]).write(to: source)
+        Settings.maxTokens = 6
+        AppPaths.migrateLegacyData(from: old, to: directory, preferences: Settings.preferences) {
+            ["maxTokens": 12, "instructions": "Use short sentences.", "NSWindow Frame": "private",
+             "disabledApps": ["test.editor"]]
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(Settings.maxTokens, 6)
+        XCTAssertEqual(Settings.instructions, "Use short sentences.")
+        XCTAssertEqual(Settings.appRules, ["test.editor": false])
+        XCTAssertNil(Settings.preferences.object(forKey: "NSWindow Frame"))
+        let history = History(directory: directory) { self.key }
+        XCTAssertEqual(history.entries, [entry])
+        let bytes = try Data(contentsOf: encrypted)
+        XCTAssertNil(bytes.range(of: Data(sentence.utf8)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("history.json").path))
+
+        try Data("later".utf8).write(to: source)
+        AppPaths.migrateLegacyData(from: old, to: directory, preferences: Settings.preferences) {
+            XCTFail("Read old preferences twice"); return nil
+        }
+        XCTAssertEqual(try Data(contentsOf: source), Data("later".utf8))
+        XCTAssertEqual(try Data(contentsOf: encrypted), bytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("history.json").path))
+    }
+
+    func testLegacyMigrationPreservesExistingHistoryAndRejectsDirectoryAsHistory() throws {
+        let old = directory.appendingPathComponent("old", isDirectory: true)
+        let source = old.appendingPathComponent("history.json")
+        let target = directory.appendingPathComponent("history.json")
+        let fm = FileManager.default
+        try fm.createDirectory(at: old, withIntermediateDirectories: false)
+        try Data("earlier".utf8).write(to: source)
+        try Data("current".utf8).write(to: target)
+        AppPaths.migrateLegacyData(from: old, to: directory, preferences: Settings.preferences) { nil }
+        XCTAssertEqual(try Data(contentsOf: source), Data("earlier".utf8))
+        XCTAssertEqual(try Data(contentsOf: target), Data("current".utf8))
+        try fm.removeItem(at: target)
+        try fm.removeItem(at: source)
+        try fm.createDirectory(at: source, withIntermediateDirectories: false)
+        AppPaths.migrateLegacyData(from: old, to: directory, preferences: Settings.preferences) { nil }
+        XCTAssertTrue(fm.fileExists(atPath: source.path))
+        XCTAssertFalse(fm.fileExists(atPath: target.path))
+    }
+
+    func testSyncMatchesWholeDeviceNamesAndKeepsTheCloudCopyOnReadFailure() throws {
+        let cloud = directory.appendingPathComponent("cloud", isDirectory: true)
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: false)
+        let history = History(directory: directory) { self.key }
+        let sentence = "This was typed on a different Mac."
+        let other = History.Store(entries: [.init(text: sentence, date: Date(), app: nil)], deleted: [:])
+        let file = cloud.appendingPathComponent("history-mac2.lthist")
+        try XCTUnwrap(Vault.seal(JSONEncoder().encode(other), with: key)).write(to: file)
+        guard case .ok(let added, let macs) = Sync.run(key: key, history: history, folder: cloud, deviceID: "mac")
+        else { return XCTFail("Could not sync distinct device IDs") }
+        XCTAssertEqual(added, 1)
+        XCTAssertEqual(macs, 2)
+        XCTAssertEqual(history.entries.map(\.text), [sentence])
+        let mine = cloud.appendingPathComponent("history-mac.lthist")
+        let data = try Data(contentsOf: mine)
+        try FileManager.default.createDirectory(at: cloud.appendingPathComponent("history-unreadable.lthist"),
+                                               withIntermediateDirectories: false)
+        guard case .failed = Sync.run(key: key, history: history, folder: cloud, deviceID: "mac")
+        else { return XCTFail("Unreadable iCloud data reported success") }
+        XCTAssertEqual(try Data(contentsOf: mine), data)
+    }
 
     func testLockedHistoryRecoversBeforeNextWrite() throws {
         let original = "This was written before the key became unavailable."
@@ -143,5 +341,93 @@ final class StorageTests: XCTestCase {
             XCTAssertEqual(history.merge([.init(entries: [], deleted: [History.fingerprint(text): now])]), 1)
             XCTAssertTrue(history.entries.isEmpty)
         }
+    }
+
+    func testFailedEditsDoNotChangeHistoryOrItsSearchResults() throws {
+        var available: SymmetricKey? = key
+        let history = History(directory: directory) { available }
+        history.add("This sentence contains LocalType.", app: "A")
+        history.add("A second sentence mentions LocalType.", app: "B")
+        let snapshot = history.store
+        let data = try Data(contentsOf: encrypted)
+        XCTAssertTrue(history.knowsWord("LocalType"))
+        XCTAssertEqual(history.relevant(to: "LocalType", limit: 3).count, 2)
+        available = nil
+        XCTAssertFalse(history.deleteAll())
+        XCTAssertFalse(history.delete(app: "A"))
+        XCTAssertFalse(history.delete(snapshot.entries))
+        history.add("This change cannot be saved.", app: "A")
+        XCTAssertEqual(history.entries, snapshot.entries)
+        XCTAssertTrue(history.deleted.isEmpty)
+        XCTAssertTrue(history.knowsWord("LocalType"))
+        XCTAssertEqual(try Data(contentsOf: encrypted), data)
+        available = key
+        XCTAssertTrue(history.delete(snapshot.entries))
+        XCTAssertEqual(history.deleted.count, 2)
+        XCTAssertTrue(history.entries.isEmpty)
+        XCTAssertEqual(History(directory: directory) { self.key }.count, 0)
+    }
+
+    func testStaleSelectionDoesNotDeleteRewrittenSentences() throws {
+        let history = History(directory: directory) { self.key }
+        history.add("We should check this change.", app: "A")
+        let stale = try XCTUnwrap(history.entries.first)
+        let newer = History.Entry(text: stale.text, date: stale.date.addingTimeInterval(5), app: "B")
+        _ = history.merge([.init(entries: [newer], deleted: [:])])
+        XCTAssertTrue(history.delete(stale))
+        XCTAssertEqual(history.entries, [newer])
+        XCTAssertTrue(history.deleted.isEmpty)
+        XCTAssertTrue(history.delete(newer))
+        XCTAssertEqual(history.merge([.init(entries: [newer], deleted: [:])]), 0)
+        XCTAssertTrue(history.entries.isEmpty)
+    }
+
+    func testFullHistoryFindsRecentMatchesAndForgetsRemovedWriting() throws {
+        let history = History(directory: directory) { self.key }
+        let now = Date()
+        let samples = (0..<2000).map { i in
+            History.Entry(text: "I reviewed the deployment checklist for task \(i) with the team.",
+                          date: now.addingTimeInterval(Double(i - 2000)), app: i.isMultiple(of: 2) ? "A" : "B")
+        }
+        XCTAssertEqual(history.merge([.init(entries: samples, deleted: [:])]), 2000)
+        func search() -> [String] {
+            history.relevant(to: "We reviewed the deployment checklist", app: "A", limit: 2)
+        }
+        let expected = [samples[1998].text, samples[1996].text]
+        XCTAssertEqual(search(), expected)
+        let start = Date()
+        for _ in 0..<20 { XCTAssertEqual(search(), expected) }
+        print("Full history search (mean of 20): \(Date().timeIntervalSince(start) * 50) ms")
+        XCTAssertTrue(history.knowsWord("deployment"))
+        history.delete(app: "A")
+        XCTAssertEqual(search().first, samples[1999].text)
+        history.add("I reviewed the deployment checklist again just now.", app: "A")
+        XCTAssertEqual(search().first, history.entries.last?.text)
+        history.deleteAll()
+        XCTAssertTrue(search().isEmpty)
+        XCTAssertFalse(history.knowsWord("deployment"))
+        XCTAssertEqual(History(directory: directory) { self.key }.count, 0)
+    }
+
+    func testPersonalizationPrefersSameAppBigramsAndLearnsRecurringVocabulary() {
+        let history = History(directory: directory.appendingPathComponent(UUID().uuidString)) { self.key }
+        history.add("Please review the deployment checklist before noon.", app: "com.apple.mail")
+        history.add("Let me know if you want to pair on LocalType today.", app: "com.tinyspeck.slackmacgap")
+        history.add("I just pushed a LocalType update for testing.", app: "com.tinyspeck.slackmacgap")
+        history.add("Let me know when the slides are ready for review.", app: "com.apple.mail")
+
+        // Personal vocabulary requires >= 2 recorded sentences.
+        XCTAssertTrue(history.knowsWord("LocalType"))
+        XCTAssertTrue(history.knowsWord("localtype"))
+        XCTAssertFalse(history.knowsWord("checklist"))
+        XCTAssertEqual(history.completions(of: "LocalT"), ["LocalType"])
+        XCTAssertEqual(history.completions(of: "localt"), ["localtype"])
+
+        // Same-app bigram match ranks ahead of another app with the same phrase.
+        let mailMatches = history.relevant(to: "Let me know", app: "com.apple.mail", limit: 2)
+        XCTAssertEqual(mailMatches.first, "Let me know when the slides are ready for review.")
+
+        let slackMatches = history.relevant(to: "Let me know", app: "com.tinyspeck.slackmacgap", limit: 2)
+        XCTAssertEqual(slackMatches.first, "Let me know if you want to pair on LocalType today.")
     }
 }

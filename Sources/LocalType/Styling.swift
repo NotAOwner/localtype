@@ -576,10 +576,20 @@ final class SuggestionPreview: NSView {
                 .foregroundColor: LT.Palette.inkMuted,
             ])
         }
-        let ghost = NSAttributedString(string: bubble ? "send it over this afternoon." : " send it over this afternoon.", attributes: [
-            .font: font,
-            .foregroundColor: bubble ? LT.Palette.ink : LT.Palette.ink.withAlphaComponent(Overlay.ghostOpacity),
-        ])
+        let ghost: NSAttributedString
+        if bubble {
+            ghost = NSAttributedString(string: "send it over this afternoon.", attributes: [
+                .font: font, .foregroundColor: LT.Palette.ink,
+            ])
+        } else {
+            let s = NSMutableAttributedString(string: " send", attributes: [
+                .font: font, .foregroundColor: LT.Palette.ink.withAlphaComponent(Overlay.nextWordOpacity),
+            ])
+            s.append(NSAttributedString(string: " it over this afternoon.", attributes: [
+                .font: font, .foregroundColor: LT.Palette.ink.withAlphaComponent(Overlay.restOpacity),
+            ]))
+            ghost = s
+        }
         let keyWidth = hint.map { $0.size().width + 8 } ?? 0
         let keyGap: CGFloat = hint == nil ? 0 : 5
         let ghostWidth = ghost.size().width

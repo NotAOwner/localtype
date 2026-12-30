@@ -157,13 +157,18 @@ enum Emoji {
 
     /// Best matches for a query, most likely first; an empty query gives your most-used emoji.
     static func search(_ query: String, limit: Int = 5) -> [Item] {
+        guard limit > 0 else { return [] }
         let usage = Settings.emojiUsage
         if query.isEmpty {
             var picks = usage.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }.map(\.key)
             for d in defaults where !picks.contains(d) { picks.append(d) }
-            return picks.prefix(limit).map { char in
-                styledChar(char) ?? Item(char: char, name: entries.first { $0.base == char }?.name ?? "", words: [])
+            var seen = Set<String>(), favorites: [Item] = []
+            for char in picks {
+                let item = styledChar(char) ?? Item(char: char, name: "", words: [])
+                if seen.insert(item.char).inserted { favorites.append(item) }
+                if favorites.count == limit { break }
             }
+            return favorites
         }
         let tokens = query.split(separator: "_").map(String.init)
         guard !tokens.isEmpty else { return [] }

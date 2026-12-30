@@ -57,22 +57,30 @@ final class AccessoryButton {
         openMenu?(NSPoint(x: panel.frame.minX, y: panel.frame.minY - 4))
     }
 
-    /// Places the button inside the top-right corner of the focused editable text field.
+    /// Convert the visible part of an Accessibility field to Cocoa coordinates, including secondary displays.
+    static func position(field: CGRect, primaryHeight: CGFloat, screens: [NSRect]) -> NSPoint? {
+        let rect = NSRect(x: field.minX, y: primaryHeight - field.maxY, width: field.width, height: field.height)
+        guard let screen = screens.max(by: { a, b in
+            let left = a.intersection(rect), right = b.intersection(rect)
+            return left.width * left.height < right.width * right.height
+        }), screen.width >= size, screen.height >= size else { return nil }
+        let visible = screen.intersection(rect)
+        guard visible.width >= 80, visible.height >= 16 else { return nil }
+        let y = visible.maxY - size - min(4, (visible.height - size) / 2)
+        return NSPoint(x: visible.maxX - size - 4, y: min(screen.maxY - size, max(screen.minY, y)))
+    }
+
     private func follow() {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               let el = AX.focusedElement(ofApp: app.processIdentifier),
               let frame = AX.editableTextFrame(el),
-              Settings.allowed(bundleID: app.bundleIdentifier, domain: AX.webDomain(of: el)),
-              frame.width >= 80, frame.height >= 16 else {
+              Controller.shared.isAllowed(app.bundleIdentifier, domain: AX.webDomain(of: el)),
+              let height = NSScreen.screens.first?.frame.height,
+              let origin = Self.position(field: frame, primaryHeight: height, screens: NSScreen.screens.map(\.visibleFrame)) else {
             panel.orderOut(nil); return
         }
-        let s = Self.size
-        let primaryH = NSScreen.screens.first?.frame.height ?? 0
-        // AX frames are top-left based; Cocoa windows bottom-left.
-        let x = frame.maxX - s - 4
-        let y = primaryH - frame.minY - s - min(4, max(0, (frame.height - s) / 2))
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        panel.setFrameOrigin(origin)
         panel.orderFrontRegardless()
     }
 }

@@ -10,6 +10,14 @@ private final class FlippedView: NSView { override var isFlipped: Bool { true } 
 
 final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextViewDelegate, NSSearchFieldDelegate {
     static let shared = SettingsWindow()
+    private let hasSyncKey: () -> Bool
+    private let rememberWindow: Bool
+
+    init(rememberWindow: Bool = true, hasSyncKey: @escaping () -> Bool = { Vault.syncKey != nil }) {
+        self.rememberWindow = rememberWindow
+        self.hasSyncKey = hasSyncKey
+        super.init()
+    }
 
     private struct Page { let name: String; let symbol: String; let blurb: String }
     private let pageInfo: [Page] = [
@@ -20,7 +28,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         Page(name: "Emoji", symbol: "face.smiling", blurb: "Emoji from :names and text emoticons."),
         Page(name: "Shortcuts", symbol: "command", blurb: "Keys to accept, dismiss and control suggestions."),
         Page(name: "Battery", symbol: "battery.50percent", blurb: "Save power when your Mac isn't plugged in."),
-        Page(name: "App Settings", symbol: "square.grid.2x2", blurb: "Turn LocalType on or off for specific apps and websites."),
+        Page(name: "App Settings", symbol: "square.grid.2x2", blurb: "Turn completions or screen context on or off, and set custom instructions per app or website."),
         Page(name: "Labs", symbol: "flask", blurb: "Experimental features: useful, but less polished than the rest."),
         Page(name: "Statistics", symbol: "chart.bar", blurb: "What LocalType has typed for you. Stored only on this Mac."),
         Page(name: "About", symbol: "info.circle", blurb: "Version, updates and credits."),
@@ -34,6 +42,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private var textBindings: [ObjectIdentifier: (String) -> Void] = [:]
     private let lengths: [(String, Int)] = [("Current word only", 0), ("Short (~1 – 2 words)", 6), ("Medium (~2 – 4 words)", 12),
                                             ("Long (a phrase)", 32), ("Extra long (a sentence)", 64)]
+    private let delays: [(String, Int)] = [("Fast (100 ms)", 100), ("Balanced (150 ms)", 150),
+                                           ("Relaxed (250 ms)", 250), ("Patient (400 ms)", 400)]
 
     /// By name, case-insensitive ("statistics", "App Settings", "app-settings").
     func show(page: String) {
@@ -51,14 +61,21 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private var pageText: [String]?
 
     func show(page: Int = 0) {
-        if window == nil { build() }
+        guard let window = prepare(page: page) else { return }
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func prepare(page: Int) -> NSWindow? {
+        if window == nil { build() }
+        let index = pageInfo.indices.contains(page) ? page : 1
+        currentPage = index
         searchField.stringValue = ""
         visible = Array(pageInfo.indices)
         sidebar.reloadData()
-        sidebar.selectRowIndexes([page], byExtendingSelection: false)
-        select(page)
+        sidebar.selectRowIndexes([index], byExtendingSelection: false)
+        select(index)
+        return window
     }
 
     /// Every string a page shows (titles, descriptions, buttons, menu items), lowercased, for search.
@@ -74,13 +91,17 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         return out.joined(separator: " ").lowercased()
     }
 
+    func searchIndex() -> [String] {
+        pageInfo.indices.map(searchableText)
+    }
+
     func controlTextDidChange(_ n: Notification) {
         guard (n.object as? NSSearchField) === searchField else { return }
         let words = searchField.stringValue.lowercased().split(separator: " ").map(String.init)
         if words.isEmpty {
             visible = Array(pageInfo.indices)
         } else {
-            if pageText == nil { pageText = pageInfo.indices.map(searchableText); select(currentPage) }
+            if pageText == nil { pageText = searchIndex(); select(currentPage) }
             visible = pageInfo.indices.filter { i in words.allSatisfy { pageText![i].contains($0) } }
         }
         sidebar.reloadData()
@@ -174,12 +195,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         w.delegate = self
         LT.styleWindow(w)
         w.center()
-        w.setFrameAutosaveName("LocalTypeSettings")
+        if rememberWindow { w.setFrameAutosaveName("LocalTypeSettings") }
         window = w
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { visible.count }
     func tableView(_ tv: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
+        guard visible.indices.contains(row) else { return nil }
         let p = pageInfo[visible[row]]
         let cell = NSTableCellView()
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
@@ -223,8 +245,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     /// The page shown last, so Settings… reopens where you were.
     static var lastPage: String {
-        get { UserDefaults.standard.string(forKey: "settingsLastPage") ?? "General" }
-        set { UserDefaults.standard.set(newValue, forKey: "settingsLastPage") }
+        get { Settings.preferences.string(forKey: "settingsLastPage") ?? "General" }
+        set { Settings.preferences.set(newValue, forKey: "settingsLastPage") }
     }
 
     private func build(page i: Int) -> [NSView] {
@@ -245,7 +267,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     private func select(_ i: Int) {
         retained = []; textBindings = [:]
-        SettingsWindow.lastPage = pageInfo[i].name
+        if rememberWindow { SettingsWindow.lastPage = pageInfo[i].name }
         window?.title = pageInfo[i].name
         window?.subtitle = ""
         currentPage = i
@@ -576,6 +598,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     private func labs() -> [NSView] {
+        let configured = hasSyncKey()
         let syncStatus = ltLabel("", font: LT.Text.callout, color: LT.Palette.inkMuted, wraps: true)
         syncStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         func describe(_ r: Sync.Result?) {
@@ -591,7 +614,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                 syncStatus.setAccessibilityLabel(syncStatus.stringValue)
                 return
             }
-            if Vault.syncKey == nil {
+            if !configured {
                 syncStatus.stringValue = "No sync passphrase set yet."
                 syncStatus.setAccessibilityLabel(syncStatus.stringValue)
                 return
@@ -649,9 +672,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                            }
                            self.reload()
                        }),
-                button("Sync passphrase", Vault.syncKey == nil ? "Use the same passphrase (8+ characters) on every Mac."
+                button("Sync passphrase", !configured ? "Use the same passphrase (8+ characters) on every Mac."
                                                                : "Set. Changing it makes other Macs' files unreadable until you change it there too.",
-                       Vault.syncKey == nil ? "Set Passphrase…" : "Change…") {
+                       !configured ? "Set Passphrase…" : "Change…") {
                     let a = NSAlert()
                     a.messageText = "Sync passphrase"
                     a.informativeText = "Enter the same passphrase on each Mac you want to sync. At least 8 characters. It can't be recovered: if you forget it, set a new one on every Mac."
@@ -660,9 +683,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                     a.addButton(withTitle: "Save"); a.addButton(withTitle: "Cancel")
                     a.window.initialFirstResponder = field
                     guard a.runModal() == .alertFirstButtonReturn else { return }
-                    if Sync.setPassphrase(field.stringValue) { Sync.update(); self.reload() }
-                    else {
-                        let e = NSAlert(); e.messageText = "Use at least 8 characters."; e.runModal()
+                    do {
+                        try Sync.setPassphrase(field.stringValue)
+                        Sync.update()
+                        self.reload()
+                    } catch {
+                        let e = NSAlert()
+                        e.messageText = error.localizedDescription
+                        e.runModal()
                     }
                 },
                 statusRow,
@@ -771,22 +799,27 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                        "When disabled, completions are turned off for all apps unless individually enabled per app in the App Settings pane.",
                        get: { Settings.enabledByDefault }, set: { Settings.enabledByDefault = $0 }),
                 toggle("Complete inside existing text",
-                       "Normally LocalType suggests only at the end of a line. Turn this on to also get suggestions when there is still text after the cursor on the same line.",
+                       "Normally LocalType suggests only at the end of a line. Turn this on to get mid-line completions that fit the text already after the cursor.",
                        get: { Settings.completeInside }, set: { Settings.completeInside = $0 }),
                 popup("Maximum completion length",
                       "Controls how long generated completions can be. Medium is recommended: longer completions are slower and more likely to drift from your intent — the next-word shortcut lets you take just part of them. “Current word only” finishes the word you're typing and never suggests the next one: spelling help without writing suggestions.",
                       items: lengths.map { $0.0 },
                       selected: lengths.enumerated().min { abs($0.element.1 - Settings.maxTokens) < abs($1.element.1 - Settings.maxTokens) }?.offset ?? 1,
                       set: { Settings.maxTokens = self.lengths[$0].1 }),
+                popup("Suggestion delay",
+                      "How long to wait after your last keystroke before requesting a suggestion.",
+                      items: delays.map { $0.0 },
+                      selected: delays.enumerated().min { abs($0.element.1 - Settings.debounceMs) < abs($1.element.1 - Settings.debounceMs) }?.offset ?? 1,
+                      set: { Settings.debounceMs = self.delays[$0].1 }),
             ]),
             section("Privacy", [
                 row("Nothing leaves your Mac", "The model processes your text on this Mac. Model downloads and update checks use the network.", nil),
             ]),
             section("Autocorrect", [
                 toggle("Don't show completions when typo suspected",
-                       "Hides the completion when the word you're typing looks misspelled, so LocalType doesn't extend a typo. It uses the macOS spell checker and isn't a full spell-check.",
+                       "Hides the completion when the word you're typing looks misspelled, so LocalType doesn't extend a typo. Words you frequently write are learned automatically.",
                        get: { Settings.typoGuard }, set: { Settings.typoGuard = $0 }),
-                toggle("Show suggested fixes", "When a likely correction is available, offer it (orange ✎) and let the accept key replace the typo.",
+                toggle("Show suggested fixes", "When a likely correction is available (mid-word or right after a space), offer it (orange ✎) and let the accept key replace the typo.",
                        indent: true, get: { Settings.suggestFixes }, set: { Settings.suggestFixes = $0 }),
             ]),
         ]
@@ -799,7 +832,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                        "Reads the text in the window you're typing in (an email you're replying to, a chat, a document) so completions fit the conversation. The window is captured and read with on-device text recognition; nothing is saved or sent anywhere. Needs Screen Recording permission.",
                        get: { Settings.useScreen }, set: { on in
                            Settings.useScreen = on
-                           ScreenContext.shared.clear()
                            ScreenContext.shared.prewarm()
                            if on, !ScreenContext.permitted { ScreenContext.requestPermission() }
                            self.reload()
@@ -854,7 +886,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             a.messageText = "Delete all recorded writing?"
             a.informativeText = "This removes the local history used for personalization. It can't be undone."
             a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
-            if a.runModal() == .alertFirstButtonReturn { History.shared.deleteAll(); updateCount() }
+            if a.runModal() == .alertFirstButtonReturn {
+                if !History.shared.deleteAll() { HistoryWindow.showDeleteFailure() }
+                updateCount()
+            }
         }
         del.action = #selector(Trampoline.fire(_:))
         del.setAccessibilityLabel("Delete all recorded writing")
@@ -1051,7 +1086,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         guard a.runModal() == .alertFirstButtonReturn else { return }
         var d = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let u = URL(string: d.contains("://") ? d : "https://" + d), let host = u.host { d = host }
-        if d.hasPrefix("www.") { d.removeFirst(4) }
+        d = Settings.canonicalHost(d)
         guard d.contains("."), !d.contains(" ") else { return }
         var rules = Settings.domainRules
         rules[d] = rules[d] ?? !Settings.enabledByDefault
@@ -1059,30 +1094,94 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         reload()
     }
 
+    private func editCustomInstructions(for name: String, current: String, save: @escaping (String) -> Void) {
+        let a = NSAlert()
+        a.messageText = "Custom instructions for \(name)"
+        a.informativeText = "Describe tone, language, or style just for \(name) (for example: “Keep replies brief and casual” or “Write in formal English”). Leave blank to use only your global instructions."
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 340, height: 84))
+        tv.isRichText = false
+        tv.font = LT.Text.body
+        tv.string = current
+        tv.isVerticallyResizable = true
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.textContainerInset = NSSize(width: 6, height: 6)
+        let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: 340, height: 88))
+        sv.documentView = tv
+        sv.hasVerticalScroller = true
+        sv.borderType = .bezelBorder
+        a.accessoryView = sv
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            a.addButton(withTitle: "Clear")
+        }
+        a.window.initialFirstResponder = tv
+        let response = a.runModal()
+        if response == .alertFirstButtonReturn {
+            save(tv.string.trimmingCharacters(in: .whitespacesAndNewlines))
+            reload()
+        } else if response == .alertThirdButtonReturn {
+            save("")
+            reload()
+        }
+    }
+
     private func appSettings() -> [NSView] {
-        let apps = Settings.appRules.map { (id: $0.key, on: $0.value, info: appInfo($0.key)) }
-            .sorted { $0.info.name.localizedCaseInsensitiveCompare($1.info.name) == .orderedAscending }
+        let appIDs = Set(Settings.appRules.keys)
+            .union(Settings.appInstructions.keys)
+            .union(Settings.appScreenRules.keys)
+        let apps = appIDs.map { id in
+            (id: id, on: Settings.allowed(bundleID: id), info: appInfo(id))
+        }.sorted { $0.info.name.localizedCaseInsensitiveCompare($1.info.name) == .orderedAscending }
         var appRows: [NSView] = apps.map { app in
             let n = History.shared.count(app: app.id)
-            var menu: [(String, () -> Void)] = [("Remove from list", {
-                var r = Settings.appRules; r[app.id] = nil; Settings.appRules = r; self.reload()
-            })]
+            let customInstr = Settings.appInstructions[app.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let screenOn = Settings.screenRuleAllows(bundleID: app.id)
+            var parts: [String] = [app.id]
+            if n > 0 { parts.append("\(n) texts recorded") }
+            if !customInstr.isEmpty { parts.append("Custom instructions") }
+            if !screenOn { parts.append("Screen context off") }
+            var menu: [(String, () -> Void)] = [
+                (customInstr.isEmpty ? "Custom instructions…" : "Edit custom instructions…", {
+                    self.editCustomInstructions(for: app.info.name, current: customInstr) { text in
+                        var dict = Settings.appInstructions
+                        dict[app.id] = text.isEmpty ? nil : text
+                        Settings.appInstructions = dict
+                    }
+                }),
+                (screenOn ? "Disable screen context" : "Enable screen context", {
+                    var dict = Settings.appScreenRules
+                    dict[app.id] = !screenOn
+                    Settings.appScreenRules = dict
+                    self.reload()
+                }),
+                ("Remove from list", {
+                    var r = Settings.appRules; r[app.id] = nil; Settings.appRules = r
+                    var instr = Settings.appInstructions; instr[app.id] = nil; Settings.appInstructions = instr
+                    var scr = Settings.appScreenRules; scr[app.id] = nil; Settings.appScreenRules = scr
+                    self.reload()
+                }),
+            ]
             if n > 0 {
                 menu.insert(("Delete typing history (\(n))…", {
                     let a = NSAlert()
                     a.messageText = "Delete the typing history recorded in \(app.info.name)?"
                     a.informativeText = "\(n) recorded texts will be removed. This can't be undone."
                     a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
-                    if a.runModal() == .alertFirstButtonReturn { History.shared.delete(app: app.id); self.reload() }
-                }), at: 0)
+                    if a.runModal() == .alertFirstButtonReturn {
+                        if !History.shared.delete(app: app.id) { HistoryWindow.showDeleteFailure() }
+                        self.reload()
+                    }
+                }), at: 2)
             }
-            return listRow(icon: app.info.icon, app.info.name, n > 0 ? "\(app.id) · \(n) texts recorded" : app.id, [
+            return listRow(icon: app.info.icon, app.info.name, parts.joined(separator: " · "), [
                 onOffSwitch(app.on, label: "Completions in \(app.info.name)") { on in var r = Settings.appRules; r[app.id] = on; Settings.appRules = r },
                 moreMenu(label: "More actions for \(app.info.name)", menu),
             ])
         }
         if appRows.isEmpty {
-            appRows = [row("No apps yet", "Every app follows the default above. Add an app to give it its own setting, or use “Disable in …” in the menu-bar menu.", nil)]
+            appRows = [row("No apps yet", "Every app follows the default above. Add an app to give it its own setting, custom instructions, or screen-context rule.", nil)]
         }
         let addAppBtn = ltButton("Add App…")
         addAppBtn.target = action { _ in self.addApp() }
@@ -1091,11 +1190,42 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         addAppRow.orientation = .horizontal
         addAppRow.edgeInsets = NSEdgeInsets(top: LT.Space.sm, left: 0, bottom: 0, right: 0)
 
-        let sites = Settings.domainRules.sorted { $0.key < $1.key }
-        var siteRows: [NSView] = sites.map { site in
-            listRow(icon: NSImage(systemSymbolName: "globe", accessibilityDescription: nil), site.key, nil, [
-                onOffSwitch(site.value, label: "Completions on \(site.key)") { on in var r = Settings.domainRules; r[site.key] = on; Settings.domainRules = r },
-                moreMenu(label: "More actions for \(site.key)", [("Remove from list", { var r = Settings.domainRules; r[site.key] = nil; Settings.domainRules = r; self.reload() })]),
+        let siteKeys = Set(Settings.domainRules.keys)
+            .union(Settings.domainInstructions.keys)
+            .union(Settings.domainScreenRules.keys)
+            .sorted()
+        var siteRows: [NSView] = siteKeys.map { domain in
+            let on = Settings.allowed(bundleID: nil, domain: domain)
+            let customInstr = Settings.domainInstructions[domain]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let screenOn = Settings.screenRuleAllows(bundleID: nil, domain: domain)
+            var parts: [String] = []
+            if !customInstr.isEmpty { parts.append("Custom instructions") }
+            if !screenOn { parts.append("Screen context off") }
+            let menu: [(String, () -> Void)] = [
+                (customInstr.isEmpty ? "Custom instructions…" : "Edit custom instructions…", {
+                    self.editCustomInstructions(for: domain, current: customInstr) { text in
+                        var dict = Settings.domainInstructions
+                        dict[domain] = text.isEmpty ? nil : text
+                        Settings.domainInstructions = dict
+                    }
+                }),
+                (screenOn ? "Disable screen context" : "Enable screen context", {
+                    var dict = Settings.domainScreenRules
+                    dict[domain] = !screenOn
+                    Settings.domainScreenRules = dict
+                    self.reload()
+                }),
+                ("Remove from list", {
+                    var r = Settings.domainRules; r[domain] = nil; Settings.domainRules = r
+                    var instr = Settings.domainInstructions; instr[domain] = nil; Settings.domainInstructions = instr
+                    var scr = Settings.domainScreenRules; scr[domain] = nil; Settings.domainScreenRules = scr
+                    self.reload()
+                }),
+            ]
+            return listRow(icon: NSImage(systemSymbolName: "globe", accessibilityDescription: nil), domain,
+                           parts.isEmpty ? nil : parts.joined(separator: " · "), [
+                onOffSwitch(on, label: "Completions on \(domain)") { val in var r = Settings.domainRules; r[domain] = val; Settings.domainRules = r },
+                moreMenu(label: "More actions for \(domain)", menu),
             ])
         }
         if siteRows.isEmpty {
@@ -1110,7 +1240,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
         return [
             section(nil, [
-                toggle("Enable completions by default", "Apps and websites without their own setting below follow this.",
+                toggle("Enable completions by default", "Apps and websites without their own setting below follow this. Password managers stay off by default.",
                        get: { Settings.enabledByDefault }, set: { Settings.enabledByDefault = $0 }),
             ]),
             section("Apps", appRows),

@@ -6,7 +6,24 @@ extension Notification.Name {
 }
 
 enum Settings {
-    private static let d = UserDefaults.standard
+    // The full test runner supplies a temporary model directory. Use a separate preference domain as well.
+    static var preferences: UserDefaults = {
+        let env = ProcessInfo.processInfo.environment
+        guard CommandLine.arguments.dropFirst().first?.hasPrefix("--selftest") == true,
+              env["LOCALTYPE_SUPPORT_DIR"] != nil, let model = env["LOCALTYPE_TEST_MODEL"] else { return .standard }
+        let defaults = UserDefaults(suiteName: "LocalType.tests.\(UUID().uuidString)")!
+        defaults.register(defaults: ["coreAIModel": model, "instructions": "My name is Alex.", "pauseLowPower": false])
+        return defaults
+    }()
+    private static var d: UserDefaults { preferences }
+
+    /// Validate stored values before converting lengths to Int32 or scheduling a delay.
+    private static func integer(_ key: String, in range: ClosedRange<Int>, fallback: Int = 0) -> Int {
+        let raw = d.object(forKey: key)
+        guard let value = (raw as? Int) ?? (raw as? String).flatMap(Int.init),
+              range.contains(value) else { return fallback }
+        return value
+    }
 
     static var enabled: Bool {
         get { (d.object(forKey: "enabled") == nil ? true : d.bool(forKey: "enabled")) }
@@ -19,15 +36,18 @@ enum Settings {
     }
     /// Token budget for a completion; 0 = "current word only" (finish the word being typed, never the next one).
     static var maxTokens: Int {
-        get { (d.object(forKey: "maxTokens") == nil ? 12 : d.integer(forKey: "maxTokens")) }
+        get { integer("maxTokens", in: 0...64, fallback: 12) }
         set { d.set(newValue, forKey: "maxTokens") }
     }
     static var currentWordOnly: Bool { maxTokens == 0 }
-    /// What a request actually asks for, after "current word only" and the battery setting.
+    // Two extra tokens give the model room to finish the phrase when it repeats the start of the draft.
+    // The Medium display limit still applies after the repeated words are removed.
+    static let mediumGenerationLimit = 14
     static var effectiveMaxTokens: Int {
-        var n = maxTokens == 0 ? 5 : maxTokens
-        if batteryShorter, Controller.onBattery { n = max(4, n * 2 / 3) }
-        return n
+        let length = maxTokens
+        let n = length == 0 ? 5 : length
+        if batteryShorter, Controller.onBattery { return max(4, n * 2 / 3) }
+        return n == 12 ? mediumGenerationLimit : n
     }
 
     // Battery power
@@ -50,7 +70,7 @@ enum Settings {
         !batteryModel.isEmpty && Controller.onBattery ? batteryModel : nil
     }
     static var debounceMs: Int {
-        get { (d.object(forKey: "debounceMs") == nil ? 150 : d.integer(forKey: "debounceMs")) }
+        get { integer("debounceMs", in: 0...60_000, fallback: 150) }
         set { d.set(newValue, forKey: "debounceMs") }
     }
     /// Free-form writing-style / language hint prepended to the prompt.
@@ -60,7 +80,7 @@ enum Settings {
     }
     /// 0 = inline ghost text in the field's own font, 1 = in a small bubble.
     static var suggestionStyle: Int {
-        get { d.integer(forKey: "suggestionStyle") }
+        get { integer("suggestionStyle", in: 0...1) }
         set { d.set(newValue, forKey: "suggestionStyle") }
     }
     /// Floating button at the corner of the focused text field that opens LocalType's menu.
@@ -88,31 +108,104 @@ enum Settings {
         }
         set { d.set(newValue, forKey: "appRules"); notify() }
     }
+    /// Credential and password-manager apps stay off by default unless explicitly enabled in App Settings.
+    static let sensitiveBundleIDs: Set<String> = [
+        "com.apple.Passwords",
+        "com.apple.keychainaccess",
+        "com.apple.SecurityAgent",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.dashlane.Dashlane",
+        "com.lastpass.LastPass",
+    ]
     /// Per-website rules (any browser): domain → on/off. A rule for "google.com" also covers "mail.google.com".
     static var domainRules: [String: Bool] {
         get { d.dictionary(forKey: "domainRules") as? [String: Bool] ?? [:] }
         set { d.set(newValue, forKey: "domainRules"); notify() }
     }
-    /// The most specific website rule that covers `host`, if any.
-    static func domainRule(for host: String) -> (domain: String, on: Bool)? {
-        let rules = domainRules
+    /// Per-app custom writing instructions: bundle ID → instructions.
+    static var appInstructions: [String: String] {
+        get { d.dictionary(forKey: "appInstructions") as? [String: String] ?? [:] }
+        set { d.set(newValue, forKey: "appInstructions"); notify() }
+    }
+    /// Per-website custom writing instructions: domain → instructions.
+    static var domainInstructions: [String: String] {
+        get { d.dictionary(forKey: "domainInstructions") as? [String: String] ?? [:] }
+        set { d.set(newValue, forKey: "domainInstructions"); notify() }
+    }
+    /// Per-app screen context overrides: bundle ID → allowed/disallowed.
+    static var appScreenRules: [String: Bool] {
+        get { d.dictionary(forKey: "appScreenRules") as? [String: Bool] ?? [:] }
+        set { d.set(newValue, forKey: "appScreenRules"); notify() }
+    }
+    /// Per-website screen context overrides: domain → allowed/disallowed.
+    static var domainScreenRules: [String: Bool] {
+        get { d.dictionary(forKey: "domainScreenRules") as? [String: Bool] ?? [:] }
+        set { d.set(newValue, forKey: "domainScreenRules"); notify() }
+    }
+    static func canonicalHost(_ host: String) -> String {
         var h = host.lowercased()
+        while h.hasSuffix(".") { h.removeLast() }
         if h.hasPrefix("www.") { h.removeFirst(4) }
+        return h
+    }
+
+    static func isSensitive(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return sensitiveBundleIDs.contains { $0.caseInsensitiveCompare(bundleID) == .orderedSame }
+    }
+
+    private static func matchDomain<T>(_ host: String, in rules: [String: T]) -> (domain: String, value: T)? {
+        var h = canonicalHost(host)
         while true {
-            if let on = rules[h] { return (h, on) }
+            if let v = rules[h] { return (h, v) }
             guard let dot = h.firstIndex(of: "."), h[h.index(after: dot)...].contains(".") else { return nil }
             h = String(h[h.index(after: dot)...])
         }
     }
+    /// The most specific website rule that covers `host`, if any.
+    static func domainRule(for host: String) -> (domain: String, on: Bool)? {
+        matchDomain(host, in: domainRules).map { ($0.domain, $0.value) }
+    }
     static func allowed(bundleID: String?, domain: String? = nil) -> Bool {
+        if let id = bundleID, isSensitive(id), appRules[id] != true { return false }
         if let domain, let r = domainRule(for: domain) { return r.on }
         if let id = bundleID, let on = appRules[id] { return on }
         return enabledByDefault
     }
+    /// An explicit screen exclusion also prevents sampling the field's background.
+    static func screenRuleAllows(bundleID: String?, domain: String? = nil) -> Bool {
+        if let id = bundleID, isSensitive(id), appScreenRules[id] != true { return false }
+        if let domain, let r = matchDomain(domain, in: domainScreenRules) { return r.value }
+        if let id = bundleID, let on = appScreenRules[id] { return on }
+        return true
+    }
+    static func screenAllowed(bundleID: String?, domain: String? = nil) -> Bool {
+        useScreen && screenRuleAllows(bundleID: bundleID, domain: domain)
+    }
+    /// Most specific custom AI instruction for this website or app, trimmed to a single line.
+    static func instruction(for bundleID: String?, domain: String? = nil) -> String? {
+        func clean(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: " ")
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let domain, let match = matchDomain(domain, in: domainInstructions), let text = clean(match.value) {
+            return text
+        }
+        if let id = bundleID, let text = clean(appInstructions[id]) {
+            return text
+        }
+        return nil
+    }
     /// Suggest even when there is text after the caret on the same line.
     static var completeInside: Bool {
         get { (d.object(forKey: "completeInside") == nil ? false : d.bool(forKey: "completeInside")) }
-        set { d.set(newValue, forKey: "completeInside") }
+        set { d.set(newValue, forKey: "completeInside"); notify() }
     }
     static var typoGuard: Bool {
         get { (d.object(forKey: "typoGuard") == nil ? true : d.bool(forKey: "typoGuard")) }
@@ -142,22 +235,22 @@ enum Settings {
     /// Read the window you're typing in (screen capture + on-device text recognition) for context.
     static var useScreen: Bool {
         get { d.bool(forKey: "useScreen") }
-        set { d.set(newValue, forKey: "useScreen") }
+        set { d.set(newValue, forKey: "useScreen"); notify() }
     }
     /// Sample the field's background with a tiny screenshot so suggestions match it (needs Screen Recording).
     static var matchAppearance: Bool {
         get { (d.object(forKey: "matchAppearance") == nil ? true : d.bool(forKey: "matchAppearance")) }
-        set { d.set(newValue, forKey: "matchAppearance") }
+        set { d.set(newValue, forKey: "matchAppearance"); notify() }
     }
     // Labs
     /// Alternative words for the current suggestion: 0 = off, 1 = after a short pause, 2 = only with the shortcut.
     static var alternativesMode: Int {
-        get { d.integer(forKey: "alternativesMode") }
+        get { integer("alternativesMode", in: 0...2) }
         set { d.set(newValue, forKey: "alternativesMode") }
     }
     /// Synonyms for a selected word or phrase: 0 = off, 1 = automatically, 2 = only with the shortcut.
     static var synonymsMode: Int {
-        get { d.integer(forKey: "synonymsMode") }
+        get { integer("synonymsMode", in: 0...2) }
         set { d.set(newValue, forKey: "synonymsMode") }
     }
     /// Sync the typing history between Macs through iCloud Drive (end-to-end encrypted with a passphrase).
@@ -181,7 +274,7 @@ enum Settings {
     }
     /// 0 = neutral (yellow), 1…5 = light … dark.
     static var emojiSkinTone: Int {
-        get { d.integer(forKey: "emojiSkinTone") }
+        get { integer("emojiSkinTone", in: 0...5) }
         set { d.set(newValue, forKey: "emojiSkinTone") }
     }
     /// Also offer the neutral variant next to the preferred skin tone.
@@ -191,7 +284,7 @@ enum Settings {
     }
     /// 0 = gender-neutral, 1 = female, 2 = male (people emoji with separate variants).
     static var emojiGender: Int {
-        get { d.integer(forKey: "emojiGender") }
+        get { integer("emojiGender", in: 0...2) }
         set { d.set(newValue, forKey: "emojiGender") }
     }
     /// How often each emoji was inserted; ranks frequent ones first.
@@ -213,7 +306,7 @@ enum Settings {
     }
     static var useClipboard: Bool {
         get { d.bool(forKey: "useClipboard") }
-        set { d.set(newValue, forKey: "useClipboard") }
+        set { d.set(newValue, forKey: "useClipboard"); notify() }
     }
     static var recordWriting: Bool {
         get { d.bool(forKey: "recordWriting") }
@@ -230,7 +323,10 @@ enum Settings {
     }
     /// 0 = off … 1 = max (how many of your own past sentences are shown to the model).
     static var personalization: Double {
-        get { d.object(forKey: "personalization") as? Double ?? 0.5 }
+        get {
+            guard let value = d.object(forKey: "personalization") as? Double, (0...1).contains(value) else { return 0.5 }
+            return value
+        }
         set { d.set(newValue, forKey: "personalization") }
     }
     // Shortcuts
@@ -241,7 +337,7 @@ enum Settings {
     /// Trailing punctuation when accepting: 0 = never, 1 = only with the full completion, 2 = always.
     /// Punctuation left out stays in the suggestion, so another press inserts it.
     static var punctuationMode: Int {
-        get { d.object(forKey: "punctuationMode") == nil ? (d.bool(forKey: "includeTrailingPunct") ? 2 : 1) : d.integer(forKey: "punctuationMode") }
+        get { integer("punctuationMode", in: 0...2, fallback: d.bool(forKey: "includeTrailingPunct") ? 2 : 1) }
         set { d.set(newValue, forKey: "punctuationMode") }
     }
     /// true = Esc dismisses and pauses suggestions for a few seconds.

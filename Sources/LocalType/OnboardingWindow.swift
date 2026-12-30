@@ -18,12 +18,17 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
     private let style = NSTextView()
     private let practice = NSTextView()
 
-    func show() {
+    func prepare() -> NSWindow? {
         if window == nil { build() }
         refresh()
+        return window
+    }
+
+    func show() {
+        guard let window = prepare() else { return }
         NSApp.activate(ignoringOtherApps: true)
-        window?.center()
-        window?.makeKeyAndOrderFront(nil)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
     }
@@ -336,7 +341,6 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     @objc private func screenToggled() {
         Settings.useScreen = screenSwitch.state == .on
-        ScreenContext.shared.clear()
         ScreenContext.shared.prewarm()
         if Settings.useScreen, !ScreenContext.permitted { ScreenContext.requestPermission() }
         refresh()

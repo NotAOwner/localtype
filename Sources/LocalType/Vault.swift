@@ -7,54 +7,75 @@ import Security
 enum Vault {
     private static let service = "io.github.ramirobuisan.localtype"
     private static let account = "history-key"
-
+    private static let syncAccount = "sync-key"
     private static var cached: SymmetricKey?
 
-    static func key() -> SymmetricKey? {
-        if let cached { return cached }
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                    kSecAttrAccount as String: account, kSecReturnData as String: true]
-        var out: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &out)
-        if status == errSecSuccess, let data = out as? Data, data.count == 32 {
-            cached = SymmetricKey(data: data)
-            return cached
+    // Keep Security framework calls at the boundary. Tests use an in-memory store.
+    struct KeyStore {
+        typealias Fields = [String: Any]
+        let read: (Fields) -> (OSStatus, Data?)
+        let add: (Fields) -> OSStatus
+        let update: (Fields, Fields) -> OSStatus
+
+        private func query(_ name: String) -> Fields {
+            [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+             kSecAttrAccount as String: name]
         }
-        guard status == errSecItemNotFound else { return nil }
-        let new = SymmetricKey(size: .bits256)
-        let data = new.withUnsafeBytes { Data($0) }
-        let add: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                  kSecAttrAccount as String: account, kSecValueData as String: data,
-                                  kSecAttrLabel as String: "LocalType typing history key",
-                                  kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock]
-        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { return nil }
-        cached = new
-        return new
+
+        private func lookup(_ name: String) -> (OSStatus, SymmetricKey?) {
+            var request = query(name)
+            request[kSecReturnData as String] = true
+            let (status, data) = read(request)
+            guard status == errSecSuccess, let data, data.count == 32 else { return (status, nil) }
+            return (status, SymmetricKey(data: data))
+        }
+
+        private func insert(_ name: String, data: Data, label: String) -> OSStatus {
+            var fields = query(name)
+            fields[kSecValueData as String] = data
+            fields[kSecAttrLabel as String] = label
+            fields[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            return add(fields)
+        }
+
+        func historyKey() -> SymmetricKey? {
+            let (status, key) = lookup(account)
+            // A locked or unreadable key must never be treated as a missing key.
+            guard status == errSecItemNotFound else { return key }
+            let created = SymmetricKey(size: .bits256)
+            let result = insert(account, data: created.withUnsafeBytes { Data($0) }, label: "LocalType typing history key")
+            if result == errSecDuplicateItem { return lookup(account).1 }
+            return result == errSecSuccess ? created : nil
+        }
+
+        var syncKey: SymmetricKey? { lookup(syncAccount).1 }
+
+        func setSyncKey(_ key: SymmetricKey) -> Bool {
+            let data = key.withUnsafeBytes { Data($0) }
+            // Update in place. If Keychain refuses the write, the previous key remains available.
+            let status = update(query(syncAccount), [kSecValueData as String: data])
+            guard status == errSecItemNotFound else { return status == errSecSuccess }
+            return insert(syncAccount, data: data, label: "LocalType sync key") == errSecSuccess
+        }
     }
 
-    // MARK: Sync key (derived from the user's sync passphrase; the passphrase itself is never stored)
+    private static let keychain = KeyStore(
+        read: { query in
+            var out: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &out)
+            return (status, out as? Data)
+        },
+        add: { SecItemAdd($0 as CFDictionary, nil) },
+        update: { SecItemUpdate($0 as CFDictionary, $1 as CFDictionary) }
+    )
 
-    private static let syncAccount = "sync-key"
-
-    static var syncKey: SymmetricKey? {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                    kSecAttrAccount as String: syncAccount, kSecReturnData as String: true]
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data, data.count == 32 else { return nil }
-        return SymmetricKey(data: data)
+    static func key() -> SymmetricKey? {
+        if cached == nil { cached = keychain.historyKey() }
+        return cached
     }
 
-    static func setSyncKey(_ key: SymmetricKey?) {
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                   kSecAttrAccount as String: syncAccount]
-        SecItemDelete(base as CFDictionary)
-        guard let key else { return }
-        var add = base
-        add[kSecValueData as String] = key.withUnsafeBytes { Data($0) }
-        add[kSecAttrLabel as String] = "LocalType sync key"
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
-    }
+    static var syncKey: SymmetricKey? { keychain.syncKey }
+    static func setSyncKey(_ key: SymmetricKey) -> Bool { keychain.setSyncKey(key) }
 
     static func seal(_ data: Data, with key: SymmetricKey) -> Data? { try? AES.GCM.seal(data, using: key).combined }
     static func open(_ data: Data, with key: SymmetricKey) -> Data? {

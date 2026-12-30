@@ -15,14 +15,80 @@ enum Updates {
         let url: URL            // release page
         let notes: String       // release notes (Markdown)
         let zip: URL?           // the app download
-        let sha256: String?     // expected SHA-256 of the zip
+        var sha256: String?     // expected SHA-256 of the zip
+
+        var installProblem: String? {
+            guard let zip, zip.scheme?.lowercased() == "https", zip.host?.isEmpty == false else {
+                return "This release has no valid app download attached."
+            }
+            guard let sha256, Updates.validDigest(sha256) else {
+                return "This release has no valid checksum. LocalType cannot verify the download."
+            }
+            return nil
+        }
+
+        mutating func applyChecksumFile(_ file: String) {
+            guard let zip, let digest = Updates.checksum(in: file, for: zip.lastPathComponent),
+                  sha256 == nil || sha256?.lowercased() == digest else {
+                sha256 = nil
+                return
+            }
+            sha256 = digest
+        }
     }
     enum Outcome { case upToDate, available(Release), failed(String) }
 
     /// Set when a check found a newer release (the menu-bar menu shows it).
     private(set) static var available: Release?
 
-    static func check(_ done: @escaping (Outcome) -> Void) {
+    private static func validDigest(_ text: String) -> Bool {
+        text.utf8.count == 64 && text.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    static func checksum(in file: String, for archive: String) -> String? {
+        for line in file.split(whereSeparator: \.isNewline) {
+            let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard let first = parts.first, validDigest(String(first)) else { continue }
+            if parts.count == 2 {
+                let name = parts[1].trimmingCharacters(in: .whitespaces)
+                guard name == archive || name == "*" + archive else { continue }
+            }
+            return first.lowercased()
+        }
+        return nil
+    }
+
+    /// Pair the app archive with its own checksum, even if a release has other downloads.
+    static func metadata(from data: Data) -> (release: Release, checksumURL: URL?)? {
+        func webURL(_ raw: Any?) -> URL? {
+            guard let text = raw as? String, let url = URL(string: text), url.scheme?.lowercased() == "https",
+                  url.host?.isEmpty == false else { return nil }
+            return url
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = obj["tag_name"] as? String, let page = webURL(obj["html_url"]) else { return nil }
+        let version = tag.first?.lowercased() == "v" ? String(tag.dropFirst()) : tag
+        guard version.range(of: #"^[0-9]+(?:\.[0-9]+)*$"#, options: .regularExpression) != nil else { return nil }
+        let notes = obj["body"] as? String ?? ""
+        let assets = obj["assets"] as? [[String: Any]] ?? []
+        func asset(_ name: String) -> URL? {
+            assets.first { ($0["name"] as? String) == name }.flatMap { webURL($0["browser_download_url"]) }
+        }
+        let archive = "LocalType-\(version).zip"
+        let name = asset(archive) == nil ? "LocalType.zip" : archive
+        let zip = asset(name)
+        let checksumURL = zip == nil ? nil : asset(name + ".sha256")
+        let labeled = notes.split(whereSeparator: \.isNewline).filter {
+            $0.range(of: #"(?i)\bsha-?256(?: of the zip)?\s*:"#, options: .regularExpression) != nil
+        }
+        let hashes = Set(labeled.compactMap { line in
+            line.range(of: #"(?i)\b[0-9a-f]{64}\b"#, options: .regularExpression).map { line[$0].lowercased() }
+        })
+        let release = Release(version: version, url: page, notes: notes, zip: zip, sha256: hashes.count == 1 ? hashes.first : nil)
+        return (release, checksumURL)
+    }
+
+    static func check(recordDate: Bool = true, _ done: @escaping (Outcome) -> Void) {
         var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("LocalType/\(current)", forHTTPHeaderField: "User-Agent")
@@ -31,36 +97,28 @@ enum Updates {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let finish = { (o: Outcome) in
                 DispatchQueue.main.async {
-                    Settings.lastUpdateCheck = Date()
+                    if recordDate { Settings.lastUpdateCheck = Date() }
                     if case .available(let r) = o { available = r } else if case .upToDate = o { available = nil }
                     done(o)
                 }
             }
             if let err { return finish(.failed(err.localizedDescription)) }
             if status == 404 { return finish(.failed("No public releases found (the repository may be private or have no releases yet).")) }
-            guard status == 200, let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let tag = obj["tag_name"] as? String, let page = (obj["html_url"] as? String).flatMap(URL.init(string:)) else {
+            guard status == 200, let data, let manifest = metadata(from: data) else {
                 return finish(.failed(status == 200 ? "Couldn't read GitHub's answer." : "GitHub answered with status \(status)."))
             }
-            let version = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-            guard isNewer(version, than: current) else { return finish(.upToDate) }
-            let notes = obj["body"] as? String ?? ""
-            let assets = obj["assets"] as? [[String: Any]] ?? []
-            func asset(_ suffix: String) -> URL? {
-                assets.first { ($0["name"] as? String)?.hasSuffix(suffix) == true }
-                    .flatMap { $0["browser_download_url"] as? String }.flatMap(URL.init(string:))
-            }
-            let zip = asset(".zip")
-            // The checksum comes from a "<zip>.sha256" asset, or else from the release notes.
-            let fromNotes = notes.range(of: #"\b[0-9a-f]{64}\b"#, options: .regularExpression).map { String(notes[$0]) }
-            if let shaURL = asset(".zip.sha256") {
-                URLSession.shared.dataTask(with: shaURL) { d, _, _ in
-                    let text = d.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    let s = text.range(of: #"[0-9a-f]{64}"#, options: .regularExpression).map { String(text[$0]) }
-                    finish(.available(Release(version: version, url: page, notes: notes, zip: zip, sha256: s ?? fromNotes)))
+            guard isNewer(manifest.release.version, than: current) else { return finish(.upToDate) }
+            if let shaURL = manifest.checksumURL {
+                URLSession.shared.dataTask(with: shaURL) { data, response, _ in
+                    var release = manifest.release
+                    if (response as? HTTPURLResponse)?.statusCode == 200,
+                       let data, let file = String(data: data, encoding: .utf8) {
+                        release.applyChecksumFile(file)
+                    }
+                    finish(.available(release))
                 }.resume()
             } else {
-                finish(.available(Release(version: version, url: page, notes: notes, zip: zip, sha256: fromNotes)))
+                finish(.available(manifest.release))
             }
         }.resume()
     }
@@ -87,90 +145,144 @@ enum Updates {
 final class Updater: NSObject, URLSessionDownloadDelegate {
     enum Step { case downloading(Double?), verifying, installing, relaunching, failed(String) }
 
-    private var session: URLSession!
+    private var session: URLSession?
     private var onStep: ((Step) -> Void)?
     private var release: Updates.Release?
     private var task: URLSessionDownloadTask?
+    private let cancelLock = NSLock()
+    private var _cancelled = false
+    private var isCancelled: Bool {
+        get { cancelLock.lock(); defer { cancelLock.unlock() }; return _cancelled }
+        set { cancelLock.lock(); _cancelled = newValue; cancelLock.unlock() }
+    }
 
     func install(_ release: Updates.Release, onStep: @escaping (Step) -> Void) {
+        session?.invalidateAndCancel()
+        session = nil
+        task = nil
+        isCancelled = false
         self.release = release
         self.onStep = onStep
-        guard let zip = release.zip else { return fail("This release has no app download attached.") }
-        guard release.sha256 != nil else { return fail("This release doesn't publish a checksum, so it can't be verified.") }
-        session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
-        task = session.downloadTask(with: zip)
+        if let problem = release.installProblem { return fail(problem) }
+        guard let zip = release.zip else { return }
+        let s = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+        session = s
+        task = s.downloadTask(with: zip)
         task?.resume()
         onStep(.downloading(nil))
     }
 
-    func cancel() { task?.cancel(); session?.invalidateAndCancel() }
+    func cancel() {
+        isCancelled = true
+        task?.cancel()
+        task = nil
+        onStep = nil
+        session?.invalidateAndCancel()
+        session = nil
+    }
 
-    private func fail(_ why: String) { DispatchQueue.main.async { self.onStep?(.failed(why)) } }
-    private func step(_ s: Step) { DispatchQueue.main.async { self.onStep?(s) } }
+    private func fail(_ why: String) {
+        DispatchQueue.main.async {
+            guard !self.isCancelled else { return }
+            self.onStep?(.failed(why))
+        }
+    }
+    private func step(_ s: Step) {
+        DispatchQueue.main.async {
+            guard !self.isCancelled else { return }
+            self.onStep?(s)
+        }
+    }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard downloadTask === task, !isCancelled else { return }
         onStep?(.downloading(totalBytesExpectedToWrite > 0 ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) : nil))
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        guard task === self.task, !isCancelled else { return }
+        self.task = nil
         if let error, (error as NSError).code != NSURLErrorCancelled { fail("Download failed: \(error.localizedDescription)") }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard downloadTask === task, !isCancelled else { return }
+        self.task = nil
+        guard let response = downloadTask.response as? HTTPURLResponse, response.statusCode == 200 else {
+            return fail("The server did not return an app archive.")
+        }
         // The temporary file is deleted when this returns: move it somewhere of our own first.
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("LocalType-update-\(UUID().uuidString)")
         let zip = work.appendingPathComponent("update.zip")
         do {
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: location, to: zip)
-        } catch { return fail("Couldn't save the download: \(error.localizedDescription)") }
-        session.finishTasksAndInvalidate()
+        } catch {
+            try? FileManager.default.removeItem(at: work)
+            return fail("Couldn't save the download: \(error.localizedDescription)")
+        }
         onStep?(.verifying)
         DispatchQueue.global(qos: .userInitiated).async { self.finish(zip: zip, work: work) }
     }
 
     // MARK: Verify and install (background queue)
 
-    private func finish(zip: URL, work: URL) {
-        guard let release else { return }
-        defer { if installedApp == nil { try? FileManager.default.removeItem(at: work) } }
+    enum ArchiveError: LocalizedError {
+        case checksum, contents, identifier, version, signature
+        var errorDescription: String? {
+            switch self {
+            case .checksum: return "The download does not match the published checksum."
+            case .contents: return "The download must contain one app."
+            case .identifier: return "The download is not LocalType."
+            case .version: return "The download has an unexpected version."
+            case .signature: return "The app signature is invalid."
+            }
+        }
+    }
 
-        // 1. Checksum
-        guard let data = try? Data(contentsOf: zip, options: .mappedIfSafe) else { return fail("Couldn't read the download.") }
+    /// Validate the staged app before changing anything in the installed copy.
+    static func verifiedApp(zip: URL, unpacked: URL, checksum: String, version: String) throws -> URL {
+        let data = try Data(contentsOf: zip, options: .mappedIfSafe)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard digest == release.sha256?.lowercased() else { return fail("The download doesn't match the published checksum, so it wasn't installed.") }
+        guard digest == checksum.lowercased() else { throw ArchiveError.checksum }
+        guard run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]) == 0 else { throw ArchiveError.contents }
+        let apps = try FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: [.isSymbolicLinkKey])
+            .filter { $0.pathExtension == "app" }
+        guard apps.count == 1, let app = apps.first,
+              try app.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
+              let info = Bundle(url: app)?.infoDictionary else { throw ArchiveError.contents }
+        guard let id = Bundle.main.bundleIdentifier, info["CFBundleIdentifier"] as? String == id else { throw ArchiveError.identifier }
+        guard info["CFBundleShortVersionString"] as? String == version else { throw ArchiveError.version }
+        guard run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) == 0 else { throw ArchiveError.signature }
+        return app
+    }
 
-        // 2. Unpack and check what's inside
-        let unpacked = work.appendingPathComponent("unpacked")
-        guard Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]) == 0,
-              let app = (try? FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil))?
-                .first(where: { $0.pathExtension == "app" }),
-              let info = Bundle(url: app)?.infoDictionary else { return fail("The download doesn't contain the app.") }
-        guard info["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier else { return fail("The download isn't LocalType.") }
-        guard info["CFBundleShortVersionString"] as? String == release.version else { return fail("The download has an unexpected version.") }
-        guard Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) == 0 else { return fail("The download's signature is invalid.") }
-
+    private func finish(zip: URL, work: URL) {
+        defer { try? FileManager.default.removeItem(at: work) }
+        guard let release, let checksum = release.sha256 else { return fail("Missing update information.") }
         let target = Bundle.main.bundleURL
+        let app: URL
         do {
+            app = try Self.verifiedApp(zip: zip, unpacked: work.appendingPathComponent("unpacked"),
+                                       checksum: checksum, version: release.version)
             try Self.prepareSigningIdentity(of: app, replacing: target)
         } catch {
             return fail(error.localizedDescription)
         }
 
+        guard !isCancelled else { return }
         step(.installing)
         do {
             _ = try FileManager.default.replaceItemAt(target, withItemAt: app, backupItemName: nil, options: [])
         } catch {
             return fail("Couldn't replace \(target.path): \(error.localizedDescription)")
         }
-        installedApp = target
-        try? FileManager.default.removeItem(at: work)
+        guard !isCancelled else { return }
         step(.relaunching)
         DispatchQueue.main.async { Updater.relaunch(target) }
     }
-
-    private var installedApp: URL?
 
     private struct SigningFailure: LocalizedError {
         var errorDescription: String?

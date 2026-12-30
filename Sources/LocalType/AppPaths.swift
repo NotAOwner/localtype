@@ -17,23 +17,30 @@ enum AppPaths {
         // A scratch destination must never pull in the user's real history or models.
         guard ProcessInfo.processInfo.environment["LOCALTYPE_SUPPORT_DIR"] == nil,
               CommandLine.arguments.dropFirst().first?.hasPrefix("--selftest") != true else { return }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        migrateLegacyData(from: base.appendingPathComponent("Cotypist", isDirectory: true), to: support,
+                          preferences: .standard) {
+            let suite = "local.cotypist.clone"
+            return UserDefaults(suiteName: suite)?.persistentDomain(forName: suite)
+        }
+    }
+
+    static func migrateLegacyData(from old: URL, to destination: URL, preferences: UserDefaults,
+                                  legacyPreferences: () -> [String: Any]?) {
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let old = base.appendingPathComponent("Cotypist", isDirectory: true)
-        if fm.fileExists(atPath: old.path) {
-            let oldHistory = old.appendingPathComponent("history.json")
-            let newHistory = support.appendingPathComponent("history.json")
-            if fm.fileExists(atPath: oldHistory.path), !fm.fileExists(atPath: newHistory.path) {
-                try? fm.moveItem(at: oldHistory, to: newHistory)
-            }
+        let source = old.appendingPathComponent("history.json")
+        let target = destination.appendingPathComponent("history.json")
+        // History opens the encrypted store first. Never leave an unused plaintext copy beside it.
+        if !fm.fileExists(atPath: destination.appendingPathComponent("history.enc").path),
+           !fm.fileExists(atPath: target.path),
+           (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+            try? fm.moveItem(at: source, to: target)
         }
 
-        let d = UserDefaults.standard
-        if !d.bool(forKey: "migratedLegacyDefaults") {
-            if let legacy = UserDefaults(suiteName: "local.cotypist.clone")?.persistentDomain(forName: "local.cotypist.clone") {
-                for (k, v) in legacy where d.object(forKey: k) == nil && !k.hasPrefix("NS") { d.set(v, forKey: k) }
-            }
-            d.set(true, forKey: "migratedLegacyDefaults")
+        guard !preferences.bool(forKey: "migratedLegacyDefaults") else { return }
+        for (key, value) in legacyPreferences() ?? [:] where !key.hasPrefix("NS") && preferences.object(forKey: key) == nil {
+            preferences.set(value, forKey: key)
         }
+        preferences.set(true, forKey: "migratedLegacyDefaults")
     }
 }

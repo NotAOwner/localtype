@@ -1,4 +1,5 @@
 import AppKit
+import NaturalLanguage
 import ScreenCaptureKit
 import Vision
 
@@ -12,25 +13,41 @@ final class ScreenContext {
     /// A piece of recognized text and its box, in global top-left coordinates.
     struct Line { let text: String; let rect: CGRect }
 
-    private struct Capture {
+    struct Capture {
         let pid: pid_t, frame: CGRect, title: String?, date: Date, lines: [Line]
         let changes: Int   // `ScreenContext.changes` when the capture started
+
+        func matches(pid: pid_t, caret: CGPoint, title: String?, changes: Int, now: Date) -> Bool {
+            self.pid == pid && frame.contains(caret) && self.title == title && self.changes == changes
+                && (0..<ScreenContext.maxAge).contains(now.timeIntervalSince(date))
+        }
     }
 
     // Main-thread confined.
+    typealias Snapshot = (frame: CGRect, lines: [Line])
+    private let readWindow: (pid_t, CGPoint?, String?) async -> Snapshot?
+    private let hasPermission: () -> Bool
+    private let now: () -> Date
+
+    init(readWindow: @escaping (pid_t, CGPoint?, String?) async -> Snapshot? = ScreenContext.capture,
+         hasPermission: @escaping () -> Bool = { ScreenContext.permitted }, now: @escaping () -> Date = Date.init) {
+        self.readWindow = readWindow
+        self.hasPermission = hasPermission
+        self.now = now
+    }
+
     private var cache: Capture?
     private var inFlight = false
     private var changes = 0
     private var waiting: [() -> Void] = []
     /// The last finished capture, usable or not: one that didn't cover the caret (a sheet, a floating panel) isn't
     /// waited for again until something changes.
-    private var attempt: (pid: pid_t, title: String?, changes: Int, date: Date)?
-    /// After this a capture is redone in the background (its text is still used meanwhile).
+    private var attempt: (pid: pid_t, title: String?, changes: Int, date: Date, caret: CGPoint?)?
+    /// A new message may arrive without a click or a change of window.
     private static let maxAge: TimeInterval = 4
     private static let maxPixelWidth: CGFloat = 2400
 
-    /// CGPreflightScreenCaptureAccess takes ~10 ms, too long for every suggestion: a grant is remembered (macOS
-    /// applies a new one at the next launch anyway), a refusal is checked again after a few seconds.
+    /// Limit expensive permission checks while still noticing a change during the session.
     private static let permissionLock = NSLock()
     private static var granted = false
     private static var checkedAt = Date.distantPast
@@ -39,20 +56,19 @@ final class ScreenContext {
 
     static var permitted: Bool {
         permissionLock.lock(); defer { permissionLock.unlock() }
-        if granted || Date().timeIntervalSince(checkedAt) < 3 { return granted }
+        if (0..<3).contains(Date().timeIntervalSince(checkedAt)) { return granted }
         checkedAt = Date()
         granted = CGPreflightScreenCaptureAccess()
         return granted
     }
     @discardableResult static func requestPermission() -> Bool { CGRequestScreenCaptureAccess() }
 
-    func clear() { cache = nil }
-
     /// Something may have changed what's on screen (a click, another app in front, a sent message, a shortcut that
     /// switches tab or chat): the cached text isn't used again until a new capture.
     func screenMayHaveChanged() {
         dispatchPrecondition(condition: .onQueue(.main))
         changes += 1
+        cache = nil
     }
 
     /// Center of the window in the cache (for the self-test, which has no caret).
@@ -60,41 +76,49 @@ final class ScreenContext {
 
     /// The cache is from this window (and tab: same `title`) and nothing has changed since it was taken.
     private func usable(pid: pid_t, caret: CGPoint, title: String?) -> Capture? {
-        guard let c = cache, c.pid == pid, c.frame.contains(caret), c.title == title, c.changes == changes,
-              Date().timeIntervalSince(c.date) < 60 else { return nil }
+        guard let c = cache, c.matches(pid: pid, caret: caret, title: title, changes: changes, now: now()) else { return nil }
         return c
     }
 
     /// Calls `done` once the text for this window can be read with `text(…)`: at once while the cached capture is
-    /// good (an old one is redone in the background), otherwise after a new capture or `timeout`, whichever is first.
-    /// `caret` is in global top-left coordinates (the Accessibility API's space).
-    func prepare(pid: pid_t, caret: CGPoint, title: String?, timeout: TimeInterval, _ done: @escaping () -> Void) {
+    /// fresh, otherwise after a new capture or `timeout`, whichever is first.
+    /// Only the command-line screen check omits the caret to capture the app's front window.
+    func prepare(pid: pid_t, caret: CGPoint?, title: String?, timeout: TimeInterval, _ done: @escaping () -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
-        guard ScreenContext.permitted else { return done() }
-        if let good = usable(pid: pid, caret: caret, title: title) {
-            if Date().timeIntervalSince(good.date) > ScreenContext.maxAge { capture(pid: pid, caret: caret, title: title) }
-            return done()
-        }
+        guard hasPermission() else { screenMayHaveChanged(); return done() }
+        if let caret, usable(pid: pid, caret: caret, title: title) != nil { return done() }
         if !inFlight, let a = attempt, a.pid == pid, a.title == title, a.changes == changes,
-           Date().timeIntervalSince(a.date) < ScreenContext.maxAge { return done() }
+           a.caret == caret, (0..<Self.maxAge).contains(now().timeIntervalSince(a.date)) { return done() }
+        let stamp = changes
         capture(pid: pid, caret: caret, title: title)
-        guard inFlight else { return done() }
         var called = false
         let once = { if !called { called = true; done() } }
-        waiting.append(once)
+        // The first OCR load can outlive the screenshot. Another window may also have been in flight.
+        // Request one fresh image in either case, within the original timeout. Never relabel an old image as new.
+        waiting.append { [weak self] in
+            guard !called, let self, self.changes == stamp, let a = self.attempt,
+                  a.changes != stamp || a.pid != pid || a.title != title
+                    || (a.caret != caret && caret.map { self.cache?.frame.contains($0) != true } == true)
+                    || !(0..<Self.maxAge).contains(self.now().timeIntervalSince(a.date)),
+                  self.hasPermission() else { return once() }
+            self.capture(pid: pid, caret: caret, title: title)
+            self.waiting.append(once)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: once)
     }
 
-    private func capture(pid: pid_t, caret: CGPoint, title: String?) {
+    private func capture(pid: pid_t, caret: CGPoint?, title: String?) {
         guard !inFlight else { return }
         inFlight = true
-        let stamp = changes, start = Date()
+        let stamp = changes, start = now()
         Task.detached(priority: .userInitiated) {
-            let result = await ScreenContext.capture(pid: pid, caret: caret)
+            let result = await self.readWindow(pid, caret, title)
             await MainActor.run {
                 self.inFlight = false
-                self.attempt = (pid, title, stamp, start)
-                if let result { self.cache = Capture(pid: pid, frame: result.frame, title: title, date: start, lines: result.lines, changes: stamp) }
+                self.attempt = (pid, title, stamp, start, caret)
+                if let result, stamp == self.changes, self.hasPermission() {
+                    self.cache = Capture(pid: pid, frame: result.frame, title: title, date: start, lines: result.lines, changes: stamp)
+                }
                 let w = self.waiting
                 self.waiting = []
                 w.forEach { $0() }
@@ -105,6 +129,7 @@ final class ScreenContext {
     /// Text of the window under the caret, if the cached capture is good for it (see `prepare`).
     func text(pid: pid_t, caret: CGPoint, title: String?, field: CGRect?, excluding prefix: String, limit: Int = 1200) -> String? {
         dispatchPrecondition(condition: .onQueue(.main))
+        guard hasPermission() else { screenMayHaveChanged(); return nil }
         guard let c = usable(pid: pid, caret: caret, title: title) else { return nil }
         return ScreenContext.select(c.lines, window: c.frame, caret: caret, field: field, typed: prefix, limit: limit)
     }
@@ -117,19 +142,24 @@ final class ScreenContext {
     ///   position, not by comparing text). What follows the caret, such as the message quoted in a reply, stays.
     /// - Lines below the field count as twice as far: under a reply box come other replies, above it what it answers.
     static func select(_ lines: [Line], window: CGRect, caret: CGPoint, field: CGRect?, typed prefix: String, limit: Int) -> String? {
+        guard limit > 0 else { return nil }
         let typed = normalize(prefix)
         var candidates = lines.filter { line in
+            guard !line.rect.isEmpty, window.intersects(line.rect) else { return false }
             let n = normalize(line.text)
             guard n.count >= 3, !typed.contains(n) else { return false }
             if let f = field, f.contains(CGPoint(x: line.rect.midX, y: line.rect.midY)),
                line.rect.midY < caret.y + line.rect.height / 2 { return false }
             return true
         }
-        if let f = field, f.width < window.width * 0.8 {
+        if let f = field, !f.isEmpty {
             // Keep only the field's column even when it holds little or no text: a reply box beside a chat list
             // shouldn't pick up other conversations, and without enough text the context is simply left out.
             let lo = f.minX - 24, hi = f.maxX + 24
-            candidates = candidates.filter { min($0.rect.maxX, hi) - max($0.rect.minX, lo) >= $0.rect.width / 2 }
+            candidates = candidates.filter { line in
+                // Vision can merge text from two columns into one box. Drop those ambiguous rows.
+                (lo <= window.minX || line.rect.minX >= lo) && (hi >= window.maxX || line.rect.maxX <= hi)
+            }
         }
         let bottom = max(field?.maxY ?? caret.y, caret.y)
         func distance(_ l: Line) -> CGFloat {
@@ -138,8 +168,9 @@ final class ScreenContext {
         var picked: [Line] = []
         var total = 0
         for line in candidates.sorted(by: { distance($0) < distance($1) }) {
-            if total + line.text.count + 1 > limit { continue }
-            picked.append(line); total += line.text.count + 1
+            let size = line.text.count + (picked.isEmpty ? 0 : 1)
+            if total + size > limit { continue }
+            picked.append(line); total += size
         }
         guard !picked.isEmpty else { return nil }
         if debugBoxes {
@@ -173,23 +204,105 @@ final class ScreenContext {
                 out.append((text, rect, r.count == 1 ? rect : nil))
             }
         }
-        return out.map(\.text).joined(separator: "\n")
+        return String(out.map(\.text).joined(separator: "\n").suffix(limit))
     }
 
-    /// The newest substantive line in a multi-line screen capture, skipping short UI status or composer labels.
-    static func latestMessage(in screen: String) -> String? {
-        let lines = screen.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard lines.count >= 2 else { return nil }
-        let chrome: Set<String> = ["delivered", "read", "sent", "seen", "typing...", "online", "en línea",
-                                   "reply", "forward", "reply forward", "add a comment", "imessage", "sms"]
-        for line in lines.reversed() {
+    private static let interfaceText = #"^("# + [
+        #"message [#@]|reply in thread|add a comment|write a (message|reply)|type a message|send a message$"#,
+        #"sent from my |enviado desde mi |thanks in advance|show previous conversations|search in |sign in to "#,
+        #"start a conversation|open pull request$|all changes saved$|\d+\s+comments?\b|conversation \d+ commits "#,
+        #"(read|seen|delivered|visto|leído|today|yesterday|hoy|ayer) (at |a las )?\d"#,
+    ].joined(separator: "|") + ")"
+
+    /// Keep the latest occurrence of a message when a chat preview duplicates the conversation.
+    private static func messageLines(_ screen: String) -> [String] {
+        var seen = Set<String>(), lines: [String] = []
+        for raw in screen.split(whereSeparator: \.isNewline).reversed() {
+            let line = raw.trimmingCharacters(in: .whitespaces)
             let lower = line.lowercased()
-            if chrome.contains(lower) || lower.hasPrefix("message #") || lower.hasPrefix("message @") { continue }
-            if lower.range(of: #"^\d+\s+comments?\b"#, options: .regularExpression) != nil { continue }
-            if line.split(whereSeparator: \.isWhitespace).count < 3 { continue }
-            return line
+            guard line.contains(where: \.isLetter), seen.insert(lower).inserted else { continue }
+            if !line.contains("?") {
+                // A short sentence can be the latest message. Two bare words are usually a name or label.
+                let count = line.split(whereSeparator: \.isWhitespace).count
+                guard count >= 3 || (count == 2 && (line.hasSuffix(".") || line.hasSuffix("!"))) else { continue }
+                guard lower.range(of: interfaceText, options: .regularExpression) == nil else { continue }
+                // A sender heading such as "Marta Ruiz 10:42" can follow the last actual message.
+                if line.range(of: #"^\p{Lu}\p{L}+(\s+\p{Lu}\p{L}+)?\s+(·\s+)?\d{1,2}:\d\d$"#, options: .regularExpression) != nil { continue }
+            }
+            lines.append(line)
+            if lines.count == 6 { break }
         }
-        return nil
+        return lines.reversed()
+    }
+
+    static func latestMessage(in screen: String) -> String? {
+        guard let line = messageLines(screen).last else { return nil }
+        return latestSentence(in: line)
+    }
+
+    private static func latestSentence(in line: String) -> String {
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = line
+        let sentences = tokenizer.tokens(for: line.startIndex..<line.endIndex)
+        guard let last = sentences.last(where: { line[$0].contains(where: \.isLetter) }) else { return line }
+        return line[last.lowerBound...].trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Filter once so the most recent sentence and the rest of the background always refer to the same lines.
+    static func background(_ screen: String, for prefix: String) -> (text: String, latest: String)? {
+        let messages = messageLines(screen)
+        guard !messages.isEmpty else { return nil }
+        let lines = relevantLines(messages, for: prefix)
+        guard let last = lines.last else { return nil }
+        return (lines.joined(separator: "\n"), latestSentence(in: last))
+    }
+
+    /// A short acknowledgment or a request for something new can leave the subject implicit.
+    static func replyCue(for prefix: String, latest: String) -> String {
+        let words = prefix.split(whereSeparator: \.isWhitespace)
+        let acknowledgment = latest.contains("?") && ChatCompletion.endsSentence(prefix)
+            && !ChatCompletion.endsInQuestion(prefix) && words.count <= 2
+        let needsNoun = words.last.map { ["a", "an"].contains($0.lowercased()) } == true
+        guard acknowledgment || needsNoun else { return "" }
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = latest
+        let topics = tagger.tags(in: latest.startIndex..<latest.endIndex, unit: .word, scheme: .lexicalClass)
+            .compactMap { tag, range in tag == .noun && latest[range].count >= 3 ? String(latest[range]) : nil }
+        guard !topics.isEmpty else { return "" }
+        let topic = topics.suffix(3).joined(separator: " or ")
+        if needsNoun { return "Start with a short noun phrase about \(topic). Use a relevant noun in the first three words.\n" }
+        return "Write only three or four words. Mention \(topic) immediately. Use an action verb. Do not start with 'I am' or repeat the question.\n"
+    }
+
+    /// Short replies often refer to the conversation. When the draft names its own subject, prefer that topic.
+    private static func relevantLines(_ lines: [String], for prefix: String) -> [String] {
+        let tail = prefix.suffix(240).split { $0.isNewline || ".!?".contains($0) }
+            .last(where: { $0.contains(where: \.isLetter) }) ?? ""
+        // A greeting or acknowledgment ("Hi Laura,", "Of course,") is not a new topic.
+        var draft = tail.trimmingCharacters(in: .whitespaces)
+        if let comma = draft.firstIndex(of: ","), draft[..<comma].split(whereSeparator: \.isWhitespace).count <= 2 {
+            draft = draft[draft.index(after: comma)...].trimmingCharacters(in: .whitespaces)
+        }
+        let words = draft.lowercased().split { !$0.isLetter }
+        let references: Set<Substring> = ["this", "that", "these", "those", "it", "them", "esto", "eso", "esa", "ese"]
+        // A complete outgoing question is especially prone to being answered by the model.
+        // Use the conversation only when it shares a subject with that question.
+        let question = ChatCompletion.endsInQuestion(prefix)
+        if !question {
+            guard words.count >= 3, references.isDisjoint(with: words),
+                  let last = words.last, !["the", "a", "an", "el", "la", "un", "una"].contains(last) else { return lines }
+        }
+
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = draft
+        let nouns = Set(tagger.tags(in: draft.startIndex..<draft.endIndex, unit: .word, scheme: .lexicalClass)
+            .compactMap { tag, range in tag == .noun && draft[range].count >= 3 ? draft[range].lowercased() : nil })
+        guard !nouns.isEmpty else { return question ? [] : lines }
+        // A match in one message does not make the other messages relevant.
+        // Compare whole words so that "training" cannot match "train".
+        return lines.filter { line in
+            line.lowercased().split { !$0.isLetter }.contains { nouns.contains(String($0)) }
+        }
     }
 
     /// Accurate recognition in the user's preferred languages. Explicit languages matter: automatic language
@@ -231,12 +344,29 @@ final class ScreenContext {
 
     // MARK: Capture + OCR (background)
 
-    private static func capture(pid: pid_t, caret: CGPoint) async -> (frame: CGRect, lines: [Line])? {
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else { return nil }
+    /// A process can own several overlapping windows. Never take a different window's text on a guess.
+    static func windowIndex(in windows: [(frame: CGRect, title: String?)], caret: CGPoint?, title: String?) -> Int? {
+        guard let caret else { return windows.indices.first }
+        let underCaret = windows.indices.filter { windows[$0].frame.contains(caret) }
+        if let title, !title.isEmpty {
+            let matches = underCaret.filter { windows[$0].title == title }
+            if matches.count == 1 { return matches.first }
+            if underCaret.contains(where: { windows[$0].title?.isEmpty == false }) { return nil }
+        }
+        return underCaret.count == 1 ? underCaret.first : nil
+    }
+
+    static func window(in content: SCShareableContent, pid: pid_t, caret: CGPoint?, title: String?) -> SCWindow? {
         let mine = content.windows.filter {
             $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 60 && $0.frame.height > 40
         }
-        guard let window = mine.first(where: { $0.frame.contains(caret) }) ?? mine.first else { return nil }
+        let windows = mine.map { (frame: $0.frame, title: $0.title) }
+        return windowIndex(in: windows, caret: caret, title: title).map { mine[$0] }
+    }
+
+    private static func capture(pid: pid_t, caret: CGPoint?, title: String?) async -> Snapshot? {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+              let window = window(in: content, pid: pid, caret: caret, title: title) else { return nil }
 
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let cfg = SCStreamConfiguration()

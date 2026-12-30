@@ -9,8 +9,9 @@ final class WritingTrackerTests: XCTestCase {
     private var tracker = WritingTracker()
 
     private func field(_ text: String, element: AXUIElement? = nil, domain: String? = nil, trailing: Int = 0) -> FieldContext {
-        let window = String(text.suffix(1500))
-        return FieldContext(element: element ?? first, prefix: window, rawPrefix: window, caretRect: .zero,
+        let ns = text as NSString
+        let window = ns.substring(from: max(0, ns.length - 1500))
+        return FieldContext(element: element ?? first, prefix: FieldContext.visiblePrefix(window), rawPrefix: window, caretRect: .zero,
                             lineHeight: 16, bundleID: "test", appName: nil, pid: getpid(), domain: domain,
                             caretIndex: text.utf16.count, style: nil, hasTextAfter: trailing > 0, textAfterMaxX: nil,
                             trailingLength: trailing)
@@ -54,6 +55,19 @@ final class WritingTrackerTests: XCTestCase {
         XCTAssertTrue(origin.inserting(" 😊").matches(field(prefix + " 😊")))
     }
 
+    func testTypingAndTabUseTheSameWindowAsTheField() {
+        let prefix = String(repeating: "🌊", count: 800) + "\u{200B}I"
+        var draft = prefix
+        var expected = field(prefix)
+        for part in ["’", "m", " going", " to", " check", " 😊"] {
+            draft += part
+            expected = expected.inserting(part)
+            XCTAssertTrue(expected.matches(field(draft)))
+            XCTAssertEqual(expected.rawPrefix.utf16.count, 1500)
+            XCTAssertFalse(expected.prefix.contains("\u{200B}"))
+        }
+    }
+
     func testSlidingWindowOnlyReportsNewSentencesWithUTF16Offsets() {
         let text = String(repeating: "🌊", count: 1500) + ". Pre-existing sentence in document. Today"
         _ = tracker.observe(field(text))
@@ -69,6 +83,17 @@ final class WritingTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.observe(field("Some totally different pasted text.")).isEmpty)
         XCTAssertTrue(tracker.observe(field("Some")).isEmpty)
         XCTAssertTrue(tracker.observe(field(String(repeating: "x", count: 1600) + ". Another quote.")).isEmpty)
+    }
+
+    func testDifferentFollowingTextOfTheSameLengthResetsAcceptance() {
+        var first = field("I", trailing: 5)
+        first.suffix = " here"
+        _ = tracker.observe(first)
+        _ = tracker.observe(first.inserting(" agree"), accepted: true)
+        var changed = field("I agree", trailing: 5)
+        changed.suffix = " then"
+        _ = tracker.observe(changed)
+        XCTAssertEqual(tracker.observe(changed.inserting(" with you.")).first?.accepted, false)
     }
 
     func testNewlineAndNavigationEndTheAcceptance() {

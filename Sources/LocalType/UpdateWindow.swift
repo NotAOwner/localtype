@@ -19,12 +19,17 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
     private let later = ltButton("Later")
     private let github = ltButton("View on GitHub")
 
-    func show(_ release: Updates.Release) {
+    func prepare(_ release: Updates.Release) -> NSWindow? {
         if window == nil { build() }
         if updater == nil { self.release = release; fill() }
+        return window
+    }
+
+    func show(_ release: Updates.Release) {
+        guard let window = prepare(release) else { return }
         NSApp.activate(ignoringOtherApps: true)
-        window?.center()
-        window?.makeKeyAndOrderFront(nil)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
     }
 
     private func build() {
@@ -197,12 +202,12 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
         bar.isHidden = true
         bar.isIndeterminate = true
         progressLabel.stringValue = ""
-        if r.zip == nil {
-            setNotice("This release has no download attached. Use View on GitHub to get it.", kind: .warning)
+        if let problem = r.installProblem {
+            setNotice(problem, kind: .warning)
         } else {
             setNotice("", kind: .neutral)
         }
-        install.isEnabled = r.zip != nil
+        install.isEnabled = r.installProblem == nil
         later.isEnabled = true
         github.isEnabled = true
     }

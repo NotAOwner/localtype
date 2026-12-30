@@ -54,7 +54,8 @@ struct Shortcut: Equatable {
 
 /// Click, press a combo, done. Esc cancels, ⌫ clears.
 final class ShortcutRecorder: NSButton {
-    static var isRecording = false
+    private static weak var current: ShortcutRecorder?
+    static var isRecording: Bool { current != nil }
     var value: Shortcut? { didSet { refresh() } }
     var onChange: ((Shortcut?) -> Void)?
     private var monitor: Any?
@@ -80,8 +81,7 @@ final class ShortcutRecorder: NSButton {
 
     @objc private func toggle() {
         if monitor != nil { stop(); return }
-        ShortcutRecorder.isRecording = true
-        refresh()
+        Self.current?.stop()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self else { return e }
             if e.keyCode == 53 { self.stop(); return nil }                    // Esc: cancel
@@ -92,12 +92,23 @@ final class ShortcutRecorder: NSButton {
             self.value = s; self.onChange?(s); self.stop()
             return nil
         }
+        if monitor != nil {
+            Self.current = self
+            NotificationCenter.default.addObserver(self, selector: #selector(stop), name: NSWindow.willCloseNotification, object: window)
+        }
+        refresh()
     }
 
-    private func stop() {
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil, monitor != nil { stop() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    @objc private func stop() {
         if let m = monitor { NSEvent.removeMonitor(m) }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
         monitor = nil
-        ShortcutRecorder.isRecording = false
+        Self.current = nil
         refresh()
     }
 }

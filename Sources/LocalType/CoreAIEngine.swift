@@ -20,7 +20,8 @@ final class CoreAIEngine {
 
     enum Request { case completion, list }
 
-    private func advance(_ request: Request) -> UInt64 {
+    /// Reserve one generation for the original request and any retry. A retry must never cancel newer typing.
+    func advance(_ request: Request) -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
         let next = generations[request, default: 0] + 1
@@ -147,10 +148,10 @@ final class CoreAIEngine {
         return created
     }
 
-    func generate(url: URL, messages: [[String: String]], maxTokens: Int, request: Request,
+    func generate(url: URL, messages: [[String: String]], maxTokens: Int, request: Request, generation: UInt64? = nil,
                   stableContext: String? = nil, preview: ((String) -> Void)? = nil,
                   completion: @escaping (Result<String, Error>?) -> Void) {
-        let generation = advance(request)
+        let generation = generation ?? advance(request)
         queue.async {
             guard self.isCurrent(generation, for: request) else { return completion(nil) }
             let result = Result {

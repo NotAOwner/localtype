@@ -4,6 +4,8 @@ import AppKit
 /// (default), or a small bubble. Typo fixes strike through the typo and show the fix after it.
 final class Overlay {
     private let panel: NSPanel
+    var isVisible: Bool { panel.isVisible }
+    var isPreview: Bool { last?.provisional == true }
     private let container = NSView()
     private let bubble = NSVisualEffectView()
     private let label = NSTextField(labelWithString: "")
@@ -20,6 +22,8 @@ final class Overlay {
     var coverText = false
     /// Where the covered text ends (Cocoa x): the backing reaches at least this far.
     var coverUntilX: CGFloat?
+    /// Right edge of the focused text field (Cocoa x), so inline ghost text switches to a bubble instead of overflowing.
+    var fieldMaxX: CGFloat?
     private var last: (text: String, caret: NSRect, isFix: Bool, typo: NSRect?, provisional: Bool)?
 
     init() {
@@ -57,14 +61,32 @@ final class Overlay {
     }
 
     static let ghostOpacity: CGFloat = 0.54
+    static let nextWordOpacity: CGFloat = 0.66
+    static let restOpacity: CGFloat = 0.40
+
+    private func ghostInk(alpha: CGFloat) -> NSColor {
+        if let c = fieldStyle?.color?.usingColorSpace(.sRGB), c.alphaComponent > 0.2 { return c.withAlphaComponent(alpha) }
+        if let bg = backdrop {
+            return NSColor(white: Backdrop.luminance(bg) > 0.55 ? 0 : 1, alpha: alpha)
+        }
+        return LT.Palette.ink.withAlphaComponent(alpha)
+    }
 
     /// A faded version of the field's ink, with enough contrast on light and dark backgrounds.
-    private var ghostColor: NSColor {
-        if let c = fieldStyle?.color?.usingColorSpace(.sRGB), c.alphaComponent > 0.2 { return c.withAlphaComponent(Self.ghostOpacity) }
-        if let bg = backdrop {
-            return NSColor(white: Backdrop.luminance(bg) > 0.55 ? 0 : 1, alpha: Self.ghostOpacity)
+    private var ghostColor: NSColor { ghostInk(alpha: Self.ghostOpacity) }
+
+    /// Emphasizes the next word that a single word-accept press inserts, while keeping the rest softer.
+    private func inlineGhostText(_ text: String, font: NSFont) -> NSAttributedString {
+        guard Settings.keyAcceptWord != nil else {
+            return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: ghostColor])
         }
-        return LT.Palette.inkMuted
+        let (first, rest) = Controller.splitWord(text)
+        guard !first.isEmpty, !rest.isEmpty else {
+            return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: ghostInk(alpha: Self.nextWordOpacity)])
+        }
+        let s = NSMutableAttributedString(string: first, attributes: [.font: font, .foregroundColor: ghostInk(alpha: Self.nextWordOpacity)])
+        s.append(NSAttributedString(string: rest, attributes: [.font: font, .foregroundColor: ghostInk(alpha: Self.restOpacity)]))
+        return s
     }
 
     /// Draw again with what's known now (the background sample usually lands just after the suggestion).
@@ -84,8 +106,7 @@ final class Overlay {
             present(NSAttributedString(string: s, attributes: [.font: f, .foregroundColor: LT.Palette.warning]),
                     hint: acceptHint, at: caret, strikeThrough: inline ? typo : nil, plainSuggestion: false)
         } else {
-            present(NSAttributedString(string: text, attributes: [.font: f, .foregroundColor: ghostColor]),
-                    hint: provisional ? nil : acceptHint, at: caret)
+            present(inlineGhostText(text, font: f), hint: provisional ? nil : acceptHint, at: caret)
         }
     }
 
@@ -126,7 +147,8 @@ final class Overlay {
         label.sizeToFit()
         let inlineWidth = label.frame.width - inset + (hintText == nil ? 0 : keyGap + keyWidth)
         let wouldCoverTypedText = frame.map { caret.maxX + inlineWidth > $0.maxX - margin } ?? false
-        let useBubble = !inline || forceBubble || wouldCoverTypedText || (coverText && backdrop == nil)
+        let overflowsField = fieldMaxX.map { caret.maxX + inlineWidth > $0 + 18 } ?? false
+        let useBubble = !inline || forceBubble || wouldCoverTypedText || overflowsField || (coverText && backdrop == nil)
         let solid = !useBubble && coverText && backdrop != nil
         let lead = useBubble ? 0 : inlineLead
         let pad: CGFloat = useBubble ? 7 : 0
@@ -219,4 +241,93 @@ final class Overlay {
     }
 
     func hide() { panel.orderOut(nil); last = nil }
+}
+
+/// Brief non-activating status pill shown when toggling LocalType via keyboard shortcuts.
+final class StatusHUD {
+    static let shared = StatusHUD()
+
+    private let panel: NSPanel
+    private let background = NSVisualEffectView()
+    private let icon = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private let stack = NSStackView()
+    private var hideWork: DispatchWorkItem?
+
+    private init() {
+        panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+
+        background.material = .popover
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 10
+        background.layer?.cornerCurve = .continuous
+        background.layer?.borderWidth = 0.5
+        background.layer?.masksToBounds = true
+
+        icon.imageScaling = .scaleNone
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        label.font = LT.Text.calloutMedium
+        label.textColor = LT.Palette.ink
+
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = LT.Space.sm
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 13, bottom: 8, right: 14)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(icon)
+        stack.addArrangedSubview(label)
+        background.addSubview(stack)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 15),
+            icon.heightAnchor.constraint(equalToConstant: 15),
+            stack.topAnchor.constraint(equalTo: background.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+        ])
+        panel.contentView = background
+    }
+
+    func show(_ message: String, symbol: String, accent: Bool = true) {
+        hideWork?.cancel()
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+        icon.contentTintColor = accent ? LT.Palette.accentText : LT.Palette.inkMuted
+        label.stringValue = message
+        background.effectiveAppearance.performAsCurrentDrawingAppearance {
+            background.layer?.borderColor = LT.Palette.hairlineStrong.cgColor
+        }
+        let size = stack.fittingSize
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let origin = NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 42)
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        if LT.Motion.reduceMotion {
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+        } else {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { $0.duration = LT.Motion.popoverFade; panel.animator().alphaValue = 1 }
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if LT.Motion.reduceMotion {
+                self.panel.orderOut(nil)
+            } else {
+                NSAnimationContext.runAnimationGroup({ $0.duration = 0.18; self.panel.animator().alphaValue = 0 }) {
+                    self.panel.orderOut(nil)
+                }
+            }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.35, execute: work)
+    }
 }

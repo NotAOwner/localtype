@@ -1,7 +1,97 @@
 import XCTest
 @testable import LocalType
 
-final class ChatCompletionTests: XCTestCase {
+final class ChatCompletionTests: IsolatedSettingsTestCase {
+    func testSignatureRequiresTheWritersNameAndPreservesWhatIsAlreadyTyped() {
+        let context = "Hi Sarah,\n\nThanks for your help.\n\nBest regards,\n"
+        XCTAssertEqual(ChatCompletion.signature(after: context, suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.signature(after: context, suffix: "", profile: "Use a friendly tone."), "")
+        XCTAssertEqual(ChatCompletion.signature(after: context, suffix: "", profile: "Do not sign as Sarah."), "")
+        XCTAssertEqual(ChatCompletion.signature(after: context, suffix: "", profile: "The recipient's name: Sam."), "")
+        XCTAssertEqual(ChatCompletion.signature(after: context, suffix: "", profile: "My name is Alex. Use plain English."), "Alex")
+        XCTAssertEqual(ChatCompletion.signature(after: context + "Al", suffix: "", profile: "Name: Alex Jones"), "ex Jones")
+        XCTAssertEqual(ChatCompletion.signature(after: context, suffix: "Alex", profile: "My name is Alex."), "")
+        XCTAssertEqual(ChatCompletion.signature(after: context + "Other", suffix: "", profile: "My name is Alex."), "")
+        XCTAssertEqual(ChatCompletion.signature(after: "Un saludo,\r\n", suffix: "", profile: "Me llamo Ana de la Cruz."), "Ana de la Cruz")
+        XCTAssertEqual(ChatCompletion.signature(after: "Saludos,\n", suffix: "", profile: "Mi nombre es María-José Ruiz."), "María-José Ruiz")
+        XCTAssertEqual(ChatCompletion.signature(after: context, suffix: "", profile: "Sign as Jo O’Connor.\nMy name is Alex."), "Jo O’Connor")
+        XCTAssertNil(ChatCompletion.signature(after: "He sent his best regards,\n", suffix: "", profile: "My name is Alex."))
+        XCTAssertNil(ChatCompletion.signature(after: "Thanks!\n", suffix: "", profile: "My name is Alex."))
+    }
+
+    func testIndirectQuestionCueDoesNotAddressTheWriter() {
+        for prefix in ["Do you know if the train", "Can you tell me whether the office", "Please let me know when the package"] {
+            XCTAssertTrue(ChatCompletion.senderCue(for: prefix).contains("indirect question"), prefix)
+        }
+        XCTAssertFalse(ChatCompletion.senderCue(for: "Do you know if the train is late?").contains("indirect question"))
+        XCTAssertEqual(ChatCompletion.senderCue(for: "Do you know if the train is late? I need to"), "")
+    }
+
+    func testIndirectQuestionsDoNotRepeatTheSubject() {
+        let prefix = "Can you tell me whether the office"
+        XCTAssertEqual(ChatCompletion.finish("is it open today?", cut: false, context: "", prefix: prefix), " is open today?")
+        XCTAssertEqual(ChatCompletion.finish("will it open soon?", cut: false, context: "", prefix: prefix + " "), "will open soon?")
+        XCTAssertEqual(ChatCompletion.finish("will it be ready?", cut: false, context: "", prefix: "When"), " will it be ready?")
+        XCTAssertEqual(ChatCompletion.finish("are they available?", cut: false, context: "", prefix: "Please let me know if the seats"),
+                       " are available?")
+    }
+
+    func testExactAmountsNeedAnUnambiguousValueInTheDraft() {
+        let end = "We need a budget of"
+        for earlier in ["", "Lunch was $18. ", "The invoice is $120. ", "The previous budget was $250. ",
+                        "The budget is $150–200. ", "The budget is $2 million. ", "The budget is $70/hour. ",
+                        "The budget is $500. The other budget is $800. ", "The budget is not $750. "] {
+            XCTAssertEqual(ChatCompletion.amount(after: earlier + end, suffix: ""), "", earlier)
+        }
+        let draft = "Our approved budget is $4,200. " + end
+        XCTAssertEqual(ChatCompletion.amount(after: draft, suffix: ""), " $4,200")
+        XCTAssertEqual(ChatCompletion.amount(after: draft + " ", suffix: ""), "$4,200")
+        XCTAssertEqual(ChatCompletion.amount(after: draft, suffix: " $4,200."), "")
+        XCTAssertEqual(ChatCompletion.amount(after: "La factura es de 23,50 €. El importe total es de", suffix: ""), " 23,50 €")
+        XCTAssertEqual(ChatCompletion.amount(after: "Presupuesto: 200 euros. Necesitamos un presupuesto de ", suffix: ""), "200 euros")
+        XCTAssertEqual(ChatCompletion.amount(after: "The invoice is $90. Our revenue last year was", suffix: ""), "")
+        XCTAssertNil(ChatCompletion.amount(after: "We should plan the budget", suffix: ""))
+        XCTAssertNil(ChatCompletion.amount(after: "A good example of", suffix: ""))
+        XCTAssertNil(ChatCompletion.amount(after: "Te llamo después de", suffix: ""))
+    }
+
+    func testMediumLimitKeepsTheFinalNounOfAShortSentence() {
+        XCTAssertEqual(Controller.clean("See you at the concert.", prefix: "Yes! ", maxTokens: 12), "See you at the concert.")
+        XCTAssertEqual(Controller.clean("Nos vemos en el parque.", prefix: "Sí. ", maxTokens: 12), "Nos vemos en el parque.")
+        XCTAssertEqual(Controller.clean("See you at the concert.", prefix: "Yes! ", maxTokens: 6), "See you")
+        XCTAssertEqual(Controller.clean("I can come tomorrow morning.", prefix: "Hi. ", maxTokens: 12), "I can come tomorrow")
+    }
+
+    func testMediumLimitAvoidsCuttingAWordGroupInHalf() {
+        let cases = [
+            ("I'm looking forw", "ard to hearing from you.", "ard to hearing from you."),
+            ("Thanks!", " I really appreciate your help with this.", " I really appreciate your help"),
+            ("I'll", " proceed with the next steps.", " proceed with the next steps."),
+            ("Are you coming?", " I just wanted to confirm before leaving.", " I just wanted to confirm"),
+            ("¿Qué te parece?", " Me gustaría saber tu opinión sobre esto.", " Me gustaría saber tu opinión"),
+            ("Could you", " clarify the reasoning behind the change?", " clarify the reasoning"),
+            ("Te llamo luego.", " ¿Te viene bien a las cinco?", " ¿Te viene bien"),
+            ("Hi! ", "How are you doing today?", "How are you doing today?"),
+        ]
+        for (prefix, reply, expected) in cases {
+            XCTAssertEqual(Controller.clean(reply, prefix: prefix, maxTokens: 12), expected, reply)
+        }
+        XCTAssertEqual(Controller.clean(" I really appreciate your help with everything", prefix: "Thanks!",
+                                        suffix: "help today.", maxTokens: 12), " I really appreciate your ")
+        XCTAssertEqual(Controller.clean(" I really appreciate your help.", prefix: "Thanks!", maxTokens: 6), " I really")
+    }
+
+    func testSuggestionStopsAtEveryLineBreak() {
+        for separator in ["\r", "\n", "\r\n", "\u{2028}", "\u{2029}"] {
+            XCTAssertEqual(Controller.clean(" first\(separator)second", prefix: "The"), " first")
+            XCTAssertEqual(Controller.clean("\(separator)second", prefix: "The"), "")
+            XCTAssertEqual(ChatCompletion.join("first\(separator)second", after: "The "), "first")
+            let list = "Steps:\(separator)1. Open Settings\(separator)2. Choose a model\(separator)"
+            XCTAssertEqual(ChatCompletion.join("Test it\(separator)Exit", after: list), "3. Test it")
+            XCTAssertEqual(ChatCompletion.join("Open Settings", after: list), "")
+        }
+    }
+
     func testMessagesUseSingleTurnWithoutUnrelatedExamples() {
         let messages = ChatCompletion.messages(context: "[Writing in Mail]\n\n", text: "Thanks for the update.")
         XCTAssertEqual(messages.count, 2)
@@ -74,5 +164,527 @@ final class ChatCompletionTests: XCTestCase {
         XCTAssertEqual(Controller.advanceSuggestion("appreciate it.", typed: "a"), "ppreciate it.")
         XCTAssertNil(Controller.advanceSuggestion("appreciate it.", typed: "x"))
         XCTAssertNil(Controller.advanceSuggestion("appreciate it.", typed: ""))
+    }
+
+    func testSpanishWordsUseTheirSentenceForSpelling() throws {
+        try XCTSkipUnless(Spelling.languages.contains(where: { $0.hasPrefix("es") }))
+        let cases = [
+            ("Te llamo esta tar", "che", "de"),
+            ("Vamos mañana al par", "que con los niños", "que con los niños"),
+            ("Hola Pablo,\n\nTe adjunto", "el documento.", " el documento."),
+            ("Hola! Mañana no puedo ir a clase porque", "estoy enfermo.", " estoy enfermo."),
+            ("Hola Elena,\n\nEl jueves", "no me viene bien.", " no me viene bien."),
+        ]
+        for (prefix, reply, expected) in cases {
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), expected, prefix)
+        }
+        XCTAssertTrue(Controller.checkTypo("mañan", in: "Nos vemos mañan") == nil)
+    }
+
+    func testEnglishContractionsKeepExactlyOneApostrophe() {
+        for (prefix, reply, expected) in [
+            ("I", "I'm", "'m"),
+            ("I", "'m going home.", "'m going home."),
+            ("We", "'re all set.", "'re all set."),
+            ("I don", "'t know.", "'t know."),
+            ("You should", "n't worry.", "n't worry."),
+            ("I can", "can’t wait.", "’t wait."),
+            ("I do", "don't agree.", "n't agree."),
+            ("She would", "wouldn’t be late.", "n’t be late."),
+            ("I'", "m late.", "m late."),
+            ("I’", "I’m late.", "m late."),
+            ("I'm", "I'm", ""),
+            ("I'll", "look into it.", " look into it."),
+        ] {
+            XCTAssertEqual(ChatCompletion.join(reply, after: prefix), expected, "\(prefix) + \(reply)")
+        }
+    }
+
+    func testCurrentWordOnlyStopsAfterTheContraction() {
+        XCTAssertEqual(Controller.restOfWord("'m happy to help", after: "I"), "'m")
+        XCTAssertEqual(Controller.restOfWord("’re ready", after: "We"), "’re")
+        XCTAssertEqual(Controller.restOfWord("t agree", after: "I don’"), "t")
+        XCTAssertEqual(Controller.restOfWord("ent shortly.", after: "I'll send the docum"), "ent")
+        XCTAssertEqual(Controller.restOfWord(" the draft", after: "I'll send"), "")
+        XCTAssertEqual(Controller.restOfWord("it", after: "I'll send "), "")
+    }
+
+    func testExtraGenerationRoomDoesNotOverrideTheDisplayLength() {
+        let text = " I was wondering if you had time."
+        XCTAssertEqual(Controller.clean(text, prefix: "Did you see it? 👀", maxTokens: 6), " I was")
+        XCTAssertEqual(Controller.clean(text, prefix: "Did you see it? ", maxTokens: 12), "I was wondering if")
+        XCTAssertEqual(Controller.clean(text, prefix: "Did you see it?", maxTokens: 32), text)
+        XCTAssertEqual(Controller.clean(", I'll check the file.", prefix: "Yes", maxTokens: 6), ", I'll check")
+        XCTAssertEqual(Controller.clean("ent today.", prefix: "I'll send the docum", maxTokens: 6), "ent today.")
+        XCTAssertEqual(Controller.clean(" I’ll check.", prefix: "Okay.", maxTokens: 6), " I’ll check.")
+    }
+
+    func testAcceptingWordsAndTypingAheadPreserveTheWholeSuggestion() {
+        for (prefix, reply) in [
+            ("I", "I'm ready for the meeting."),
+            ("I think we should", "check the report."),
+            ("We’re looking forw", "ard to seeing you."),
+            ("I want to know", "if you can make it?"),
+        ] {
+            let continuation = ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix)
+            XCTAssertFalse(continuation.isEmpty)
+            var remaining = continuation
+            var accepted = ""
+            while !remaining.isEmpty {
+                let (word, rest) = Controller.splitWord(remaining)
+                guard !word.isEmpty else { return XCTFail("No progress after \(accepted)") }
+                XCTAssertEqual(Controller.advanceSuggestion(remaining, typed: word), rest)
+                accepted += word
+                remaining = rest
+            }
+            XCTAssertEqual(accepted, continuation)
+        }
+    }
+
+    func testEchoKeepsNewPunctuationAndDropsRepeatedWords() {
+        for (prefix, reply, expected) in [
+            ("Thanks for the report", "Thanks for the report, I'll review it.", ", I'll review it."),
+            ("Thank you", "Thank you!", "!"),
+            ("Thank you!", "Thank you! See you tomorrow.", " See you tomorrow."),
+            ("You can", "can do this.", " do this."),
+            ("I love this ", "this idea", "idea"),
+            ("The file is", "is too big.", " too big."),
+            ("I'm going in", "to the store later", " to the store later"),
+            ("I need to finish the doc", "I need to finish the doc", "ument"),
+        ] {
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), expected, prefix)
+        }
+    }
+
+    func testListDoesNotRepeatAnEarlierItemUnderANewNumber() {
+        let prefix = "Steps:\n1. Open the app\n2. Click Settings\n"
+        for repeated in ["1. Open the app", "3. Open the app.", "Open the app", "2. Click Settings"] {
+            XCTAssertEqual(ChatCompletion.finish(repeated, cut: true, context: "", prefix: prefix), "")
+        }
+        XCTAssertEqual(ChatCompletion.join("5. Click Notifications", after: prefix), "3. Click Notifications")
+        XCTAssertEqual(ChatCompletion.join("eggs", after: "Shopping:\n- eggs\n- milk\n"), "")
+    }
+
+    func testRealWordsKeepTheirBoundariesWithAndWithoutAnEcho() {
+        for (prefix, words) in [
+            ("Can you help me with", "the presentation?"),
+            ("This", "is a test."),
+            ("You can use the button", "on the right."),
+            ("The next", "step is to open Settings."),
+            ("Do you want me to pick", "up some bread?"),
+            ("I'm sure we can find a", "way to make it work."),
+            ("I went home because I", "forgot my phone."),
+            ("Tengo muchas ganas de", "volver a verte."),
+            ("Nos vemos el viernes a", "las cinco."),
+            ("Voy a revisar", "los cambios."),
+        ] {
+            for reply in [words, prefix + " " + words] {
+                XCTAssertEqual(ChatCompletion.join(reply, after: prefix), " " + words, "\(prefix) + \(reply)")
+            }
+        }
+    }
+
+    func testWordOverlapRepairStillCompletesFragments() {
+        XCTAssertEqual(ChatCompletion.join("eline today", after: "Let's check the timel"), "ine today")
+        XCTAssertEqual(ChatCompletion.join("ward to it", after: "I'm looking for"), "ward to it")
+        XCTAssertEqual(ChatCompletion.join("firmar el contrato", after: "Te escribo para con"), "firmar el contrato")
+        XCTAssertEqual(ChatCompletion.join("de", after: "Te llamo esta tar"), "de")
+        XCTAssertEqual(ChatCompletion.join("time next week", after: "We should meet some"), "time next week")
+    }
+
+    func testQuestionsStayInTheWritersVoice() {
+        let cases = [
+            ("How are you?", "I am doing well, thank you for asking. How about you?"),
+            ("What is your name? ", "My name is Chris."),
+            ("Are we still meeting tomorrow?", "Yes, I think so."),
+            ("What do you think?", "What do you think about the proposal?"),
+            ("¿Cómo estás?", "Estoy bien, gracias. ¿Y tú?"),
+            ("I'm", "I'm afraid I can't finish that sentence without more context."),
+            ("I can't", "I can't figure out what to write next."),
+            ("It still doesn't work", "I understand, that can be frustrating."),
+            ("Continue where you left off.", "I apologize for the interruption."),
+        ]
+        for (prefix, reply) in cases {
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), "", prefix)
+        }
+        XCTAssertEqual(ChatCompletion.finish("I hope everything is going well.", cut: true, context: "", prefix: "How are you?"),
+                       " I hope everything is going well.")
+        XCTAssertEqual(ChatCompletion.finish("I need it for the presentation.", cut: true, context: "", prefix: "Can you send it? "),
+                       "I need it for the presentation.")
+        XCTAssertEqual(ChatCompletion.finish("happy to help with this.", cut: true, context: "", prefix: "I'd be"),
+                       " happy to help with this.")
+    }
+
+    func testPreviewsDoNotFlashRepliesBeforeTheFinalCheck() {
+        XCTAssertNil(LLM.previewWord("Yes", context: "", prefix: "Are we still meeting tomorrow? "))
+        XCTAssertNil(LLM.previewWord("Well", context: "", prefix: "How are you?"))
+        XCTAssertNil(LLM.previewWord("I", context: "", prefix: "It still doesn't work"))
+        XCTAssertNil(LLM.previewWord("You", context: "", prefix: "Thanks"))
+        XCTAssertNil(LLM.previewWord("Glad", context: "", prefix: "Thanks for the help"))
+        XCTAssertNil(LLM.previewWord("I'll", context: "", prefix: "I'll send the docum"))
+        XCTAssertEqual(LLM.previewWord("document", context: "", prefix: "I'll send the docum"), "ent")
+        XCTAssertEqual(LLM.previewWord("the", context: "", prefix: "Can you help me with"), " the")
+        let paragraph = "Hello there. " + String(repeating: "We appreciate the update. ", count: 10)
+        XCTAssertNil(LLM.previewWord("Hello", context: "", prefix: paragraph + "Our next step is"))
+    }
+
+    func testPunctuationAndEmojiDoNotChangeTheSpeaker() {
+        let question = ChatCompletion.senderCue(for: "How are you?")
+        XCTAssertFalse(question.isEmpty)
+        for prefix in ["How are you?!", "How are you? 😊", "How are you? 👋🏾  ", "“How are you?”", "How are you?❤️"] {
+            XCTAssertEqual(ChatCompletion.senderCue(for: prefix), question, prefix)
+            XCTAssertNil(LLM.previewWord("Well", context: "", prefix: prefix))
+            XCTAssertEqual(ChatCompletion.finish("I'm doing well, thanks for asking!", cut: true, context: "", prefix: prefix), "", prefix)
+        }
+        XCTAssertFalse(ChatCompletion.endsInQuestion("How are you? 😊 I hope"))
+        XCTAssertFalse(ChatCompletion.endsSentence("It costs 5"))
+        XCTAssertTrue(ChatCompletion.endsInQuestion("¿Qué haces? ❤"))
+        XCTAssertEqual(ChatCompletion.finish("¿Hay algo en lo que pueda ayudarte hoy?", cut: true, context: "", prefix: "¿Cómo estás? 😊"), "")
+        XCTAssertEqual(ChatCompletion.finish("How can I help you today?", cut: true, context: "", prefix: "How are you?"), "")
+        XCTAssertEqual(ChatCompletion.finish("how are you doing today?", cut: true, context: "", prefix: "hey how are you?"), "")
+        XCTAssertEqual(ChatCompletion.finish("Did you see it? 👀 I hope you like it.", cut: true, context: "", prefix: "Did you see it? 👀"),
+                       " I hope you like it.")
+        XCTAssertEqual(ChatCompletion.finish("Thanks 😊", cut: true, context: "", prefix: "Thanks 😊"), "")
+        XCTAssertEqual(ChatCompletion.stripEcho("Did you see it? 👀", prefix: "Did you see it? 👀 "), "")
+        XCTAssertEqual(ChatCompletion.stripEcho("Did you see it? 👀 I hope so.", prefix: "Did you see it? 👀"), " I hope so.")
+        XCTAssertEqual(ChatCompletion.finish("I'm happy to help.", cut: true, context: "", prefix: "I appreciate it!"), "")
+        XCTAssertEqual(ChatCompletion.finish("¡De nada!", cut: true, context: "", prefix: "¡Muchas gracias! 🙏"), "")
+        XCTAssertNil(LLM.previewWord("¡De", context: "", prefix: "¡Muchas gracias! 🙏"))
+    }
+
+    func testDirectRequestsKeepTheSenderAndRecipientInTheirRoles() {
+        for (prefix, reply) in [
+            ("Can you call me back?", "I'm busy, but I'll call you back soon."),
+            ("Are you there? Could you get back to me?", "I will get back to you as soon as possible."),
+            ("Please check. Can you please send us the file? 🙏", "I can send you the file tomorrow."),
+        ] {
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), "", prefix)
+        }
+        XCTAssertEqual(ChatCompletion.finish("I need your input.", cut: true, context: "", prefix: "Can you call me back?"),
+                       " I need your input.")
+        XCTAssertEqual(ChatCompletion.finish("I can send you my notes.", cut: true, context: "", prefix: "Can you send me the file?"),
+                       " I can send you my notes.")
+        XCTAssertEqual(ChatCompletion.senderCue(for: "Where are you? How are you?"), ChatCompletion.senderCue(for: "How are you?"))
+    }
+
+    func testWriterIsThePersonWaitingForAnUpdate() {
+        let prefix = "Do you have any updates for me?"
+        for reply in ["I understand you are waiting for an update.", "I understand that you’re still waiting for a response.",
+                      "Can you please clarify what you are referring to?"] {
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), "")
+        }
+        XCTAssertEqual(ChatCompletion.finish("I’m still waiting for a reply.", cut: true, context: "", prefix: prefix),
+                       " I’m still waiting for a reply.")
+        XCTAssertEqual(ChatCompletion.finish("I understand you're waiting for an update.", cut: true, context: "", prefix: "Sorry for the delay."),
+                       " I understand you're waiting for an update.")
+    }
+
+    func testRetryAfterNewTypingIsCancelledBeforeLoadingTheModel() {
+        let engine = CoreAIEngine()
+        let old = engine.advance(.completion)
+        _ = engine.advance(.completion)
+        let done = expectation(description: "stale retry")
+        engine.generate(url: URL(fileURLWithPath: "/unused"), messages: [], maxTokens: 6,
+                        request: .completion, generation: old) { result in
+            XCTAssertNil(result)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+    }
+
+    func testAlternativesUseTheSameChecksAsTheInlineSuggestion() {
+        let options = ["Yes", "I am doing well", "I hope so. How about you?", "I hope so.", "I was wondering.", "[your name]"]
+        XCTAssertEqual(Controller.alternativeOptions(options, after: "How are you?", current: " I was wondering."), [" I hope so."])
+        XCTAssertEqual(Controller.alternativeOptions(["You are welcome!", "I appreciate it."], after: "Thank you! "), ["I appreciate it."])
+        XCTAssertEqual(Controller.alternativeOptions(["Move forward", "move forward", "Save $100", "Talk soon"],
+                                                      after: "I think we should", current: " talk soon"), [" move forward", " save"])
+    }
+
+    func testInterruptedEchoCannotSuggestAnEarlierLineOrSentence() {
+        let cases = [
+            ("Hi Alex,\n\nThanks for the reminder. I'd like to", "Hi Alex,\n\nThanks for"),
+            ("Hi Maria,\n\nSure! I'll send you the", "Sure! I’ll send"),
+            ("I wanted to check the status before I go", "I wanted to che"),
+            ("Hola! Mañana no puedo ir a clase porque", "Hola! Mañana no puedo"),
+        ]
+        for (prefix, reply) in cases {
+            XCTAssertEqual(ChatCompletion.stripEcho(reply, prefix: prefix), "", prefix)
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), "", prefix)
+        }
+        XCTAssertEqual(ChatCompletion.finish("I'll send you the", cut: true, context: "", prefix: "I'll send you the docum"), "ent")
+        XCTAssertEqual(ChatCompletion.finish("I will send you the details.", cut: true, context: "", prefix: "I will send you the"), " details.")
+    }
+
+    func testShortDraftDoesNotLetAPartialAssistantReplyThrough() {
+        XCTAssertEqual(ChatCompletion.finish("I'm sorry, I can't understand what you mean.", cut: true, context: "", prefix: "I"), "")
+        XCTAssertEqual(ChatCompletion.finish("You are very welcome!", cut: true, context: "", prefix: "Thanks!"), "")
+        XCTAssertEqual(ChatCompletion.finish("I'm sorry for the delay.", cut: true, context: "", prefix: "I"), "'m sorry for the delay.")
+    }
+
+    func testFollowingSentenceMayStartWithThePreviousLastWord() {
+        let cases = [
+            ("Thank you!", "You are very welcome.", ""),
+            ("Thank you! ", "You're welcome!", ""),
+            ("Thank you!", "You saved me a lot of time.", " You saved me a lot of time."),
+            ("Will it work? ", "Work starts on Friday.", "Work starts on Friday."),
+            ("I tested it.", "It still fails.", " It still fails."),
+            ("I tested it.", "I tested it. It still fails.", " It still fails."),
+        ]
+        for (prefix, reply, expected) in cases {
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), expected, prefix)
+        }
+    }
+
+    func testRejectsRepliesToThanksAndProblemReports() {
+        for (prefix, reply) in [
+            ("You need to fix this.", "I understand this is frustrating, but let's work through it together."),
+            ("You need to fix this.", "I am sorry for the inconvenience."),
+            ("I was not able to sign in.", "I am sorry to hear that."),
+            ("I need help.", "Could you provide more context?"),
+            ("I'm", "afraid I can't help you with that right now."),
+            ("Thanks a lot!", "It was my pleasure."),
+            ("Many details changed. Thank you!", "Anytime!"),
+            ("Muchas gracias por tu ayuda.", "Fue un placer ayudarte."),
+            ("¡Gracias!", "De nada."),
+        ] {
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), "", prefix)
+        }
+        XCTAssertEqual(ChatCompletion.finish("You're welcome to join us.", cut: true, context: "", prefix: "See you there."),
+                       " You're welcome to join us.")
+        XCTAssertEqual(ChatCompletion.finish("I understand the problem.", cut: true, context: "", prefix: "I saw your notes."),
+                       " I understand the problem.")
+        XCTAssertEqual(ChatCompletion.finish("Could you provide an update?", cut: true, context: "", prefix: "My order is late."),
+                       " Could you provide an update?")
+        XCTAssertTrue(ChatCompletion.senderCue(for: "Thanks! I'll send the file").isEmpty)
+    }
+
+    func testTruncatedRepliesDistinguishQuotesFromApostrophes() {
+        for reply in ["'the draft'", "‘the draft’", "the draft’", "the draft'"] {
+            XCTAssertEqual(ChatCompletion.join(reply, after: "Please review", cut: true), " the draft")
+        }
+    }
+
+    func testOnlyTheFirstSentenceIsSuggested() {
+        for (prefix, reply, expected) in [
+            ("I saw the", "mockups. They look great.", " mockups."),
+            ("I met", "Dr. Jones today. It went well.", " Dr. Jones today."),
+            ("I tested 1.2.3 and the release is", "version 1.2.3. Can you test it?", " version 1.2.3."),
+            ("Steps:\n1. Start the app\n", "2. Open Settings. Click Next.", "2. Open Settings."),
+            ("Mañana tengo la reu", "nión. Te llamo mañana.", "nión."),
+        ] {
+            XCTAssertEqual(ChatCompletion.finish(reply, cut: true, context: "", prefix: prefix), expected, prefix)
+        }
+    }
+
+    func testAppNamesAndTimestampsCannotJustifyUnrelatedAmounts() {
+        let context = "[Writing in T3 Code]\n[On screen: Read at 17:32]\nThe price was $150."
+        for text in [" $250.", " 40%", " 1500", " fifty thousand dollars.", " 19 pounds.", " veinte dólares.", " veinte euros."] {
+            XCTAssertEqual(ChatCompletion.dropInventedFigures(text, context: context), "", text)
+        }
+        XCTAssertEqual(ChatCompletion.dropInventedFigures(" worth $250.", context: context), " worth")
+        XCTAssertEqual(ChatCompletion.dropInventedFigures(" approximately fifty thousand", context: context), " approximately")
+        for text in [" $150.", " in 5 minutes.", " one more thing.", " paid in dollars."] {
+            XCTAssertEqual(ChatCompletion.dropInventedFigures(text, context: context), text)
+        }
+        XCTAssertEqual(ChatCompletion.dropInventedFigures(" five hundred dollars.", context: "It costs five hundred dollars."),
+                       " five hundred dollars.")
+    }
+
+    func testMidLineMessagesAndSuffixOverlapKeepRightBoundaryClean() {
+        let messages = ChatCompletion.messages(context: "[Writing in Mail]\n\n", text: "I will send", suffix: " by Friday.")
+        let user = messages[1]["content"] ?? ""
+        XCTAssertTrue(user.contains("I will send‸ by Friday."))
+        XCTAssertTrue(user.contains("Never repeat words that already appear after ‸"))
+
+        XCTAssertEqual(ChatCompletion.finish("you the report by Friday.", cut: true, context: "",
+                                             prefix: "I will send", suffix: " by Friday."),
+                       " you the report")
+        XCTAssertEqual(ChatCompletion.finish("you the report by Friday.", cut: true, context: "",
+                                             prefix: "I will send ", suffix: "by Friday."),
+                       "you the report ")
+        XCTAssertEqual(ChatCompletion.finish("the attached file, and let me know.", cut: true, context: "",
+                                             prefix: "Please check", suffix: ", and let me know."),
+                       " the attached file")
+        XCTAssertEqual(ChatCompletion.finish("by Friday.", cut: true, context: "",
+                                             prefix: "I will send", suffix: " by Friday."),
+                       "")
+        XCTAssertEqual(ChatCompletion.finish("scheduled for ", cut: true, context: "",
+                                             prefix: "The meeting is", suffix: " tomorrow."),
+                       " scheduled for")
+    }
+
+    func testEchoOfAWholeWordFinishesAnExistingFragment() {
+        XCTAssertEqual(ChatCompletion.finish("please review this document", cut: true, context: "", prefix: "Could you plea"),
+                       "se review this document")
+        XCTAssertEqual(ChatCompletion.join("tomorrow morning", after: "See you tomor"), "row morning")
+        XCTAssertEqual(ChatCompletion.join("another one", after: "I need a"), " another one")
+        XCTAssertEqual(ChatCompletion.join("something else", after: "Try some "), "something else")
+    }
+
+    func testRejectsUngroundedEstimatesWithoutDroppingOrdinaryPhrases() {
+        for reply in [" several thousand dollars.", " a few hundred euros", " varios miles de euros.", " hundreds of dollars."] {
+            XCTAssertEqual(ChatCompletion.dropInventedFigures(reply, context: "The budget is"), "", reply)
+        }
+        for reply in [" several alternatives.", " a few changes.", " hundreds of people.", " paid in euros."] {
+            XCTAssertEqual(ChatCompletion.dropInventedFigures(reply, context: "We have"), reply)
+        }
+        XCTAssertEqual(ChatCompletion.dropInventedFigures(" several thousand dollars.", context: "It costs several thousand dollars."),
+                       " several thousand dollars.")
+    }
+
+    func testMidLineDoesNotCutInsideWordsOrDoublePunctuation() {
+        let cases = [
+            (" the display", " lay", " the display"),
+            (" nearby", " by", " nearby"),
+            (" the files,", ", then call.", " the files"),
+            (" the files.", ". Thanks!", " the files"),
+            (" the files, and", ", and let me know.", " the files"),
+            (" the files by", " by Friday.", " the files"),
+            (" the files.", " before lunch.", " the files"),
+            (" the files", "before lunch.", " the files "),
+            (" it now.", " Next step.", " it now."),
+            (" mañana", " MAÑANA a las ocho", ""),
+        ]
+        for (suggestion, suffix, expected) in cases {
+            XCTAssertEqual(ChatCompletion.stripSuffixOverlap(suggestion, suffix: suffix), expected, suggestion + "‸" + suffix)
+        }
+    }
+
+    func testWordAcceptanceIncludesTheRequiredSpaceBeforeExistingText() {
+        let previous = Settings.includeTrailingSpace
+        defer { Settings.includeTrailingSpace = previous }
+        Settings.includeTrailingSpace = false
+        let text = ChatCompletion.finish("the file", cut: true, context: "", prefix: "Please review ", suffix: "before Friday.")
+        let first = Controller.splitWord(text)
+        let final = Controller.splitWord(first.rest)
+        XCTAssertEqual(first.word, "the")
+        XCTAssertEqual(final.word, " file ")
+        XCTAssertEqual(final.rest, "")
+        XCTAssertEqual(first.word + final.word + "before Friday.", "the file before Friday.")
+    }
+
+    func testLengthLimitsAndAlternativesRespectTextAfterTheCaret() {
+        XCTAssertEqual(Controller.clean("the file I sent ", prefix: "Please review ", suffix: "before Friday.", maxTokens: 6),
+                       "the file ")
+        XCTAssertEqual(Controller.alternativeOptions(["the file by Friday", "the file", "by Friday", "the report."],
+                                                      after: "Please review ", suffix: "by Friday.", current: "the file "), ["the report "])
+        let user = ChatCompletion.messages(context: "", text: "Send", suffix: " today\rNext paragraph")[1]["content"] ?? ""
+        XCTAssertFalse(user.contains("Next paragraph"))
+    }
+
+    func testDetectTypoSupportsTrailingSpaceAndPersonalVocabulary() {
+        let trailing = Controller.detectTypo(in: "I will recieve ", knownWord: { _ in false })
+        XCTAssertEqual(trailing?.word, "recieve")
+        XCTAssertEqual(trailing?.fix, "receive")
+        XCTAssertEqual(trailing?.deleteCount, 8)
+        XCTAssertEqual(trailing?.trailingSpace, true)
+
+        // Personal vocabulary words are never flagged as typos.
+        XCTAssertNil(Controller.detectTypo(in: "I opened LocalType ", knownWord: { $0.lowercased() == "localtype" }))
+        XCTAssertNil(Controller.detectTypo(in: "Testing zxqvbn", knownWord: { $0.lowercased() == "zxqvbn" }))
+
+        // Mid-sentence proper nouns and acronyms are not falsely corrected after a space.
+        XCTAssertNil(Controller.detectTypo(in: "I met Xanderq ", knownWord: { _ in false }))
+        XCTAssertNil(Controller.detectTypo(in: "Check the QWER ", knownWord: { _ in false }))
+    }
+
+    func testPerAppAndWebsiteInstructionsAndPrivacyRules() {
+        let savedAppRules = Settings.appRules
+        let savedDomainRules = Settings.domainRules
+        let savedAppInstr = Settings.appInstructions
+        let savedDomainInstr = Settings.domainInstructions
+        let savedAppScreen = Settings.appScreenRules
+        let savedDomainScreen = Settings.domainScreenRules
+        let savedUseScreen = Settings.useScreen
+        let savedEnabledDefault = Settings.enabledByDefault
+        defer {
+            Settings.appRules = savedAppRules
+            Settings.domainRules = savedDomainRules
+            Settings.appInstructions = savedAppInstr
+            Settings.domainInstructions = savedDomainInstr
+            Settings.appScreenRules = savedAppScreen
+            Settings.domainScreenRules = savedDomainScreen
+            Settings.useScreen = savedUseScreen
+            Settings.enabledByDefault = savedEnabledDefault
+        }
+
+        Settings.enabledByDefault = true
+        Settings.useScreen = true
+        Settings.appRules = [:]
+        Settings.domainRules = [:]
+        Settings.appInstructions = ["com.apple.Safari": "General browser style."]
+        Settings.domainInstructions = ["google.com": "Google style.\nBe brief.", "mail.google.com": "Formal email tone."]
+        Settings.appScreenRules = ["com.tinyspeck.slackmacgap": false]
+        Settings.domainScreenRules = ["bank.example.com": false]
+
+        XCTAssertEqual(Settings.instruction(for: "com.apple.Safari", domain: "mail.google.com"), "Formal email tone.")
+        XCTAssertEqual(Settings.instruction(for: "com.apple.Safari", domain: "docs.google.com"), "Google style. Be brief.")
+        XCTAssertEqual(Settings.instruction(for: "com.apple.Safari", domain: "example.org"), "General browser style.")
+
+        // Password managers are blocked by default for completions and screen context unless overridden.
+        XCTAssertFalse(Settings.allowed(bundleID: "com.apple.Passwords"))
+        XCTAssertFalse(Settings.screenAllowed(bundleID: "com.apple.Passwords"))
+        XCTAssertFalse(Settings.screenAllowed(bundleID: "com.tinyspeck.slackmacgap"))
+        XCTAssertFalse(Settings.screenAllowed(bundleID: "com.apple.Safari", domain: "bank.example.com"))
+        XCTAssertTrue(Settings.screenAllowed(bundleID: "com.apple.Safari", domain: "github.com"))
+    }
+
+    func testPersonalDetailsUseProfileAndWithholdUnknownContactInfo() {
+        // Self-introductions
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "My name is", suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Me llamo", suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Mi nombre es ", suffix: "", profile: "Be polite."), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Hi, my name is", suffix: "", profile: "My name is Alex."), " Alex")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Hi, my name is ", suffix: "", profile: "My name is Alex."), "Alex")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Me llamo", suffix: "", profile: "Me llamo Ana de la Cruz."), " Ana de la Cruz")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "My name is", suffix: "and I am calling.", profile: "My name is Alex."), " Alex ")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "My name is", suffix: " Alex.", profile: "My name is Alex."), "")
+        XCTAssertNil(ChatCompletion.personalDetail(after: "My name is not", suffix: "", profile: "My name is Alex."))
+
+        // Email addresses
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "My email address is", suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Mi dirección de correo es", suffix: "", profile: "My name is Alex."), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "My email address is", suffix: "", profile: "My email is alex@acme.com."), " alex@acme.com")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Mi dirección de correo es ", suffix: "", profile: "Correo: ana@ejemplo.es"), "ana@ejemplo.es")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Your email address is", suffix: "", profile: "My email is alex@acme.com."), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "My email address is", suffix: "", profile: "Do not use old@acme.com."), "")
+        XCTAssertNil(ChatCompletion.personalDetail(after: "The email is", suffix: "", profile: "My email is alex@acme.com."))
+
+        // Private numbers, codes, addresses, and passwords
+        for prompt in ["My phone number is", "Mi número de teléfono es", "My flight number is", "Our order number is",
+                       "Your confirmation code is", "My address is", "Mi dirección postal es", "The password is"] {
+            XCTAssertEqual(ChatCompletion.personalDetail(after: prompt, suffix: "", profile: "My name is Alex."), "", prompt)
+        }
+        XCTAssertNil(ChatCompletion.personalDetail(after: "Hola, necesito cambiar la contraseña de", suffix: "", profile: ""))
+
+        // Clock times
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Our meeting starts at", suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Mi vuelo sale a las", suffix: "", profile: ""), "")
+        XCTAssertNil(ChatCompletion.personalDetail(after: "The call is at 3:30 PM. Our meeting starts at", suffix: "", profile: ""))
+        XCTAssertNil(ChatCompletion.personalDetail(after: "La reunión empieza a las", suffix: "", profile: "",
+                                                   context: "[On screen:\n¿Te va bien el jueves a las 10?]"))
+        XCTAssertNil(ChatCompletion.personalDetail(after: "I’ll see you at", suffix: "", profile: ""))
+    }
+
+    func testTotalCostUsesExplicitAmountOrWithholds() {
+        XCTAssertEqual(ChatCompletion.amount(after: "The total cost is", suffix: ""), "")
+        XCTAssertEqual(ChatCompletion.amount(after: "The final price is", suffix: ""), "")
+        XCTAssertEqual(ChatCompletion.amount(after: "El coste total es", suffix: ""), "")
+        XCTAssertEqual(ChatCompletion.amount(after: "The estimate is $450. The total cost is", suffix: ""), " $450")
+        XCTAssertNil(ChatCompletion.amount(after: "The budget is", suffix: ""))
+        XCTAssertNil(ChatCompletion.amount(after: "The cost of", suffix: ""))
+    }
+
+    func testDropInventedEmailsAndInvalidAtPrepositions() {
+        XCTAssertEqual(ChatCompletion.dropInventedFigures(" miemail@ejemplo.com", context: ""), "")
+        XCTAssertEqual(ChatCompletion.dropInventedFigures(" at alex@example.com.", context: ""), " at")
+        XCTAssertEqual(ChatCompletion.dropInventedFigures(" alex@acme.com.", context: "Contact: alex@acme.com."), " alex@acme.com.")
+        XCTAssertEqual(ChatCompletion.dropInventedFigures(" @maria", context: ""), " @maria")
+
+        XCTAssertEqual(ChatCompletion.finish("tomorrow.", cut: true, context: "", prefix: "I’ll see you at"), "")
+        XCTAssertEqual(ChatCompletion.finish("Tuesday at ten o'clock.", cut: true, context: "", prefix: "Our meeting starts at"), "")
+        XCTAssertEqual(ChatCompletion.finish("tomorrow's meeting.", cut: true, context: "", prefix: "I’ll see you at"), " tomorrow's meeting.")
+        XCTAssertEqual(ChatCompletion.finish("the cafe tomorrow.", cut: true, context: "", prefix: "I’ll see you at"), " the cafe tomorrow.")
+        XCTAssertEqual(ChatCompletion.finish("tomorrow.", cut: true, context: "", prefix: "I’ll see you"), " tomorrow.")
     }
 }

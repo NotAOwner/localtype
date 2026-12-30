@@ -3,22 +3,46 @@ import ScreenCaptureKit
 
 /// Samples the field's background color next to the caret with a tiny screenshot (Screen Recording permission),
 /// so suggestions can match their surroundings: readable contrast on any page, and a solid backing when the
-/// suggestion has to sit over existing text. LocalType's own windows are left out of the capture.
+/// suggestion has to sit over existing text. Only pixels from the target window are sampled.
 enum Backdrop {
+    private static var cached: (pid: pid_t, title: String?, point: CGPoint, date: Date, color: NSColor)?
+    private static var generation = 0
+    private static let cacheTTL: TimeInterval = 2.5
+
+    /// Clears the cached background color when the active window or view may have changed.
+    static func invalidate() {
+        cached = nil
+        generation += 1
+    }
+
     /// `rect` in global top-left coordinates (Accessibility space). Calls back on the main thread.
-    static func sample(_ rect: CGRect, done: @escaping (NSColor?) -> Void) {
+    static func sample(_ rect: CGRect, pid: pid_t, title: String?, done: @escaping (NSColor?) -> Void) {
         guard ScreenContext.permitted, rect.width >= 1, rect.height >= 1 else { return done(nil) }
+        if let c = cached, c.pid == pid, c.title == title,
+           (0..<cacheTTL).contains(Date().timeIntervalSince(c.date)),
+           abs(c.point.x - rect.minX) < 120, abs(c.point.y - rect.midY) < 60 {
+            return done(c.color)
+        }
+        generation += 1
+        let stamp = generation
+        let anchor = CGPoint(x: rect.minX, y: rect.midY)
         Task.detached(priority: .userInitiated) {
-            let color = await capture(rect)
-            await MainActor.run { done(color) }
+            let color = await capture(rect, pid: pid, caret: anchor, title: title)
+            await MainActor.run {
+                guard stamp == generation, ScreenContext.permitted else { return done(nil) }
+                if let color { cached = (pid, title, anchor, Date(), color) }
+                done(color)
+            }
         }
     }
 
-    private static func capture(_ r: CGRect) async -> NSColor? {
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-              let display = content.displays.first(where: { $0.frame.intersects(r) }) else { return nil }
-        let me = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-        let filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
+    private static func capture(_ rect: CGRect, pid: pid_t, caret: CGPoint, title: String?) async -> NSColor? {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+              let window = ScreenContext.window(in: content, pid: pid, caret: caret, title: title),
+              let display = content.displays.first(where: { $0.frame.contains(caret) }) else { return nil }
+        let r = rect.intersection(window.frame).intersection(display.frame)
+        guard r.width >= 1, r.height >= 1 else { return nil }
+        let filter = SCContentFilter(display: display, including: [window])
         let cfg = SCStreamConfiguration()
         cfg.sourceRect = r.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
         cfg.width = max(1, Int(r.width))     // one pixel per point is plenty for a color

@@ -8,7 +8,7 @@ extension Notification.Name { static let historyChanged = Notification.Name("Loc
 final class History {
     static let shared = History()
 
-    struct Entry: Codable {
+    struct Entry: Codable, Hashable {
         let text: String
         let date: Date
         let app: String?   // bundle ID it was written in (nil in data from older builds)
@@ -19,12 +19,19 @@ final class History {
         var entries: [Entry]
         var deleted: [String: Date]
     }
-    private(set) var entries: [Entry] = []
+    private(set) var entries: [Entry] = [] {
+        didSet {
+            vocabCache = nil
+            phraseIndex = nil
+        }
+    }
     private(set) var deleted: [String: Date] = [:]
     var store: Store { Store(entries: entries, deleted: deleted) }
     /// False while the history file exists but couldn't be read (key unavailable, unreadable or damaged). Nothing is
     /// written or merged until a later retry loads it, so the saved file can't be replaced by an empty store.
     private var isLoaded = false
+    private var vocabCache: [String: (count: Int, display: String)]?
+    private var phraseIndex: [String: [Int]]?
 
     /// Short stable fingerprint of a text (tombstones never store the text itself).
     static func fingerprint(_ text: String) -> String {
@@ -101,31 +108,40 @@ final class History {
     var count: Int { entries.count }
     func count(app: String) -> Int { entries.filter { $0.app == app }.count }
 
-    private func tombstone(_ list: [Entry]) { let now = Date(); for e in list { deleted[History.fingerprint(e.text)] = now } }
-    func deleteAll() {
-        guard ensureLoaded() else { return }
-        tombstone(entries)
-        entries = []
-        save()
+    @discardableResult
+    func deleteAll() -> Bool { remove { _ in true } }
+
+    @discardableResult
+    func delete(app: String) -> Bool { remove { $0.app == app } }
+
+    @discardableResult
+    func delete(_ selection: [Entry]) -> Bool {
+        let selected = Set(selection)
+        return remove { selected.contains($0) }
     }
 
-    func delete(app: String) {
-        guard ensureLoaded() else { return }
-        tombstone(entries.filter { $0.app == app })
-        entries.removeAll { $0.app == app }
-        save()
+    @discardableResult
+    func delete(_ entry: Entry) -> Bool { delete([entry]) }
+
+    private func remove(where matches: (Entry) -> Bool) -> Bool {
+        guard ensureLoaded() else { return false }
+        let now = Date()
+        var next = store
+        next.entries.removeAll { entry in
+            guard matches(entry) else { return false }
+            next.deleted[History.fingerprint(entry.text)] = max(now, entry.date)
+            return true
+        }
+        return next.entries.count == entries.count || save(next)
     }
 
-    func delete(_ entry: Entry) {
-        guard ensureLoaded() else { return }
-        tombstone([entry])
-        entries.removeAll { $0.text == entry.text && $0.date == entry.date }
-        save()
-    }
-
-    private func save() {
-        guard isLoaded, write(store) else { return }
+    // Publish changes only after the encrypted file is on disk. A failed deletion must remain visible.
+    private func save(_ next: Store) -> Bool {
+        guard isLoaded, write(next) else { return false }
+        entries = next.entries
+        deleted = next.deleted
         NotificationCenter.default.post(name: .historyChanged, object: nil)
+        return true
     }
 
     private func write(_ store: Store) -> Bool {
@@ -143,9 +159,10 @@ final class History {
         guard t.count >= 15, t.count <= 300 else { return }
         guard ensureLoaded() else { return }
         guard !entries.contains(where: { $0.text == t }) else { return }
-        entries.append(Entry(text: t, date: Date(), app: app))
-        if entries.count > History.cap { entries.removeFirst(entries.count - History.cap) }
-        save()
+        var next = store
+        next.entries.append(Entry(text: t, date: Date(), app: app))
+        if next.entries.count > History.cap { next.entries.removeFirst(next.entries.count - History.cap) }
+        _ = save(next)
     }
 
     /// Last sentence of `text` (text after the final . ! ? or newline).
@@ -167,17 +184,84 @@ final class History {
         return lastSentence(String(text[...end]), completed: true)
     }
 
-    /// Past sentences sharing words with what's being typed, most relevant first.
-    func relevant(to prefix: String, limit: Int) -> [String] {
-        guard limit > 0, !entries.isEmpty else { return [] }
-        let words = Set(prefix.lowercased().split { !$0.isLetter }.suffix(8).map(String.init).filter { $0.count > 3 })
-        var scored: [(Int, Int, String)] = []
-        for (i, e) in entries.enumerated() {
-            let ew = Set(e.text.lowercased().split { !$0.isLetter }.map(String.init))
-            let score = words.intersection(ew).count
-            if score > 0 { scored.append((score, i, e.text)) }
+    private static let stopwords: Set<String> = [
+        "that", "this", "with", "have", "from", "your", "they", "them", "what", "when", "where", "which",
+        "will", "would", "could", "should", "there", "their", "about", "just", "into", "some", "more", "very",
+        "been", "were", "also", "then", "than", "here", "make", "like", "time", "only", "over", "after",
+        "para", "como", "pero", "esta", "este", "esto", "todo", "todos", "toda", "todas", "algo", "sobre",
+        "tiene", "tengo", "puede", "puedo", "donde", "cuando", "porque", "desde", "hasta", "entre", "muy",
+    ]
+
+    private func vocabulary() -> [String: (count: Int, display: String)] {
+        if let vocabCache { return vocabCache }
+        var counts: [String: (count: Int, display: String)] = [:]
+        for e in entries {
+            var seenInEntry = Set<String>()
+            for raw in e.text.split(whereSeparator: { !($0.isLetter || $0 == "'" || $0 == "’" || $0 == "-") }) {
+                let word = raw.trimmingCharacters(in: CharacterSet(charactersIn: "'’-"))
+                guard word.count >= 2, word.contains(where: \.isLetter) else { continue }
+                let key = word.lowercased()
+                guard seenInEntry.insert(key).inserted else { continue }
+                let prev = counts[key]?.count ?? 0
+                counts[key] = (prev + 1, word)
+            }
         }
-        scored.sort { ($0.0, $0.1) > ($1.0, $1.1) }
-        return scored.prefix(limit).map { $0.2 }
+        vocabCache = counts
+        return counts
+    }
+
+    /// True if the writer has used this word in at least two recorded sentences.
+    func knowsWord(_ word: String) -> Bool {
+        guard !entries.isEmpty, word.count >= 2 else { return false }
+        return (vocabulary()[word.lowercased()]?.count ?? 0) >= 2
+    }
+
+    /// Recurring words from the writer's own history that finish `partial`, most frequent first.
+    func completions(of partial: String, limit: Int = 3) -> [String] {
+        guard limit > 0, !entries.isEmpty, partial.count >= 2 else { return [] }
+        let lower = partial.lowercased()
+        let matches = vocabulary().compactMap { key, info -> (Int, Int, String)? in
+            guard info.count >= 2, key.count > lower.count, key.hasPrefix(lower) else { return nil }
+            let completed = partial + info.display.dropFirst(partial.count)
+            return (info.count, key.count, completed)
+        }
+        return matches.sorted { (-$0.0, $0.1, $0.2) < (-$1.0, $1.1, $1.2) }.prefix(limit).map(\.2)
+    }
+
+    /// Index a word or adjacent pair once per entry. Reuse it across keystrokes until the history changes.
+    private func phrases() -> [String: [Int]] {
+        if let phraseIndex { return phraseIndex }
+        var index: [String: [Int]] = [:]
+        for (i, entry) in entries.enumerated() {
+            let words = entry.text.lowercased().split { !$0.isLetter }.map(String.init)
+            var keys = Set(words.filter { $0.count > 3 && !Self.stopwords.contains($0) })
+            for (a, b) in zip(words, words.dropFirst()) { keys.insert(a + " " + b) }
+            for key in keys { index[key, default: []].append(i) }
+        }
+        phraseIndex = index
+        return index
+    }
+
+    /// Past sentences sharing phrases or meaningful words with what's being typed, boosted for the same app.
+    func relevant(to prefix: String, app: String? = nil, limit: Int) -> [String] {
+        guard limit > 0, !entries.isEmpty else { return [] }
+        let recent = prefix.lowercased().split { !$0.isLetter }.suffix(10).map(String.init)
+        let contentWords = Set(recent.filter { $0.count > 3 && !Self.stopwords.contains($0) })
+        let recentTail = recent.suffix(8)
+        let bigrams = Set(zip(recentTail, recentTail.dropFirst()).map { $0 + " " + $1 })
+        guard !contentWords.isEmpty || !bigrams.isEmpty else { return [] }
+        let index = phrases()
+        var scores = Array(repeating: 0, count: entries.count)
+        for word in contentWords {
+            for i in index[word] ?? [] { scores[i] += 3 }
+        }
+        for pair in bigrams {
+            for i in index[pair] ?? [] { scores[i] += 5 }
+        }
+        let matches = scores.indices.filter { scores[$0] > 0 }
+        if let app {
+            for i in matches where entries[i].app == app { scores[i] += 2 }
+        }
+        return matches.sorted { (scores[$0], $0) > (scores[$1], $1) }.prefix(limit).map { entries[$0].text }
     }
 }

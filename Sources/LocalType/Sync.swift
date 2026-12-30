@@ -14,9 +14,9 @@ enum Sync {
     static var available: Bool { FileManager.default.fileExists(atPath: iCloudDrive.path) }
 
     static var deviceID: String {
-        if let id = UserDefaults.standard.string(forKey: "syncDeviceID") { return id }
+        if let id = Settings.preferences.string(forKey: "syncDeviceID") { return id }
         let id = UUID().uuidString.prefix(8).lowercased()
-        UserDefaults.standard.set(id, forKey: "syncDeviceID")
+        Settings.preferences.set(id, forKey: "syncDeviceID")
         return String(id)
     }
 
@@ -29,11 +29,21 @@ enum Sync {
         return rc == kCCSuccess ? SymmetricKey(data: out) : nil
     }
 
-    /// Stores the key for a new passphrase. Files written with a different passphrase can't be read afterwards.
-    static func setPassphrase(_ passphrase: String) -> Bool {
-        guard passphrase.count >= 8, let key = deriveKey(passphrase) else { return false }
-        Vault.setSyncKey(key)
-        return true
+    enum PassphraseError: LocalizedError {
+        case tooShort, derivation, keychain
+        var errorDescription: String? {
+            switch self {
+            case .tooShort: return "Use at least 8 characters."
+            case .derivation: return "LocalType could not create the sync key."
+            case .keychain: return "Keychain could not save the sync key. Check Keychain access and try again."
+            }
+        }
+    }
+
+    static func setPassphrase(_ passphrase: String, save: (SymmetricKey) -> Bool = Vault.setSyncKey) throws {
+        guard passphrase.count >= 8 else { throw PassphraseError.tooShort }
+        guard let key = deriveKey(passphrase) else { throw PassphraseError.derivation }
+        guard save(key) else { throw PassphraseError.keychain }
     }
 
     enum Result { case ok(added: Int, macs: Int), failed(String) }
@@ -44,7 +54,7 @@ enum Sync {
         guard let key = Vault.syncKey else { return .failed("Set a sync passphrase first.") }
         let folder = iCloudDrive.appendingPathComponent("LocalType", isDirectory: true)
         let result = run(key: key, history: .shared, folder: folder, deviceID: deviceID)
-        if case .ok = result { UserDefaults.standard.set(Date(), forKey: "lastSync") }
+        if case .ok = result { Settings.preferences.set(Date(), forKey: "lastSync") }
         return result
     }
 
@@ -61,12 +71,17 @@ enum Sync {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
             files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         } catch { return .failed("Couldn't read iCloud Drive: \(error.localizedDescription)") }
-        for f in files where f.lastPathComponent.hasPrefix("history-") && !f.lastPathComponent.contains(deviceID) {
-            if f.pathExtension == "icloud" {   // not downloaded yet: ask iCloud for it, pick it up next time
+        let ownFile = "history-\(deviceID).lthist"
+        for f in files {
+            let name = f.lastPathComponent
+            if (name.hasPrefix(".history-") || name.hasPrefix("history-")) && name.hasSuffix(".lthist.icloud") {
                 try? fm.startDownloadingUbiquitousItem(at: f)
                 continue
             }
-            guard f.pathExtension == "lthist", let sealed = try? Data(contentsOf: f) else { continue }
+            guard name.hasPrefix("history-"), name != ownFile, f.pathExtension == "lthist" else { continue }
+            guard let sealed = try? Data(contentsOf: f) else {
+                return .failed("Could not read \(name). Check that iCloud Drive has downloaded the file.")
+            }
             guard let d = Vault.open(sealed, with: key), let store = try? JSONDecoder().decode(History.Store.self, from: d) else {
                 unreadable += 1; continue
             }
@@ -78,13 +93,13 @@ enum Sync {
         guard let d = try? JSONEncoder().encode(history.store), let sealed = Vault.seal(d, with: key) else {
             return .failed("Couldn't encrypt the history.")
         }
-        do { try sealed.write(to: folder.appendingPathComponent("history-\(deviceID).lthist"), options: .atomic) }
+        do { try sealed.write(to: folder.appendingPathComponent(ownFile), options: .atomic) }
         catch { return .failed("Couldn't write to iCloud Drive: \(error.localizedDescription)") }
         if unreadable > 0 { return .failed("\(unreadable) Mac(s) use a different sync passphrase; their history was skipped.") }
         return .ok(added: changed, macs: others.count + 1)
     }
 
-    static var lastSync: Date? { UserDefaults.standard.object(forKey: "lastSync") as? Date }
+    static var lastSync: Date? { Settings.preferences.object(forKey: "lastSync") as? Date }
 
     // MARK: Schedule
 

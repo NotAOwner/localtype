@@ -16,11 +16,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wasEnabled = Settings.enabled
     private var permissionTimer: Timer?
     private var frontmostID: String?
+    private let preload: (URL, @escaping (Error?) -> Void) -> Void
+    private var preparation = 0
 
-    func applicationDidFinishLaunching(_ n: Notification) {
-        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "text.cursor", accessibilityDescription: "LocalType")
+    init(preload: @escaping (URL, @escaping (Error?) -> Void) -> Void = CoreAIEngine.shared.preload) {
+        self.preload = preload
+        super.init()
+    }
 
+    deinit { permissionTimer?.invalidate() }
+
+    func makeMenu() -> NSMenu {
         let m = NSMenu()
         m.delegate = self
         m.addItem(statusLine)
@@ -36,21 +42,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(update)
         m.addItem(.separator())
         m.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        item.menu = m
+        return m
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "text.cursor", accessibilityDescription: "LocalType")
+        item.menu = makeMenu()
         refresh()
 
         NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             Controller.shared.resetWritingContext()
+            ScreenContext.shared.screenMayHaveChanged()
+            Backdrop.invalidate()
+            AX.invalidateDomainCache()
             self.refresh()
             AccessoryButton.shared.update()
-            if !Settings.enabled, self.wasEnabled {
-                CoreAIEngine.shared.unload()
-                if self.accessibilityReady { self.setStatus("Paused · Model unloaded", ok: nil) }
-            } else if Settings.enabled, !self.wasEnabled {
+            if self.wasEnabled != Settings.enabled {
+                self.wasEnabled = Settings.enabled
                 self.checkModel()
             }
-            self.wasEnabled = Settings.enabled
         }
         AccessoryButton.shared.openMenu = { [weak self] point in
             guard let menu = self?.item.menu else { return }
@@ -62,13 +74,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.checkModel()
         }
         let firstRun = !Settings.onboardingDone || CommandLine.arguments.contains("--setup")
-        checkModel()
         Sync.update()
         // After sleep the model may have been unloaded: warm it up before the first suggestion.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.checkModel()
         }
         startWhenTrusted(prompt: !firstRun)
+        checkModel()
         ScreenContext.shared.prewarm()
         Updates.checkInBackgroundIfDue { [weak self] in self?.refreshUpdateItem() }
         if firstRun { OnboardingWindow.shared.show() }
@@ -85,19 +97,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ n: Notification) { CoreAIEngine.shared.shutdown() }
 
-    private func startWhenTrusted(prompt: Bool) {
-        if AX.trusted(prompt: prompt), Controller.shared.start() {
-            accessibilityReady = true
-            checkModel()
-            return
-        }
+    func startWhenTrusted(prompt: Bool, start: @escaping (Bool) -> Bool = { AX.trusted(prompt: $0) && Controller.shared.start() }) {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        accessibilityReady = start(prompt)
+        if accessibilityReady { return }
         setStatus("Needs Accessibility access", ok: false, fix: ("Open Setup…", #selector(openSetup)))
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
-            if AX.trusted(prompt: false), Controller.shared.start() {
-                t.invalidate()
-                self?.accessibilityReady = true
-                self?.checkModel()
-            }
+            guard let self, start(false) else { return }
+            t.invalidate()
+            self.permissionTimer = nil
+            self.accessibilityReady = true
+            self.checkModel()
         }
     }
 
@@ -109,21 +120,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Frontmost app is unchanged while our menu is open (we're an accessory app).
     func menuNeedsUpdate(_ menu: NSMenu) {
-        let words = Stats.shared.today.words
+        let app = NSWorkspace.shared.frontmostApplication.flatMap { $0.processIdentifier == getpid() ? nil : $0 }
+        let domain = app.flatMap { AX.focusedElement(ofApp: $0.processIdentifier) }.flatMap(AX.webDomain(of:))
+        updateMenu(words: Stats.shared.today.words, bundleID: app?.bundleIdentifier, name: app?.localizedName, domain: domain)
+    }
+
+    func updateMenu(words: Int, bundleID: String?, name: String?, domain: String?) {
+        toggle.state = Settings.enabled ? .on : .off
         today.isHidden = words == 0
         today.attributedTitle = NSAttributedString(string: "Today: \(words) word\(words == 1 ? "" : "s") typed for you",
             attributes: [.foregroundColor: LT.Palette.inkMuted, .font: NSFont.menuFont(ofSize: 0)])
-        let app = NSWorkspace.shared.frontmostApplication
-        frontmostID = app?.bundleIdentifier
-        if let id = frontmostID, let name = app?.localizedName {
+        frontmostID = bundleID
+        if let id = frontmostID, let name {
             perApp.isHidden = false
-            perApp.title = Settings.allowed(bundleID: id) ? "Disable in \(name)" : "Enable in \(name)"
+            if let temp = Controller.shared.temporaryOverride(for: id) {
+                perApp.title = temp ? "Disable in \(name) (enabled temporarily)" : "Enable in \(name) (paused for 5 min)"
+            } else {
+                perApp.title = Settings.allowed(bundleID: id) ? "Disable in \(name)" : "Enable in \(name)"
+            }
         } else {
             perApp.isHidden = true
         }
         // Website of the page being typed in, if the frontmost app shows one.
-        frontmostDomain = app.flatMap { $0.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil
-                                        : AX.focusedElement(ofApp: $0.processIdentifier) }.flatMap(AX.webDomain(of:))
+        let blocked = Settings.isSensitive(bundleID) && !Settings.allowed(bundleID: bundleID)
+        frontmostDomain = blocked ? nil : domain.map(Settings.canonicalHost)
         if let domain = frontmostDomain {
             let site = Settings.domainRule(for: domain)?.domain ?? domain
             perSite.isHidden = false
@@ -145,8 +165,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleFrontmostApp() {
         guard let id = frontmostID else { return }
+        let next = !Controller.shared.isAllowed(id)
+        Controller.shared.clearOverride(for: id)
         var rules = Settings.appRules
-        rules[id] = !Settings.allowed(bundleID: id)
+        rules[id] = next
         Settings.appRules = rules
     }
 
@@ -171,15 +193,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openModels() { ModelsWindow.shared.show() }
 
-    private func checkModel() {
-        let store = ModelStore.shared
-        if ModelStore.installedURL(for: store.activeName) == nil, let model = store.list().first {
-            store.activeName = model.name
-            return
-        }
+    func checkModel() {
+        // A retry or replacement can use the same path. Only the most recent request owns the menu status.
+        preparation += 1
+        let request = preparation
         if !Settings.enabled {
             CoreAIEngine.shared.unload()
             if accessibilityReady { setStatus("Paused · Model unloaded", ok: nil) }
+            return
+        }
+        let store = ModelStore.shared
+        if ModelStore.installedURL(for: store.activeName) == nil, let model = store.list().first {
+            store.activeName = model.name
             return
         }
         guard let url = ModelStore.inferenceURL else {
@@ -191,9 +216,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if accessibilityReady {
             setStatus("Preparing \(url.deletingPathExtension().lastPathComponent) on the Neural Engine…", ok: nil)
         }
-        CoreAIEngine.shared.preload(url) { [weak self] error in
+        preload(url) { [weak self] error in
             DispatchQueue.main.async {
-                guard let self, self.accessibilityReady, ModelStore.inferenceURL == url else { return }
+                guard let self, self.preparation == request, self.accessibilityReady,
+                      Settings.enabled, ModelStore.inferenceURL == url else { return }
                 if let error {
                     NSLog("LocalType Core AI load failed: %@", error.localizedDescription)
                     self.setStatus("Neural Engine model failed to load", ok: false, fix: ("Try Again", #selector(self.reconnect)))

@@ -13,7 +13,13 @@ struct InstalledModel {
 
 /// Downloads and imports Core AI models into LocalType's own application support directory.
 final class ModelStore: NSObject, URLSessionDownloadDelegate {
-    static let shared = ModelStore()
+    static let shared = ModelStore(directory: directory)
+    private let folder: URL
+
+    init(directory: URL) {
+        folder = directory
+        super.init()
+    }
 
     struct Entry {
         let file: String
@@ -37,14 +43,21 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
         return dir
     }
 
-    private static func url(for name: String) -> URL? {
-        guard name.lowercased().hasSuffix(".litertlm"), !name.contains("/") else { return nil }
-        return directory.appendingPathComponent(name)
+    private func url(for name: String) -> URL? {
+        guard name.lowercased().hasSuffix(".litertlm"), !name.contains("/"), !name.contains("\0") else { return nil }
+        return folder.appendingPathComponent(name)
+    }
+
+    // A folder can also have the model extension. Only follow links to regular files.
+    private func file(named name: String) -> (url: URL, size: Int64)? {
+        guard let url = url(for: name) else { return nil }
+        var attributes = stat()
+        guard stat(url.path, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFREG else { return nil }
+        return (url, attributes.st_size)
     }
 
     static func installedURL(for name: String) -> URL? {
-        guard let url = url(for: name), FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return url
+        shared.file(named: name)?.url
     }
 
     static var inferenceURL: URL? {
@@ -62,18 +75,18 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
     }
 
     func list() -> [InstalledModel] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: Self.directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        return files.filter { $0.pathExtension.lowercased() == "litertlm" }.map {
-            InstalledModel(name: $0.lastPathComponent,
-                           size: Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))
-        }.sorted { $0.name < $1.name }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names.sorted().compactMap { name in
+            file(named: name).map { InstalledModel(name: name, size: $0.size) }
+        }
     }
 
     func delete(_ file: String) throws {
-        guard let url = Self.installedURL(for: file) else { return }
-        try FileManager.default.removeItem(at: url)
-        CoreAIEngine.shared.unload()
+        guard let url = self.file(named: file)?.url else { return }
+        // Never remove a directory tree, even if the file changed after it was listed.
+        guard unlink(url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         if activeName == file { activeName = "" }
+        else { CoreAIEngine.shared.unload() }
         if Settings.batteryModel == file { Settings.batteryModel = "" }
     }
 
@@ -122,14 +135,13 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
 
     func importFile(_ source: URL) -> String? {
         let name = source.lastPathComponent
-        guard let dest = Self.url(for: name) else { return "Choose a Core AI .litertlm model." }
+        guard let dest = url(for: name) else { return "Choose a Core AI .litertlm model." }
         let entry = Self.catalog.first { $0.file == name }
         let problem = Self.install(source, at: dest) { Self.verify($0, entry: entry) }
         if problem == nil { CoreAIEngine.shared.unload() }
         return problem
     }
 
-    private lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
     private var task: URLSessionDownloadTask?
     private var installing = false
     private var entry: Entry?
@@ -140,14 +152,22 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
 
     func download(_ entry: Entry, progress: @escaping (String, Double?) -> Void, done: @escaping (String?) -> Void) {
         guard !isBusy else { return done("A model is already downloading or installing.") }
+        guard url(for: entry.file) != nil else { return done("Invalid model filename.") }
         self.entry = entry
         onProgress = progress
         onDone = done
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
         task = session.downloadTask(with: entry.url)
         task?.resume()
+        session.finishTasksAndInvalidate()
     }
 
-    func cancelDownload() { task?.cancel() }
+    func cancelDownload() {
+        guard let task else { return }
+        task.cancel()
+        // Clear this task now. A queued completion for it must not start an install or reset the next download.
+        finish("Download cancelled.")
+    }
 
     private func finish(_ error: String?) {
         let done = onDone
@@ -180,7 +200,7 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
         task = nil
         installing = true
         onProgress?("Verifying model…", 1)
-        let dest = Self.directory.appendingPathComponent(entry.file)
+        let dest = folder.appendingPathComponent(entry.file)
         DispatchQueue.global(qos: .utility).async {
             defer { try? FileManager.default.removeItem(at: temporary) }
             let problem = Self.install(temporary, at: dest, moving: true) { Self.verify($0, entry: entry) }
@@ -192,7 +212,8 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard task === self.task, let error = error as NSError? else { return }
+        guard task === self.task else { return }
+        guard let error = error as NSError? else { return finish("The download did not contain a model file.") }
         finish(error.code == NSURLErrorCancelled ? "Download cancelled." : error.localizedDescription)
     }
 }

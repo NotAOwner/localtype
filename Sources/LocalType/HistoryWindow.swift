@@ -21,11 +21,16 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         return f
     }()
 
-    func show() {
+    func prepare() -> NSWindow? {
         if window == nil { build() }
         reloadRows()
+        return window
+    }
+
+    func show() {
+        guard let window = prepare() else { return }
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
     }
 
     private func build() {
@@ -265,7 +270,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     @objc private func deleteSelected() {
         let sel = table.selectedRowIndexes.map { rows[$0] }
         guard !sel.isEmpty else { return }
-        for e in sel { History.shared.delete(e) }
+        if !History.shared.delete(sel) { Self.showDeleteFailure() }
         reloadRows()
     }
 
@@ -274,6 +279,16 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         a.messageText = "Delete all recorded writing?"
         a.informativeText = "This removes the local history used for personalization. It can't be undone."
         a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
-        if a.runModal() == .alertFirstButtonReturn { History.shared.deleteAll(); reloadRows() }
+        if a.runModal() == .alertFirstButtonReturn {
+            if !History.shared.deleteAll() { Self.showDeleteFailure() }
+            reloadRows()
+        }
+    }
+
+    static func showDeleteFailure() {
+        let alert = NSAlert()
+        alert.messageText = "Could not delete saved writing"
+        alert.informativeText = "LocalType could not save the change. Check your disk space and Keychain access. Then try again."
+        alert.runModal()
     }
 }

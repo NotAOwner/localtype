@@ -17,6 +17,7 @@ struct WritingTracker {
     /// When the 1,500-character window slides, its remaining prefix must match the old suffix.
     private func insertionStart(in current: FieldContext) -> String.Index? {
         guard let old = previous, current.sameField(as: old), current.trailingLength == old.trailingLength,
+              current.suffix == old.suffix,
               current.caretIndex >= old.caretIndex else { return nil }
         let window = current.rawPrefix
         let overlap = window.utf16.count - (current.caretIndex - old.caretIndex)

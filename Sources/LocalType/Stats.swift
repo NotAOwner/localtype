@@ -14,13 +14,14 @@ final class Stats {
     }
 
     private(set) var days: [String: Day] = [:]
-    private let url = AppPaths.support.appendingPathComponent("stats.json")
+    private let url: URL
     private static let keyFormat: DateFormatter = {
         let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian); f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"; return f
     }()
 
-    private init() {
+    init(directory: URL = AppPaths.support) {
+        url = directory.appendingPathComponent("stats.json")
         if let d = try? Data(contentsOf: url), let v = try? JSONDecoder().decode([String: Day].self, from: d) { days = v }
     }
 
@@ -31,12 +32,17 @@ final class Stats {
 
     static func key(_ date: Date) -> String { keyFormat.string(from: date) }
 
-    /// Text LocalType inserted for you (one accepted completion, word or emoji).
-    func record(_ text: String, app: String?) {
-        let k = Stats.key(Date())
+    static func wordCount(_ text: String) -> Int {
+        text.split(whereSeparator: \.isWhitespace).filter { $0.contains { $0.isLetter || $0.isNumber } }.count
+    }
+
+    /// Count all inserted text, but only one completion per chain of Tab presses.
+    func record(_ text: String, app: String?, startingCompletion: Bool = true, at date: Date = Date()) {
+        guard !text.isEmpty else { return }
+        let k = Stats.key(date)
         var d = days[k] ?? Day()
-        let words = text.split(whereSeparator: { $0.isWhitespace }).count
-        d.completions += 1
+        let words = Stats.wordCount(text)
+        if startingCompletion { d.completions += 1 }
         d.words += words
         d.chars += text.count
         if let app { d.apps[app, default: 0] += words }
@@ -50,6 +56,7 @@ final class Stats {
 
     /// Buckets for the last `span` days, oldest first: (bucket start, value).
     func series(span: Int, grouping: Grouping, metric: Metric) -> [(Date, Int)] {
+        guard span > 0 else { return [] }
         let cal = Calendar.current
         let end = cal.startOfDay(for: Date())
         guard let start = cal.date(byAdding: .day, value: -(span - 1), to: end) else { return [] }

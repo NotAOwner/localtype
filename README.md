@@ -1,6 +1,7 @@
 # LocalType
 
-A macOS menu-bar app that suggests how to finish your sentence in **any app**, using a language model that runs **entirely on your Mac**. Independent, unofficial project inspired by tools like Cotypist; not affiliated with them.
+LocalType is a macOS menu bar app. It suggests how to finish your sentence in compatible text fields.
+The language model runs **entirely on your Mac**. LocalType is an independent project inspired by Cotypist.
 
 <p align="center"><img src="docs/suggestion.png" width="720" alt="A suggestion as faded text at the cursor in TextEdit, with the alternative-words list below it and the accessory button in the corner"></p>
 
@@ -9,7 +10,12 @@ A macOS menu-bar app that suggests how to finish your sentence in **any app**, u
 - Screen context: reads the window you're typing in (ScreenCaptureKit + on-device Vision OCR) so replies fit the conversation. Only the column of the field you're in counts (not a chat list or sidebar beside it), and after a click, another tab or chat, or a sent message it reads the window again before suggesting
 - Emoji: `:fire` → 🔥, `:thumbs_up:`, a lone ` :` for your most-used, emoticons (`:-)` → 🙂, `<3` → ❤️), preferred skin tone and gender (↓/↑ for other matches)
 - Inline ghost text in the field's own font (read via Accessibility), or a bubble; typo fixes strike through the typo
-- Per-app and per-website rules (websites work in any browser), typing-history viewer with per-app deletion
+- Set writing instructions, suggestions, and screen access for each app or website. A website rule also applies to its subdomains.
+- The most specific website rule applies. Password managers require explicit app permission. A screen exclusion also stops background color sampling.
+- Turn on **Complete inside existing text** to insert suggestions before text on the same line. LocalType removes repeated words at the boundary.
+- To complete an email signature, give your name in writing instructions. For example, use “My name is Alex.” or “Me llamo Ana.”
+- For a budget or invoice total, LocalType can reuse an amount stated in the same draft. Check suggested facts before you accept them.
+- Search saved writing or delete selected sentences. Deleting a sentence also removes it from future searches for writing examples.
 - Statistics: today, a 7/30/90/365-day chart by day/week/month, daily average, estimated time saved
 - Battery: suggestions only on demand, a smaller model, shorter completions; "current word only" length; Setup page that flags macOS inline predictions
 - Works in Chromium/Electron apps (Chrome, Slack, Discord, VS Code…): enables their accessibility tree and finds the caret through text markers
@@ -19,7 +25,7 @@ A macOS menu-bar app that suggests how to finish your sentence in **any app**, u
 - About page with a GitHub release check; `localtype://settings/<page>`, `localtype://setup`, `localtype://history` links
 - Per-app enable/disable, typo guard with suggested fixes, custom style instructions, optional clipboard context,
   optional local writing history for personalization, battery pausing, remappable shortcuts, local statistics
-- No accounts, no analytics, nothing sent anywhere
+- LocalType needs no account and collects no analytics. Model downloads and update checks use the network. Optional history sync uses iCloud Drive.
 
 <p align="center"><img src="docs/settings.png" width="720" alt="LocalType Settings, General page, in dark mode"></p>
 
@@ -43,13 +49,48 @@ Screen context is optional and requires **Screen Recording**. The app feeds reco
 
 Releasing: `scripts/release.sh <version> <notes.md>` bumps the version, builds an ad-hoc-signed app, checks it contains nothing from your Mac, and publishes the zip with its SHA-256 (the app's built-in updater verifies downloads against it). `scripts/make-icon.swift` regenerates the app icon.
 
-Self-tests: `--selftest model.litertlm "text"` (bundled Neural Engine runtime), `--selftest-emoji ":fir"`, `--selftest-screen <pid>`, `--selftest-screen-layout` (which screen text a reply box gets, on a mock chat window), `--selftest-field <bundle ID>` (reads an app's focused field, with its screen text), `--selftest-labs`, `--selftest-update`, and `LOCALTYPE_SUPPORT_DIR=/tmp/x --selftest-sync` (two simulated Macs in a scratch folder).
+## Tests
 
-Headless engine check: `LocalType.app/Contents/MacOS/LocalType --selftest model.litertlm "Some text to continue"`
+Run these commands from the project directory.
+
+- `swift test` runs the unit tests with temporary data and separate settings. The keyboard tests intercept all simulated keystrokes.
+- `swift test --parallel --num-workers 4` runs four test processes at a time.
+- `scripts/test.sh` tests debug and release builds. It checks the app signature, update archive, settings, emoji, typing speed, and simulated history sync.
+- `scripts/test.sh --full` also checks GitHub for updates and imports a temporary copy of the model.
+  It tests screen reading and Accessibility with a temporary editor and a sample chat window.
+- `scripts/test.sh --full --coverage` uses the debug app for the app checks. It combines unit and app coverage in `.build/coverage/index.html`.
+
+The script uses a temporary app and a separate writer profile. It leaves the installed app, saved writing, and clipboard unchanged.
+It uses the first installed `.litertlm` model it finds. To select a model, run `scripts/test.sh --full /path/to/model.litertlm`.
+
+The model tests check English and Spanish suggestions, partial words, text after the cursor, alternative words, synonyms, and cancellation.
+The practice test sends Tab and Option-Tab to the keyboard handler. It checks the inserted text, cursor position, and statistics.
+They require a compatible model and English and Spanish spelling dictionaries. Results can vary with the model.
+
+The full run requires Screen Recording and Accessibility access. The script reports skipped checks. A skipped check makes the full run fail.
+The update check reads release information only. The archive test verifies a local build without installing it.
+The sync test uses temporary files on this Mac. The Keychain tests simulate successful writes and access errors.
+
+Run the memory and thread checks separately. Each command builds its own copy of the tests.
+
+```bash
+swift test --sanitize=address --scratch-path .build/check-address
+swift test --sanitize=thread --scratch-path .build/check-thread
+```
 
 ## How it works
 
-After a brief typing pause, LocalType reads the text before the caret and shows the first complete word when available. It then extends the suggestion as the Neural Engine finishes generating. Inline text stays at the caret. If the suggestion would run off the edge of the screen, LocalType shows it in a nearby bubble. If you type again, LocalType cancels the outdated request. Tab is swallowed only while a suggestion is visible. Accepted text is typed back with synthetic key events. The app passes a text completion prompt with a ‸ cursor marker to Gemma's chat template through the bundled LiteRT-LM C API. The prompt carries the app and website, and for a half-typed word the dictionary's likely words. The reply is re-joined to the text (spacing, mid-word, echoes) and checked for made-up figures, a switch of language, placeholders, run-on sentences, repeats and replies addressed to the user.
+After a short typing pause, LocalType reads the text near the cursor. It shows the first complete word when available.
+The suggestion grows as the model generates more text. If it would extend past the screen, LocalType shows a nearby bubble.
+When you type again, LocalType cancels the old request.
+
+LocalType checks the field and the text again before it accepts a suggestion. It sends the accepted text as simulated keystrokes.
+Each press of Tab keeps a space before a word that already follows the cursor.
+LocalType counts one accepted suggestion even if you press Tab several times to insert it.
+
+The app marks the cursor with ‸ in the model prompt. It includes the app, website, and likely dictionary matches for partial words.
+It checks the result for repeated text, language changes, placeholders, invented figures, and replies addressed to the writer.
+The Medium setting usually shows two to four words. It can keep a fifth word to finish a short question or phrase.
 
 ## Limits
 

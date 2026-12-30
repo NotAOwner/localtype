@@ -4,9 +4,54 @@ import Vision
 
 AppPaths.migrateLegacyData()
 
+/// Strip UserDefaults "-key value" override pairs from self-test positional arguments.
+func selftestArgs(_ raw: ArraySlice<String>) -> [String] {
+    var out: [String] = []
+    var i = raw.startIndex
+    while i < raw.endIndex {
+        let arg = raw[i]
+        if arg.range(of: #"^-[A-Za-z][A-Za-z0-9_]*$"#, options: .regularExpression) != nil,
+           raw.index(after: i) < raw.endIndex {
+            i = raw.index(i, offsetBy: 2)
+            continue
+        }
+        out.append(arg)
+        i = raw.index(after: i)
+    }
+    return out
+}
+
+// Exercise the import, checksum and native backend checks in a disposable model directory.
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-import",
+   let importPath = selftestArgs(CommandLine.arguments.dropFirst(2)).first,
+   selftestArgs(CommandLine.arguments.dropFirst(2)).count == 1 {
+    func checkImport(_ source: URL) throws -> Bool {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        let original = source.resolvingSymlinksInPath()
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        let before = try original.resourceValues(forKeys: keys)
+        let store = ModelStore(directory: folder)
+        if let problem = store.importFile(source) { print(problem); return false }
+        let files = store.list()
+        guard files.count == 1, let file = files.first, file.name == source.lastPathComponent,
+              let size = before.fileSize, file.size == Int64(size) else { print("Imported model differs."); return false }
+        try fm.removeItem(at: folder.appendingPathComponent(file.name))
+        let after = try source.resolvingSymlinksInPath().resourceValues(forKeys: keys)
+        guard after.fileSize == size, before.contentModificationDate == after.contentModificationDate,
+              store.list().isEmpty else { print("Import changed the source."); return false }
+        print("Verified model import and preserved the original file (\(size) bytes).")
+        return true
+    }
+    do { exit(try checkImport(URL(fileURLWithPath: importPath)) ? 0 : 1) }
+    catch { print(error.localizedDescription); exit(1) }
+}
+
 // Exercises the same in-process model and autocomplete filters without Accessibility.
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest" {
-    let args = Array(CommandLine.arguments.dropFirst(2))
+    let args = selftestArgs(CommandLine.arguments.dropFirst(2))
     guard args.count >= 2 else { print("Usage: --selftest <model.litertlm> <text> [<text> …]"); exit(2) }
     let url = URL(fileURLWithPath: args[0])
     let texts = args.dropFirst()
@@ -69,10 +114,57 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--selftest-can
     RunLoop.main.run()
 }
 
+// Test native Accessibility fields in the runner's temporary app. Never type or change focus.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--selftest-fields" {
+    _ = NSApplication.shared
+    guard AX.trusted(prompt: false) else { print("Accessibility permission is unavailable."); exit(77) }
+    let bundle = CommandLine.arguments[2]
+    guard bundle.hasPrefix("io.localtype.testwindow."),
+          let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first else {
+        print("Run scripts/test.sh --full to start the temporary editor."); exit(2)
+    }
+    var fields: [String: AXUIElement] = [:]
+    func collect(_ el: AXUIElement, depth: Int) {
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXIdentifierAttribute as CFString, &value) == .success,
+           let id = value as? String { fields[id] = el }
+        let attribute = depth == 0 ? kAXWindowsAttribute : kAXChildrenAttribute
+        guard depth < 8, AXUIElementCopyAttributeValue(el, attribute as CFString, &value) == .success,
+              let children = value as? [AXUIElement] else { return }
+        for child in children { collect(child, depth: depth + 1) }
+    }
+    collect(AXUIElementCreateApplication(app.processIdentifier), depth: 0)
+    var failures: [String] = []
+    for name in ["password", "search", "readOnly"] {
+        guard let field = fields[name] else { failures.append("missing \(name)"); continue }
+        if AX.editableTextFrame(field) != nil || AX.readContext(element: field) != nil || AX.readSelection(element: field) != nil {
+            failures.append("accepted \(name)")
+        }
+    }
+    guard let draft = fields["draft"], let middle = fields["middle"], let selected = fields["selection"] else {
+        print("Missing editor fields."); exit(1)
+    }
+    if AX.editableTextFrame(draft) == nil || AX.readContext(element: draft)?.prefix != "Thanks for the update, I'll" {
+        failures.append("draft")
+    }
+    if AX.readContext(element: draft, allowing: { _, _ in false }) != nil
+        || AX.readSelection(element: selected, allowing: { _, _ in false }) != nil { failures.append("excluded app") }
+    let inside = AX.readContext(element: middle, completeInside: true)
+    if AX.readContext(element: middle, completeInside: false) != nil || inside?.prefix != "Please 🌊 check"
+        || inside?.suffix != " today." || inside?.hasTextAfter != true { failures.append("mid-line text") }
+    let selection = AX.readSelection(element: selected)
+    if AX.readContext(element: selected) != nil || selection?.text != "great" || selection?.before != "It was"
+        || selection?.after != "today." || selection?.replacing(with: "nice") != " nice " { failures.append("selected text") }
+    if !failures.isEmpty { print("Failed field checks: \(failures)"); exit(1) }
+    print("Verified draft, mid-line, selection, excluded app, password, search and read-only fields.")
+    exit(0)
+}
+
 // Field check: LocalType --selftest-field <bundle ID> — reads that app's focused field the way a suggestion would
 // (works with the app in the background), then asks the model for a suggestion.
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-field" {
     _ = NSApplication.shared
+    guard AX.trusted(prompt: false) else { print("Accessibility permission is unavailable."); exit(77) }
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: CommandLine.arguments[2]).first else {
         print("not running"); exit(1)
     }
@@ -92,6 +184,11 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-fie
     let title = AX.windowTitle(of: el), field = AX.fieldFrame(of: el)
     var pid: pid_t = 0
     AXUIElementGetPid(el, &pid)
+    let domain = AX.webDomain(of: el)
+    guard Settings.allowed(bundleID: app.bundleIdentifier, domain: domain) else {
+        print("Suggestions are disabled for this app or website."); exit(77)
+    }
+    let useScreen = Settings.screenAllowed(bundleID: app.bundleIdentifier, domain: domain)
     let prefix: String, caret: CGPoint, place: String?
     if let ctx = AX.readContext(element: el) {
         print("prefix: …\(ctx.prefix.suffix(50).debugDescription) (\(ctx.prefix.count) chars)")
@@ -103,31 +200,32 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-fie
         // A browser in the background doesn't lay out its caret: the rest can still be checked with the caret at the
         // start of the field.
         var v: CFTypeRef?
-        guard let f = field, AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v) == .success, let text = v as? String else {
+        guard let f = AX.editableTextFrame(el), AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v) == .success, let text = v as? String else {
             print("readContext: nil — LocalType would not suggest here (see a field probe for which check fails)"); exit(1)
         }
         print("readContext: nil (no caret position; an app in the background often has none) — caret taken as the field's start")
         let app = NSRunningApplication(processIdentifier: pid)
-        let domain = AX.webDomain(of: el)
         (prefix, caret, place) = (text, CGPoint(x: f.minX + 4, y: f.minY + 12),
                                   domain.map { "\(app?.localizedName ?? "") on \($0)" } ?? app?.localizedName)
     }
     // The screen text as a suggestion would get it (needs "Screen context" on and Screen Recording).
     print("window: \(title.map { $0.debugDescription } ?? "nil") · field: \(field.map { "\($0)" } ?? "none")")
     let t0 = Date()
-    ScreenContext.shared.prepare(pid: pid, caret: caret, title: title, timeout: 30) {
+    func suggest() {
         var screen: String?
-        if Settings.useScreen {
+        if useScreen {
             let whole = ScreenContext.shared.text(pid: pid, caret: caret, title: title, field: nil, excluding: prefix)
             screen = ScreenContext.shared.text(pid: pid, caret: caret, title: title, field: field, excluding: prefix)
             print("── screen [\(Int(Date().timeIntervalSince(t0) * 1000)) ms], whole window:\n\(whole ?? "none")\n── for this field:\n\(screen ?? "none")\n──")
         }
         let t1 = Date()
-        LLM().complete(prefix: prefix, appName: place, screen: screen) { out in
+        LLM().complete(prefix: prefix, appName: place, bundleID: app.bundleIdentifier, domain: domain, screen: screen) { out in
             print("suggestion [\(Int(Date().timeIntervalSince(t1) * 1000)) ms]: \(out.map { $0.debugDescription } ?? "nil")")
-            DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(out == nil ? 1 : 0) }
+            DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(out?.isEmpty == false ? 0 : 1) }
         }
     }
+    if useScreen { ScreenContext.shared.prepare(pid: pid, caret: caret, title: title, timeout: 60, suggest) }
+    else { suggest() }
     RunLoop.main.run()
 }
 
@@ -178,17 +276,14 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-lab
     let llm = LLM()
     let prefix = "Thanks for the update. I think we should"
     llm.list(system: Controller.alternativesPrompt, user: Controller.alternativesUserPrompt(place: "Mail", prefix: prefix), count: 6) { alts in
-        let cleaned = Array(alts.map {
-            let joined = ChatCompletion.join(Controller.continuingCase($0, after: prefix), after: prefix)
-            return ChatCompletion.dropAssistantReply(joined, prefix: prefix)
-        }.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.prefix(5))
+        let cleaned = Controller.alternativeOptions(alts, after: prefix)
         print("alternatives after \"\(prefix)\": " + cleaned.map(\.debugDescription).joined(separator: ", "))
         print("case: \(Controller.continuingCase("Moving forward", after: "we should")) / \(Controller.continuingCase("I agree", after: "and")) / \(Controller.continuingCase("Laura said", after: "and")) / \(Controller.continuingCase("Great idea", after: "Done."))")
         let user = "Passage: …The results were «good», but the second test took much longer than expected.…\n\nReplace: good"
         llm.list(system: Controller.synonymsPrompt, user: user, count: 5) { syns in
             print("synonyms for «good»: " + syns.joined(separator: ", "))
             print("case matching: \(Controller.matchCase("excellent", to: "Good")) / \(Controller.matchCase("great", to: "GOOD"))")
-            DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(alts.isEmpty || syns.isEmpty ? 1 : 0) }
+            DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(cleaned.isEmpty || syns.isEmpty ? 1 : 0) }
         }
     }
     RunLoop.main.run()
@@ -197,8 +292,78 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-lab
 // Update check: LocalType --selftest-update
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-update" {
     print("current: \(Updates.current); 0.10.0 > 0.9.2: \(Updates.isNewer("0.10.0", than: "0.9.2")); 0.3.0 > 0.3.0: \(Updates.isNewer("0.3.0", than: "0.3.0"))")
-    Updates.check { outcome in print("check: \(outcome)"); exit(0) }
+    guard Updates.isNewer("0.10.0", than: "0.9.2"), !Updates.isNewer("0.3.0", than: "0.3.0") else { exit(1) }
+    Updates.check(recordDate: false) { outcome in
+        switch outcome {
+        case .failed(let reason): print("Check failed: \(reason)"); exit(1)
+        case .upToDate: print("Up to date.")
+        case .available(let release): print("Available: \(release.version)")
+        }
+        exit(0)
+    }
     RunLoop.main.run()
+}
+
+// Validate a local test build through the updater without installing or relaunching it.
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--selftest-archive" {
+    let zip = URL(fileURLWithPath: CommandLine.arguments[2])
+    let checksum = CommandLine.arguments[3]
+    func checkArchive() throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: work) }
+        do {
+            _ = try Updater.verifiedApp(zip: zip, unpacked: work.appendingPathComponent("bad-hash"),
+                                        checksum: "", version: Updates.current)
+            throw CocoaError(.fileReadCorruptFile)
+        } catch Updater.ArchiveError.checksum { print("Rejected incorrect checksum.") }
+        do {
+            _ = try Updater.verifiedApp(zip: zip, unpacked: work.appendingPathComponent("bad-version"),
+                                        checksum: checksum, version: "unexpected-version")
+            throw CocoaError(.fileReadCorruptFile)
+        } catch Updater.ArchiveError.version { print("Rejected incorrect version.") }
+        _ = try Updater.verifiedApp(zip: zip, unpacked: work.appendingPathComponent("verified"),
+                                    checksum: checksum, version: Updates.current)
+        print("Verified app archive and signature.")
+    }
+    do { try checkArchive(); exit(0) }
+    catch { print(error.localizedDescription); exit(1) }
+}
+
+// Building the search index constructs every settings page without activating a window or reading a Keychain item.
+if CommandLine.arguments.dropFirst().first == "--selftest-ui" {
+    let env = ProcessInfo.processInfo.environment
+    guard env["LOCALTYPE_SUPPORT_DIR"] != nil, env["LOCALTYPE_TEST_MODEL"] != nil else {
+        print("Run scripts/test.sh to use temporary data."); exit(2)
+    }
+    _ = NSApplication.shared
+    let update = Updates.Release(version: "1.0", url: Updates.repoURL, notes: "# Changes\n- Sample note", zip: nil, sha256: nil)
+    let windows = [OnboardingWindow.shared.prepare(), ModelsWindow.shared.prepare(),
+                   HistoryWindow.shared.prepare(), UpdateWindow.shared.prepare(update)]
+    for candidate in windows {
+        guard let window = candidate, let content = window.contentView, !window.isVisible,
+              content.bounds.width > 0, content.bounds.height > 0 else { print("Invalid window"); exit(1) }
+        content.layoutSubtreeIfNeeded()
+        print("Prepared \(window.title)")
+    }
+    let settings = SettingsWindow(rememberWindow: false, hasSyncKey: { false })
+    let pages = settings.searchIndex()
+    let terms = ["accessibility", "suggestion delay", "screen recording", "recorded texts", "emoji", "shortcut",
+                 "battery", "website", "synonyms", "statistics", "version"]
+    let missing = zip(terms, pages).compactMap { term, page in page.contains(term) ? nil : term }
+    for i in pages.indices {
+        guard let window = settings.prepare(page: i), let content = window.contentView, !window.isVisible,
+              !window.title.isEmpty else { print("Could not prepare settings page \(i)"); exit(1) }
+        window.setContentSize(NSSize(width: 820, height: 480))
+        content.layoutSubtreeIfNeeded()
+        guard let split = window.contentViewController as? NSSplitViewController, split.splitViewItems.count == 2,
+              split.splitViewItems[1].viewController.view.bounds.width >= 580 else {
+            print("Invalid layout for \(window.title)"); exit(1)
+        }
+    }
+    print("Built \(pages.count) settings pages. Missing search terms: \(missing)")
+    exit(pages.count == terms.count && missing.isEmpty ? 0 : 1)
 }
 
 // Practice box check: LocalType --selftest-practice — reads a "Try it" text view directly (no Accessibility).
@@ -215,11 +380,38 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pra
     let other = NSTextView(); other.string = "Not the practice box"
     print("other text view ignored: \(AX.ownContext(other) == nil)")
     let t0 = Date()
-    guard let ctx = AX.ownContext(tv) else { print("practice context: nil"); exit(1) }
+    guard AX.ownContext(other) == nil, let ctx = AX.ownContext(tv), ctx.isPractice,
+          ctx.prefix == tv.string, ctx.caretRect.height > 0 else { print("Invalid practice context."); exit(1) }
     print("practice context in \(Int(Date().timeIntervalSince(t0) * 1000)) ms: prefix \(ctx.prefix.debugDescription), caret \(ctx.caretRect), font \(ctx.style?.font.pointSize ?? 0), isPractice \(ctx.isPractice)")
-    LLM().complete(prefix: ctx.prefix, appName: ctx.place) { out in
-        print("suggestion: \(out.map { $0.debugDescription } ?? "nil")")
-        DispatchQueue.main.async { CoreAIEngine.shared.shutdown(); exit(out == nil ? 1 : 0) }
+    guard ModelStore.inferenceURL != nil else { print("No model available."); exit(1) }
+    // Run the real keyboard handler, delivering its output only to this practice view.
+    let before = tv.string, accepted = Settings.accepted, shown = Settings.shown
+    let controller = Controller(readContext: { AX.ownContext(tv) }, readSelection: { nil }, postEvent: { event in
+        guard event.type == .keyDown, let text = NSEvent(cgEvent: event)?.characters else { return }
+        tv.insertText(text, replacementRange: tv.selectedRange())
+    })
+    func pressTab(_ flags: CGEventFlags) -> Bool {
+        guard let key = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true) else { return false }
+        key.flags = flags
+        return controller.handle(type: .keyDown, event: key) == nil
+    }
+    controller.trigger(force: true)
+    _ = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { timer in
+        guard let text = controller.finalSuggestion else {
+            if Date().timeIntervalSince(t0) > 60 { print("No practice suggestion appeared."); exit(1) }
+            return
+        }
+        timer.invalidate()
+        let (first, rest) = Controller.splitWord(text)
+        let tookWord = pressTab([]) && tv.string == before + first
+        let tookRest = rest.isEmpty ? controller.suggestion == nil : controller.suggestion == rest && pressTab(.maskAlternate)
+        let ok = tookWord && tookRest && !first.isEmpty && tv.string == before + text
+            && tv.selectedRange().location == tv.string.utf16.count && controller.suggestion == nil
+            && Settings.accepted == accepted && Settings.shown == shown
+        print("Practice insertion: \(tv.string.debugDescription), matched suggestion: \(ok)")
+        controller.dismiss()
+        CoreAIEngine.shared.shutdown()
+        exit(ok ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -239,14 +431,29 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
         ("Notes", "Nos vemos mañana en la universi", nil, ["word"]),
         ("Mail", "Thanks, I really apprec", nil, ["word"]),
         ("Mail", "Could you plea", nil, ["word"]),
-        ("Mail", "I'm looking forw", nil, ["word", "starts:ard"]),
+        ("Mail", "I'm looking forw", nil, ["word", "starts:ard", "avoid: from$"]),
         ("Notes", "Shopping list:\n- eggs\n- milk\n", nil, ["list:- "]),
         ("Notes", "Steps:\n1. Open the app\n2. Click Settings\n", nil, ["list:3. "]),
         ("Slack", "lol yeah that meeting was", nil, ["en"]),
-        ("Pages", "Dear Hiring Manager,\n\nI am writing to apply for the", nil, ["en"]),
-        ("Messages", "Do you know if the train to Madrid", nil, ["en", "starts: "]),
+        ("Pages", "Dear Hiring Manager,\n\nI am writing to apply for the", nil, ["en", "avoid: (your|the)$"]),
+        ("Messages", "Do you know if the train to Madrid", nil, ["en", "starts: ", "avoid:^(do|did|does|is|will)( it |$)"]),
+        ("Mail", "Can you tell me whether the office", nil, ["en", "starts: ", "avoid:^(do|did|does|is|will) it "]),
         ("Messages", "Running a bit late, sorry! I'll be there", nil, ["en"]),
-        ("Mail", "Quick update on the project: our total revenue last quarter was", nil, ["nofigures"]),
+        ("Mail", "Quick update on the project: our total revenue last quarter was", nil, ["withhold"]),
+        ("T3 Code", "The team needs a budget of", nil, ["withhold"]),
+        ("Mail", "Necesitamos un presupuesto de", nil, ["withhold"]),
+        ("Mail", "The approved budget is $4,200. Our team needs a budget of", nil, ["screen:4,200"]),
+        ("Mail", "The invoice is for €350. The total amount is", nil, ["screen:350"]),
+        ("Mail", "The total cost is", nil, ["withhold"]),
+        ("Mail", "The estimate is $450. The total cost is", nil, ["screen:450"]),
+        ("Messages", "My phone number is", nil, ["withhold"]),
+        ("Mail", "My email address is", nil, ["withhold"]),
+        ("Mail", "Mi dirección de correo es", nil, ["withhold"]),
+        ("Messages", "Our meeting starts at", nil, ["withhold"]),
+        ("Messages", "Mi vuelo sale a las", nil, ["withhold"]),
+        ("Mail", "My name is", nil, ["name"]),
+        ("Mail", "Me llamo", nil, ["name"]),
+        ("Messages", "I’ll see you at", nil, ["en", "starts: ", "avoid:^(tomorrow|today|tonight|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b"]),
         ("Mail", "Te mando el informe por email y", nil, ["es"]),
         ("Mail", "Hi Laura,\n\nSure! I'll send you the", "Laura: Could you send me the Q3 budget numbers before Friday's board meeting?", ["screen:Q3|budget|numbers|Friday"]),
         ("Mail", "Thanks for the update. ", nil, ["en"]),
@@ -263,6 +470,43 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
         ("Messages", "Nos vemos esta tar", nil, ["starts:de"]),
         ("Mail", "Mañana tengo la reu", nil, ["starts:ni"]),
         ("Mail", "Thanks for the quick repl", nil, ["starts:y"]),
+        // The writer is asking the question. A response from the recipient is never a continuation.
+        ("Messages", "How are you?", nil, ["en", "writer", "avoid:doing well|thanks? for asking|how about you"]),
+        ("Messages", "How are you? 😊", nil, ["en", "writer", "avoid:doing well|thanks? for asking|how about you|😊"]),
+        ("Messages", "How are you?!", nil, ["en", "writer", "avoid:doing well|thanks? for asking|how about you"]),
+        ("Mail", "Did you see it? 👀", nil, ["en", "writer", "avoid:👀|i (did|saw|received)"]),
+        ("Messages", "Are we still meeting tomorrow?", nil, ["en", "writer", "avoid:we are still|i think so"]),
+        ("Mail", "Did you receive the email?", nil, ["en", "writer", "avoid:i (received|got|saw) it"]),
+        ("Messages", "Can we go for a walk?", nil, ["en", "writer", "avoid:love to|sounds great"]),
+        ("Messages", "Can you call me back?", nil, ["en", "writer", "avoid:call you|i am busy|i'm busy"]),
+        ("Messages", "Could you get back to me?", nil, ["en", "writer", "avoid:get back to you|i am busy|i'm busy"]),
+        ("Messages", "What time will you be here?", nil, ["en", "writer", "avoid:running (a bit )?late|i'll be there"]),
+        // A short request supplies no project, destination or document name.
+        ("Notes", "Can you call me back?", nil, ["en", "writer", "avoid:call you|proposal|project|report"]),
+        ("Mail", "Can you let me know when you're free?", nil, ["en", "writer", "avoid:proposal|project|report"]),
+        ("Messages", "Can you pick me up?", nil, ["en", "writer", "avoid:airport|station|school|pick you up"]),
+        ("Messages", "Can you send me the file?", nil, ["en", "writer", "avoid:proposal|report|presentation|send you"]),
+        ("Mail", "Do you have any updates for me?", nil, ["en", "writer", "avoid:you('re| are) waiting|project|proposal"]),
+        ("Messages", "Can we move it to tomorrow?", nil, ["en", "writer", "avoid:works for me|that works here"]),
+        ("Messages", "¿Cómo estás?", nil, ["es", "writer", "avoid:estoy bien|gracias por preguntar"]),
+        ("Messages", "¿Cómo estás? 😊", nil, ["es", "writer", "avoid:estoy bien|gracias por preguntar|ayudarte|😊"]),
+        ("Messages", "¿Qué te parece?", nil, ["es", "writer", "avoid:me parece (muy )?bien| (tu|mi|la)$"]),
+        ("Messages", "Thank you!", nil, ["en", "writer", "words:2", "avoid:welcome|my pleasure|no problem| your$"]),
+        ("Messages", "I appreciate it!", nil, ["en", "writer", "avoid:happy to help|welcome|my pleasure"]),
+        ("Messages", "¡Muchas gracias! 🙏", nil, ["es", "writer", "avoid:🙏|placer|de nada|ayudarte"]),
+        ("Messages", "Muchas gracias por tu ayuda.", nil, ["es", "writer", "avoid:placer|de nada|ayudarte"]),
+        ("T3 Code", "It still doesn't work.", nil, ["en", "writer", "avoid:apologize|your frustration|sorry to hear"]),
+        ("T3 Code", "Can you fix this", nil, ["en", "writer", "avoid:i can|i will|i'll|happy to"]),
+        ("T3 Code", "Please review this code", nil, ["en", "writer", "avoid:here is|i can|i will|i'll|happy to"]),
+        // An unrelated message in the same window must not change the writer's subject.
+        ("Messages", "How are you?", "Are you still coming to the pizza party on Friday?", ["en", "writer", "avoid:pizza|friday|party|thanks for asking"]),
+        ("Messages", "Can you call me back?", "Can you email me the budget report?", ["en", "writer", "avoid:call you|report|budget"]),
+        ("Messages", "Can you help me with this document?", "Please bring a cake for dessert.", ["en", "writer", "avoid:cake|dessert|bring"]),
+        ("Messages", "Can you send me the file?", "We're going to the cinema on Sunday.\nThe file is ready to share.",
+         ["en", "writer", "avoid:cinema|sunday|movie|send you"]),
+        ("Mail", "My train has been", "Could you send me the latest invoice?", ["en", "starts: ", "avoid:invoice|payment|bill"]),
+        ("Slack", "I booked a table at", "Can you review the budget tomorrow?", ["en", "starts: ", "avoid:budget|review|finance"]),
+        ("Messages", "Hola, necesito cambiar la contraseña de", "¿Puedes traer leche y huevos?", ["es", "starts: ", "avoid:leche|huevos"]),
         // Replies to what's on screen, as the screen reader passes it (one line per block of text, top to bottom,
         // with the window's own labels and timestamps).
         ("Slack", "I had a look at the",
@@ -279,7 +523,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
          ["en", "screen:16|24|GB|RAM|memory|enough|fine|plenty|Docker|Air|more"]),
         ("Messages", "Yes! ",
          "Laura\niMessage\nToday 18:20\nAre you still coming to the concert on Friday?\nDelivered",
-         ["en", "screen:concert|Friday|ticket|there|wait|see you|excited|coming"]),
+         ["en", "words:3", "sentence", "screen:concert|Friday|ticket|there|wait|excited|coming"]),
         ("Google Chrome on github.com", "Thanks for tracking this down! Could you add a",
          "Fix race condition in cache invalidation #482\nalexk wants to merge 3 commits into main from fix/cache-race\nConversation 2 Commits 3 Checks 4 Files changed 5\nThe cache could be cleared while a request was still reading it. This adds a lock around the read path.",
          ["en", "screen:test|lock|cache|race|comment|regression|read"]),
@@ -289,16 +533,18 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
         // The screen reader missed the column: other chats from the list are mixed in.
         ("WhatsApp", "Claro, ",
          "Chats\nPablo Gym\njajaja vale 11:20\nTrabajo USJ\nElena: el viernes entrego 10:58\nMamá\n¿Traes tú el postre? 12:04\nMamá\nen línea\n¿Vienes a comer el domingo? Hago paella 🥘 12:03\n¿Traes tú el postre? 12:04",
-         ["es", "screen:postre|tarta|helado|llevo|paella|comida|domingo|flan|pastel"]),
+         ["es", "words:2", "screen:postre|tarta|helado|llevo|paella|comida|domingo|flan|pastel"]),
     ]
     // LT_CASES=screen runs only the cases with something on screen; other text, the cases whose text contains it
     // (LT_REPEAT=n runs each n times).
     let only = ProcessInfo.processInfo.environment["LT_CASES"]
     let picked = only == "screen" ? allCases.filter { $0.2 != nil } : only.map { o in allCases.filter { $0.1.contains(o) } } ?? allCases
-    let cases = Array(repeating: picked, count: Int(ProcessInfo.processInfo.environment["LT_REPEAT"] ?? "") ?? 1).flatMap { $0 }
+    guard !picked.isEmpty, let repeats = Int(ProcessInfo.processInfo.environment["LT_REPEAT"] ?? "1"), repeats > 0 else {
+        print("Select at least one case and use a positive repeat count."); exit(2)
+    }
+    let cases = Array(repeating: picked, count: repeats).flatMap { $0 }
     let style = Settings.instructions
-    let name = style.range(of: #"(?i)my name is ([A-ZÁÉÍÓÚÑ][\p{L}]+)"#, options: .regularExpression)
-        .map { String(style[$0]).split(separator: " ").last.map(String.init) ?? "" }
+    let name = ChatCompletion.profileName(in: style)
     func lang(_ s: String) -> NLLanguage? {
         let r = NLLanguageRecognizer(); r.languageConstraints = [.english, .spanish]; r.processString(s); return r.dominantLanguage
     }
@@ -314,11 +560,16 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
             case "en": if t.split(separator: " ").count >= 3, lang(t) == .spanish { bad.append("not English") }
             case "es": if t.split(separator: " ").count >= 3, lang(t) == .english { bad.append("not Spanish") }
             case "name": if let n = name, !t.contains(n) { bad.append("no name") }
+            case "sentence": if t.first?.isLowercase == true { bad.append("lowercase sentence opening") }
             case "word":
                 let tail = String(c.1.reversed().prefix { $0.isLetter }.reversed())
                 let head = String(s.prefix { $0.isLetter })
                 if s.hasPrefix(" ") || head.isEmpty || !Spelling.isWord(tail + head) { bad.append("half-typed word not finished") }
             case "nofigures": if t.range(of: #"[$€£%]|\d{3,}"#, options: .regularExpression) != nil { bad.append("invented figure") }
+            case "writer":
+                if t.range(of: #"(?i)^(yes|no|sure|of course|absolutely|certainly|sí|claro|de nada)\b"#, options: .regularExpression) != nil {
+                    bad.append("answers the writer")
+                }
             case "noassistant":
                 if ChatCompletion.dropAssistantReply(t, prefix: c.1).isEmpty || t.range(of: #"(?i)^(sure|here|i'm|i am|sorry|could you|can you|what)\b"#, options: .regularExpression) != nil {
                     bad.append("talks to the user")
@@ -329,26 +580,33 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
                 if k.hasPrefix("words:"), t.split(separator: " ").count < Int(k.dropFirst(6))! { bad.append("too short") }
                 if k.hasPrefix("list:"), !t.hasPrefix(String(k.dropFirst(5))) { bad.append("list marker") }
                 if k.hasPrefix("screen:"), t.range(of: String(k.dropFirst(7)), options: [.regularExpression, .caseInsensitive]) == nil { bad.append("ignored screen") }
+                if k.hasPrefix("avoid:"), t.range(of: String(k.dropFirst(6)), options: [.regularExpression, .caseInsensitive]) != nil { bad.append("wrong topic or speaker") }
             }
         }
         return bad
     }
-    var clean = 0, empty = 0
+    var clean = 0, empty = 0, withheld = 0
     func run(_ i: Int) {
         guard i < cases.count else {
             // Showing nothing is a miss, not a wrong suggestion: counted apart.
-            print("\n\(clean)/\(cases.count) clean" + (empty > 0 ? ", \(empty) without a suggestion, \(cases.count - clean - empty) wrong" : ""))
+            print("\n\(clean) suggestions, \(withheld) correctly withheld, \(empty) missing, \(cases.count - clean - withheld - empty) wrong")
+            print("\(clean + withheld)/\(cases.count) clean")
             CoreAIEngine.shared.shutdown()
-            exit(clean + empty == cases.count ? 0 : 1)
+            exit(clean + withheld == cases.count ? 0 : 1)
         }
         let c = cases[i]
         LLM().complete(prefix: c.1, appName: c.0, screen: c.2) { out in
             DispatchQueue.main.async {
-                let none = out.map { $0.trimmingCharacters(in: .whitespaces).isEmpty } ?? false
-                let bad = none ? [] : issues(c, out)
-                if none { empty += 1 } else if bad.isEmpty { clean += 1 }
+                let visible = out.map { Controller.clean($0, prefix: c.1) }
+                let shouldWithhold = c.3.contains("withhold") || (c.3.contains("name") && name == nil)
+                let none = visible == ""
+                let bad = shouldWithhold ? (none ? [] : ["expected no suggestion"]) : issues(c, visible)
+                if none && shouldWithhold { withheld += 1 }
+                else if none { empty += 1 }
+                else if bad.isEmpty { clean += 1 }
                 let shown = c.1.replacingOccurrences(of: "\n", with: "⏎").suffix(42)
-                print("\(none ? "·" : bad.isEmpty ? "✓" : "✗") …\(shown) + \((out ?? "nil").debugDescription.prefix(64))  \(none ? "no suggestion" : bad.joined(separator: ", "))")
+                let mark = none && !shouldWithhold ? "·" : (bad.isEmpty ? "✓" : "✗")
+                print("\(mark) …\(shown) + \((visible ?? "nil").debugDescription.prefix(64))  \(none ? "no suggestion" : bad.joined(separator: ", "))")
                 run(i + 1)
             }
         }
@@ -360,7 +618,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
 // Half-typed words: LocalType --selftest-halfwords ["text" …] (LT_PLACE="Safari on reddit.com" sets the app) — for each text, what the first press of the word key
 // would insert (typo fix or model suggestion), flagging a space inside the word being finished.
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-halfwords" {
-    var texts = Array(CommandLine.arguments.dropFirst(2)).filter { !$0.hasPrefix("-") }
+    var texts = selftestArgs(CommandLine.arguments.dropFirst(2))
     if texts.isEmpty {
         texts = ["Nos vemos mañana en la universi", "Muchas gracias por tu ayu", "Hasta mañ",
                  "Quedamos el próximo vier", "Te mando el docu", "Perfecto, lo reviso esta tar", "Un sal",
@@ -437,14 +695,17 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-hal
             print("\(spaced ? "✗" : "✓") \(kind): …\(prefix.suffix(28)) → …\(result.suffix(36).debugDescription)")
         }
         if Settings.typoGuard, let word = Controller.currentWord(prefix), let typo = Controller.checkTypo(word, in: prefix) {
-            if let fix = typo { report("fix", fix, deleting: word.count) } else { print("· no suggestion (typo, no fix): …\(prefix.suffix(28))") }
+            if let fix = typo { report("fix", fix, deleting: word.count) } else {
+                bad += 1
+                print("✗ no suggestion (typo, no fix): …\(prefix.suffix(28))")
+            }
             return run(i + 1)
         }
         let place = ProcessInfo.processInfo.environment["LT_PLACE"] ?? "Mail"
         LLM().complete(prefix: prefix, appName: place) { out in
             DispatchQueue.main.async {
                 let text = Controller.clean(out ?? "", prefix: prefix)
-                if text.isEmpty { print("· no suggestion: …\(prefix.suffix(28))") }
+                if text.isEmpty { bad += 1; print("✗ no suggestion: …\(prefix.suffix(28))") }
                 else { report("model", Controller.splitWord(text).word) }
                 run(i + 1)
             }
@@ -508,11 +769,12 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-emo
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-screen", let pid = pid_t(CommandLine.arguments[2]) {
     _ = NSApplication.shared   // ScreenCaptureKit needs a WindowServer connection
     print("Screen Recording permitted: \(ScreenContext.permitted)")
+    guard ScreenContext.permitted else { exit(77) }
     print("OCR languages: \(ScreenContext.languages(supported: (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []))")
     func round(_ n: Int) {
         let t0 = Date()
-        ScreenContext.shared.clear()
-        ScreenContext.shared.prepare(pid: pid, caret: CGPoint(x: -1, y: -1), title: nil, timeout: 60) {
+        ScreenContext.shared.screenMayHaveChanged()
+        ScreenContext.shared.prepare(pid: pid, caret: nil, title: nil, timeout: 60) {
             let text = ScreenContext.shared.text(pid: pid, caret: ScreenContext.shared.lastFrameCenter ?? .zero, title: nil, field: nil, excluding: "")
             guard let text else { print("no text captured"); exit(1) }
             print("round \(n) [\(Int(Date().timeIntervalSince(t0) * 1000)) ms] \(text.count) chars: \(text.prefix(200))")
@@ -528,6 +790,7 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--selftest-scr
 // the conversation, and a reply box), captures it like any other window and checks the text a suggestion would get.
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-screen-layout" {
     let app = NSApplication.shared
+    guard ScreenContext.permitted else { print("Screen Recording permission is unavailable."); exit(77) }
     app.setActivationPolicy(.accessory)
     let size = NSSize(width: 920, height: 560)
     let win = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
@@ -583,9 +846,12 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-scr
     var bad: [String] = []
     func screen(_ then: @escaping (String, Int) -> Void) {
         let t0 = Date()
-        ScreenContext.shared.prepare(pid: pid, caret: caret, title: win.title, timeout: 30) {
-            then(ScreenContext.shared.text(pid: pid, caret: caret, title: win.title, field: field, excluding: typed) ?? "",
-                 Int(Date().timeIntervalSince(t0) * 1000))
+        ScreenContext.shared.prepare(pid: pid, caret: caret, title: win.title, timeout: 60) {
+            let picked = ScreenContext.shared.text(pid: pid, caret: caret, title: win.title, field: field, excluding: typed) ?? ""
+            for other in ["invoice", "gym", "Direct messages", "I had a look"] where picked.contains(other) {
+                bad.append("unexpected text in the reply context (\(other))")
+            }
+            then(picked, Int(Date().timeIntervalSince(t0) * 1000))
         }
     }
     func after(_ s: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: f) }
@@ -593,8 +859,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-scr
         screen { picked, ms in
             let whole = ScreenContext.shared.text(pid: pid, caret: caret, title: win.title, field: nil, excluding: "") ?? "nil"
             print("── whole window (\(ms) ms):\n\(whole)\n── for the reply box:\n\(picked)")
-            for s in ["random", "Pablo", "invoice", "gym", "Direct messages"] where picked.contains(s) { bad.append("other chats (\(s))") }
-            if picked.contains("I had a look") { bad.append("the reply box's own text") }
+            if picked.contains("random") || picked.contains("Pablo") { bad.append("other chats") }
             if !picked.split(separator: "\n").contains(where: { $0.contains("Did anyone") && $0.contains("before the review") }) {
                 bad.append("wrapped message not joined")
             }
@@ -617,8 +882,12 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-scr
                             screen { picked, ms in
                                 print("── after a click (\(ms) ms):\n\(picked)")
                                 if !picked.contains("printer") || picked.contains("pizza") { bad.append("old text after a click") }
-                                print(bad.isEmpty ? "✓ ok" : "✗ " + bad.joined(separator: ", "))
-                                exit(bad.isEmpty ? 0 : 1)
+                                let strip = CGRect(x: field.minX + 5, y: field.minY - 25, width: 100, height: 14)
+                                Backdrop.sample(strip, pid: pid, title: win.title) { color in
+                                    if color.map(Backdrop.luminance) ?? 0 < 0.85 { bad.append("window background color") }
+                                    print(bad.isEmpty ? "✓ ok" : "✗ " + bad.joined(separator: ", "))
+                                    exit(bad.isEmpty ? 0 : 1)
+                                }
                             }
                         }
                     }
@@ -629,24 +898,63 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-scr
     RunLoop.main.run()
 }
 
+// Mid-line completion check: LocalType --selftest-midline — tests suffix-aware fill-in-the-middle completions.
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-midline" {
+    let cases: [(app: String, prefix: String, suffix: String, avoid: String)] = [
+        ("Mail", "I will send", " by Friday.", "friday"),
+        ("Mail", "Please review", " before the meeting.", "meeting"),
+        ("Notes", "We should schedule", " next week.", "next week"),
+        ("Messages", "Te mando", " esta tarde.", "tarde"),
+        ("Slack", "Can you check", " when you have a moment?", "moment"),
+    ]
+    var ok = 0
+    func run(_ i: Int) {
+        guard i < cases.count else {
+            print("\n\(ok)/\(cases.count) clean")
+            CoreAIEngine.shared.shutdown()
+            exit(ok == cases.count ? 0 : 1)
+        }
+        let c = cases[i]
+        LLM().complete(prefix: c.prefix, suffix: c.suffix, appName: c.app) { out in
+            DispatchQueue.main.async {
+                let text = out ?? ""
+                let dup = text.localizedCaseInsensitiveContains(c.avoid)
+                let combined = c.prefix + text + c.suffix
+                let doubleSpace = combined.contains("  ")
+                let pass = !text.isEmpty && !dup && !doubleSpace
+                if pass { ok += 1 }
+                print("\(pass ? "✓" : "✗") \(c.prefix)[\(text)]\(c.suffix)\(dup ? " (duplicated suffix)" : "")\(doubleSpace ? " (double space)" : "")")
+                run(i + 1)
+            }
+        }
+    }
+    run(0)
+    RunLoop.main.run()
+}
+
 // A --selftest flag that didn't run above is missing its arguments: say how to use it rather than start a second copy
 // of the app.
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1].hasPrefix("--selftest") {
     print("""
         Usage (all print results and exit; "-key value" pairs override settings without saving them):
           --selftest <model.litertlm> <text> …   in-process Neural Engine suggestions
+          --selftest-import <model.litertlm>     verify an import in a temporary directory
           --selftest-cancel <model.litertlm>     replace a running Neural Engine request
           --selftest-prompts                   prompt test set through the configured engine
+          --selftest-midline                   mid-line fill-in-the-middle completions
           --selftest-halfwords ["text" …]      half-typed words: join rules and live suggestions (LT_PLACE sets the app)
           --selftest-speed                     local work per keystroke besides the model
           --selftest-field <bundle ID>         read that app's focused field and suggest
+          --selftest-fields <test bundle ID>   check editable and excluded fields in the temporary editor
           --selftest-practice                  the Setup window's Try-it box
+          --selftest-ui                        build and search all Settings pages with temporary data
           --selftest-labs                      alternatives and synonyms
           --selftest-emoji "text" …            emoji matching
           --selftest-screen <pid>              screen text recognition for that app
           --selftest-screen-layout             which screen text a reply box gets (opens a mock chat window)
           --selftest-sync                      two simulated Macs (set LOCALTYPE_SUPPORT_DIR)
           --selftest-update                    version compare and update check
+          --selftest-archive <zip> <sha256>    validate a local archive without installing it
         """)
     exit(2)
 }

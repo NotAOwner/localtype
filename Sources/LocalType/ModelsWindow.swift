@@ -28,11 +28,15 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
     /// Called whenever the model list or active model may have changed.
     var onChange: (() -> Void)?
 
+    func prepare() -> NSWindow? {
+        if window == nil { build() } else { refresh() }
+        return window
+    }
+
     func show() {
-        if window == nil { build() }
+        guard let window = prepare() else { return }
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-        refresh()
+        window.makeKeyAndOrderFront(nil)
     }
 
     private func build() {
@@ -191,7 +195,6 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         stack.alignment = .leading
         stack.spacing = LT.Space.md
         stack.setCustomSpacing(LT.Space.xxl, after: header)
-        stack.setCustomSpacing(LT.Space.md, after: rowBtns)
         stack.setCustomSpacing(LT.Space.xxl, after: rowBtns)
         stack.translatesAutoresizingMaskIntoConstraints = false
         for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
@@ -316,9 +319,10 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
         guard a.runModal() == .alertFirstButtonReturn else { return }
         do {
+            let active = store.activeName
             try store.delete(m.name)
             refresh("Deleted \(m.name).", kind: .ok)
-            onChange?()
+            if active == store.activeName { onChange?() }
         } catch {
             setStatus(error.localizedDescription, kind: .error)
             updateActions()
@@ -348,11 +352,16 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
                     self.updateActions()
                     return
                 }
-                if ModelStore.installedURL(for: self.store.activeName) == nil { self.store.activeName = url.lastPathComponent }
+                self.didInstall(url.lastPathComponent)
                 self.refresh("Imported \(url.lastPathComponent).", kind: .ok)
-                self.onChange?()
             }
         }
+    }
+
+    private func didInstall(_ name: String) {
+        // Choosing the first model already posts localModelChanged. Reload once on a replacement, too.
+        if ModelStore.installedURL(for: store.activeName) == nil { store.activeName = name }
+        else { onChange?() }
     }
 
     @objc private func startDownload() {
@@ -386,10 +395,9 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
                 if error == "Download cancelled." { self.setStatus(self.idleStatus(), kind: .neutral) }
                 return
             }
-            if ModelStore.installedURL(for: self.store.activeName) == nil { self.store.activeName = entry.file }
+            self.didInstall(entry.file)
             self.endDownload("Downloaded \(entry.title).", kind: .ok)
             self.refresh(self.statusText, kind: .ok)
-            self.onChange?()
         }
         updateActions()
     }
