@@ -450,4 +450,67 @@ final class ControllerTests: IsolatedSettingsTestCase {
         controller.trigger()
         XCTAssertEqual(editor.replies.count, 1)
     }
+
+    @MainActor
+    func testUndoShortcutRevertsChainedTabsTypoFixAndEmojiSafely() async throws {
+        let savedUndo = Settings.keyUndo
+        defer { Settings.keyUndo = savedUndo }
+        Settings.keyUndo = Shortcut(code: 51, flags: [.control, .option], label: "⌫")
+
+        // Chained Tab accepts undo in one press when the field matches.
+        let editor = Editor("We should")
+        let controller = controller(editor)
+        controller.trigger()
+        try XCTUnwrap(editor.replies.first)(" check the report.")
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(48, in: controller))
+        editor.field = editor.field.inserting(" check")
+        XCTAssertTrue(try consumes(48, in: controller))
+        editor.field = editor.field.inserting(" the")
+        XCTAssertEqual(editor.inserted, " check the")
+        XCTAssertTrue(try consumes(51, in: controller, flags: [.maskControl, .maskAlternate]))
+        XCTAssertEqual(editor.backspaces, " check the".count)
+        // Pressing undo again has nothing left to revert.
+        XCTAssertFalse(try consumes(51, in: controller, flags: [.maskControl, .maskAlternate]))
+
+        // Typo fix undo deletes the fix and restores the original word.
+        let typoEditor = Editor("I will recieve ")
+        let typoCtrl = self.controller(typoEditor)
+        typoCtrl.trigger()
+        XCTAssertTrue(try consumes(48, in: typoCtrl))
+        typoEditor.field = typoEditor.field.replacingSuffix(8, with: "receive ")
+        typoEditor.inserted = ""
+        typoEditor.backspaces = 0
+        XCTAssertTrue(try consumes(51, in: typoCtrl, flags: [.maskControl, .maskAlternate]))
+        XCTAssertEqual(typoEditor.backspaces, "receive ".count)
+        XCTAssertEqual(typoEditor.inserted, "recieve ")
+
+        // Changed text prevents undo from deleting unrelated user edits.
+        let staleEditor = Editor("Look :fire:")
+        let staleCtrl = self.controller(staleEditor)
+        staleCtrl.trigger()
+        XCTAssertTrue(try consumes(48, in: staleCtrl))
+        staleEditor.field = Editor("Different text").field
+        staleEditor.backspaces = 0
+        XCTAssertFalse(try consumes(51, in: staleCtrl, flags: [.maskControl, .maskAlternate]))
+        XCTAssertEqual(staleEditor.backspaces, 0)
+    }
+
+    @MainActor
+    func testCriticalThermalStateSkipsAutomaticTriggersButAllowsForced() {
+        let editor = Editor("We should")
+        let ctrl = Controller(llm: editor, readContext: { editor.field }, readSelection: { nil },
+                              isSecureInput: { false }, thermalState: { .critical }, postEvent: editor.receive)
+        Settings.enabled = true
+        Settings.appRules = ["test.editor": true]
+        Settings.pauseOnBattery = false
+        Settings.batteryOnDemand = false
+        Settings.pauseLowPower = false
+        defer { ctrl.dismiss() }
+
+        ctrl.trigger()
+        XCTAssertTrue(editor.replies.isEmpty)
+        ctrl.trigger(force: true)
+        XCTAssertEqual(editor.replies.count, 1)
+    }
 }

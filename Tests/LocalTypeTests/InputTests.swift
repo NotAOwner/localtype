@@ -96,6 +96,10 @@ final class InputTests: IsolatedSettingsTestCase {
         Settings.emojiSkinTone = Int.max
         XCTAssertEqual(Settings.emojiSkinTone, 0)
         XCTAssertEqual(Emoji.search("thumbsup").first?.char, "👍")
+        XCTAssertEqual(Emoji.search("fuego").first?.char, "🔥")
+        XCTAssertEqual(Emoji.search("corazon").first?.char, "❤️")
+        XCTAssertEqual(Emoji.search("lgtm").first?.char, "👍")
+        XCTAssertEqual(Emoji.search("idea").first?.char, "💡")
     }
 
     func testWordAcceptanceHonorsSpacesPunctuationAndContractions() {

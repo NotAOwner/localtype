@@ -56,9 +56,17 @@ struct FieldContext {
 
     /// Expected state after synthetic typing, before the next Accessibility read.
     func inserting(_ text: String) -> FieldContext {
+        replacingSuffix(0, with: text)
+    }
+
+    /// Expected state after deleting `deleteCount` characters before the caret and inserting `text`.
+    func replacingSuffix(_ deleteCount: Int, with text: String) -> FieldContext {
         var result = self
-        result.caretIndex += text.utf16.count
-        result.rawPrefix = String(decoding: (rawPrefix + text).utf16.suffix(Self.windowSize), as: UTF16.self)
+        let clamped = min(max(0, deleteCount), rawPrefix.count)
+        let removedUTF16 = clamped == 0 ? 0 : String(rawPrefix.suffix(clamped)).utf16.count
+        let keptRaw = clamped == 0 ? rawPrefix : String(rawPrefix.dropLast(clamped))
+        result.caretIndex = max(0, caretIndex - removedUTF16) + text.utf16.count
+        result.rawPrefix = String(decoding: (keptRaw + text).utf16.suffix(Self.windowSize), as: UTF16.self)
         result.prefix = Self.visiblePrefix(result.rawPrefix)
         return result
     }
@@ -157,17 +165,19 @@ enum AX {
             after = trailingLength > 0 ? ns.substring(with: NSRange(location: caret, length: min(trailingLength, 256))) : ""
         }
 
-        // Only complete at end of line (nothing but whitespace after caret on this line).
+        // Only complete at end of line (nothing but whitespace after caret on this line),
+        // and never split an existing word when completing mid-line.
         let restOfLine = after.prefix { !$0.isNewline }
         guard completeInside || restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }) else { return nil }
 
         let prefix = FieldContext.visiblePrefix(rawPrefix)
         guard prefix.contains(where: { !$0.isWhitespace }) else { return nil }
+        let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
+        guard !isInsideWord(prefix: prefix, suffix: suffix) else { return nil }
 
         guard let (rect, h) = caretRect(el, caret: caret, prevChar: rawPrefix.utf16.last,
                                         nextChar: after.utf16.first, hasNext: trailingLength > 0) ?? markerCaretRect(el)
         else { return nil }
-        let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
         let fieldRect = fieldFrame(of: el)
         return FieldContext(element: el, prefix: prefix, rawPrefix: rawPrefix,
                             caretRect: rect, lineHeight: h,
@@ -293,6 +303,10 @@ enum AX {
         editable(el) ? fieldFrame(of: el) : nil
     }
 
+    static func isInsideWord(prefix: String, suffix: String) -> Bool {
+        prefix.last?.isLetter == true && suffix.first?.isLetter == true
+    }
+
     /// Identifier of the "Try it" text box in the Setup window, the only own field that gets suggestions.
     static let practiceID = NSUserInterfaceItemIdentifier("localtype.practice")
 
@@ -308,10 +322,11 @@ enum AX {
         let rawPrefix = ns.substring(with: NSRange(location: start, length: sel.location - start))
         let prefix = FieldContext.visiblePrefix(rawPrefix)
         guard prefix.contains(where: { !$0.isWhitespace }) else { return nil }
+        let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
+        guard !isInsideWord(prefix: prefix, suffix: suffix) else { return nil }
         let rect = tv.firstRect(forCharacterRange: NSRange(location: sel.location, length: 0), actualRange: nil)
         guard rect.height > 0 else { return nil }
         let me = ProcessInfo.processInfo.processIdentifier
-        let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
         let boxMaxX = tv.window.map { $0.convertToScreen(tv.convert(tv.bounds, to: nil)).maxX }
         return FieldContext(element: AXUIElementCreateApplication(me), prefix: prefix, rawPrefix: rawPrefix,
                             caretRect: NSRect(x: rect.minX, y: rect.minY, width: 0, height: rect.height), lineHeight: rect.height,

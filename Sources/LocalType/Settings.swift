@@ -454,6 +454,10 @@ enum Settings {
         get { shortcut("keyToggleGlobal", Shortcut(code: 8, flags: [.control, .option], label: "C")) }
         set { setShortcut("keyToggleGlobal", newValue) }
     }
+    static var keyUndo: Shortcut? {
+        get { shortcut("keyUndo", nil) }
+        set { setShortcut("keyUndo", newValue) }
+    }
 
     static var launchAtLogin: Bool {
         get { SMAppService.mainApp.status == .enabled }

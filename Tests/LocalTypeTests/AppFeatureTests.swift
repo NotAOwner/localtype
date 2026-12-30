@@ -162,6 +162,11 @@ final class AppFeatureTests: IsolatedSettingsTestCase {
         XCTAssertEqual(context.suffix, " today.")
         XCTAssertEqual(context.prefix, prefix)
         XCTAssertTrue(context.isPractice)
+        // Caret strictly inside a word must not trigger mid-line completion.
+        editor.setSelectedRange(NSRange(location: "A quick up".utf16.count, length: 0))
+        XCTAssertNil(AX.ownContext(editor))
+        XCTAssertTrue(AX.isInsideWord(prefix: "docu", suffix: "ment"))
+        XCTAssertFalse(AX.isInsideWord(prefix: "docu", suffix: " ment"))
         Settings.completeInside = false
         XCTAssertNil(AX.ownContext(editor))
         editor.setSelectedRange(NSRange(location: (prefix + " today.").utf16.count, length: 0))
@@ -215,5 +220,17 @@ final class AppFeatureTests: IsolatedSettingsTestCase {
         XCTAssertFalse(choices.isVisible)
         XCTAssertTrue(choices.items.isEmpty)
         XCTAssertFalse(choices.contains(cgPoint: .zero))
+    }
+
+    func testOverlayContrastInkFallsBackWhenFieldColorBlendsWithBackdrop() {
+        let onDark = Overlay.contrastInk(fieldColor: .black, backdrop: NSColor(white: 0.1, alpha: 1), alpha: 0.6)
+        XCTAssertGreaterThan(Backdrop.luminance(onDark), 0.9)
+        let onLight = Overlay.contrastInk(fieldColor: .white, backdrop: NSColor(white: 0.95, alpha: 1), alpha: 0.6)
+        XCTAssertLessThan(Backdrop.luminance(onLight), 0.1)
+        let tint = NSColor(srgbRed: 0.15, green: 0.2, blue: 0.65, alpha: 1)
+        let preserved = Overlay.contrastInk(fieldColor: tint, backdrop: .white, alpha: 0.6)
+        XCTAssertEqual(preserved.blueComponent, 0.65, accuracy: 0.02)
+        XCTAssertGreaterThan(Backdrop.luminance(Overlay.contrastInk(fieldColor: nil, backdrop: .black, alpha: 0.6)), 0.9)
+        XCTAssertLessThan(Backdrop.luminance(Overlay.contrastInk(fieldColor: nil, backdrop: .white, alpha: 0.6)), 0.1)
     }
 }

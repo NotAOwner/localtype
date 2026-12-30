@@ -60,7 +60,7 @@ enum Emoji {
         return out
     }()
 
-    /// Common shortcodes whose Unicode names differ from what people type.
+    /// Common shortcodes (English, Spanish, and work/dev terms) whose Unicode names differ from what people type.
     private static let aliases: [String: String] = [
         "smile": "😄", "joy": "😂", "lol": "😂", "laughing": "😆", "heart": "❤️", "love": "😍", "thumbsup": "👍", "+1": "👍",
         "thumbsdown": "👎", "-1": "👎", "ok": "👌", "tada": "🎉", "party": "🥳", "fire": "🔥", "rocket": "🚀", "eyes": "👀",
@@ -69,6 +69,12 @@ enum Emoji {
         "sunglasses": "😎", "cool": "😎", "angry": "😠", "skull": "💀", "facepalm": "🤦", "kiss": "😘", "hug": "🤗",
         "coffee": "☕", "beer": "🍺", "sad": "😞", "happy": "😊", "blush": "😊", "grin": "😁", "sweat_smile": "😅",
         "upside_down": "🙃", "rofl": "🤣", "heart_eyes": "😍", "zzz": "💤", "poop": "💩", "money": "💰", "bug": "🐛", "red_heart": "❤️",
+        "lgtm": "👍", "ship": "🚀", "shipit": "🚀", "idea": "💡", "bulb": "💡", "memo": "📝", "calendar": "📅",
+        "clock": "🕐", "lock": "🔒", "key": "🔑", "pin": "📌", "link": "🔗", "email": "📧", "phone": "📱",
+        "fuego": "🔥", "corazon": "❤️", "risa": "😂", "gracias": "🙏", "fiesta": "🎉", "aplauso": "👏",
+        "cafe": "☕", "cerveza": "🍺", "llorar": "😢", "beso": "😘", "abrazo": "🤗", "estrella": "⭐",
+        "cohete": "🚀", "ojos": "👀", "pensando": "🤔", "sol": "☀️", "luna": "🌙", "lluvia": "🌧️",
+        "musica": "🎵", "dinero": "💰", "comida": "🍽️", "perro": "🐶", "gato": "🐱",
     ]
 
     /// Text emoticons and their emoji, longest first so ":-)" wins over ":)".

@@ -64,12 +64,25 @@ final class Overlay {
     static let nextWordOpacity: CGFloat = 0.66
     static let restOpacity: CGFloat = 0.40
 
-    private func ghostInk(alpha: CGFloat) -> NSColor {
-        if let c = fieldStyle?.color?.usingColorSpace(.sRGB), c.alphaComponent > 0.2 { return c.withAlphaComponent(alpha) }
+    /// Picks a legible ghost-text ink color, falling back to high-contrast black or white if an app reports
+    /// a foreground color that blends into the sampled background.
+    static func contrastInk(fieldColor: NSColor?, backdrop: NSColor?, alpha: CGFloat) -> NSColor {
+        if let c = fieldColor?.usingColorSpace(.sRGB), c.alphaComponent > 0.2 {
+            if let bg = backdrop {
+                let diff = abs(Backdrop.luminance(c) - Backdrop.luminance(bg))
+                if diff >= 0.30 { return c.withAlphaComponent(alpha) }
+                return NSColor(white: Backdrop.luminance(bg) > 0.55 ? 0 : 1, alpha: alpha)
+            }
+            return c.withAlphaComponent(alpha)
+        }
         if let bg = backdrop {
             return NSColor(white: Backdrop.luminance(bg) > 0.55 ? 0 : 1, alpha: alpha)
         }
         return LT.Palette.ink.withAlphaComponent(alpha)
+    }
+
+    private func ghostInk(alpha: CGFloat) -> NSColor {
+        Self.contrastInk(fieldColor: fieldStyle?.color, backdrop: backdrop, alpha: alpha)
     }
 
     /// A faded version of the field's ink, with enough contrast on light and dark backgrounds.

@@ -257,21 +257,40 @@ final class ScreenContext {
         return (lines.joined(separator: "\n"), latestSentence(in: last))
     }
 
-    /// A short acknowledgment or a request for something new can leave the subject implicit.
-    static func replyCue(for prefix: String, latest: String) -> String {
+    /// A short acknowledgment, deictic reference, or trailing article can leave the subject implicit.
+    static func replyCue(for prefix: String, latest: String, screen: String? = nil) -> String {
         let words = prefix.split(whereSeparator: \.isWhitespace)
-        let acknowledgment = latest.contains("?") && ChatCompletion.endsSentence(prefix)
+        let endsClause = ChatCompletion.endsSentence(prefix) || prefix.trimmingCharacters(in: .whitespaces).hasSuffix(",")
+        let acknowledgment = latest.contains("?") && endsClause
             && !ChatCompletion.endsInQuestion(prefix) && words.count <= 2
-        let needsNoun = words.last.map { ["a", "an"].contains($0.lowercased()) } == true
-        guard acknowledgment || needsNoun else { return "" }
+        let needsNoun = words.last.map { ["a", "an", "the"].contains($0.lowercased()) } == true
+        let deictics: Set<String> = ["this", "that", "these", "those", "it", "esto", "eso", "esa", "ese"]
+        let refersBack = latest.contains("?") && !ChatCompletion.endsInQuestion(prefix)
+            && words.count <= 4 && words.contains { deictics.contains($0.lowercased()) }
+        guard acknowledgment || needsNoun || refersBack else { return "" }
+        // For trailing articles ("I had a look at the"), an intermediate reply ("I'll look at them after lunch")
+        // may only carry a pronoun; check the full relevant screen text so the original subject stays visible.
+        let source = (needsNoun || refersBack) ? (screen ?? latest) : latest
         let tagger = NLTagger(tagSchemes: [.lexicalClass])
-        tagger.string = latest
-        let topics = tagger.tags(in: latest.startIndex..<latest.endIndex, unit: .word, scheme: .lexicalClass)
-            .compactMap { tag, range in tag == .noun && latest[range].count >= 3 ? String(latest[range]) : nil }
+        tagger.string = source
+        var seen = Set<String>(), topics: [String] = []
+        for (tag, range) in tagger.tags(in: source.startIndex..<source.endIndex, unit: .word, scheme: .lexicalClass) {
+            let word = String(source[range])
+            guard (tag == .noun || tag == .organizationName || tag == .placeName), word.count >= 3,
+                  seen.insert(word.lowercased()).inserted else { continue }
+            topics.append(word)
+        }
         guard !topics.isEmpty else { return "" }
-        let topic = topics.suffix(3).joined(separator: " or ")
-        if needsNoun { return "Start with a short noun phrase about \(topic). Use a relevant noun in the first three words.\n" }
-        return "Write only three or four words. Mention \(topic) immediately. Use an action verb. Do not start with 'I am' or repeat the question.\n"
+        if acknowledgment {
+            let topic = topics.suffix(3).joined(separator: " or ")
+            return "Write only three or four words. Mention \(topic) immediately. Use an action verb. Do not start with 'I am' or repeat the question.\n"
+        }
+        let picked = topics.count <= 6 ? topics : Array(topics.prefix(3) + topics.suffix(3))
+        let topic = picked.joined(separator: ", ")
+        if needsNoun {
+            return "Start with a short noun phrase reusing an exact term from [On screen] (such as \(topic)) when it fits. Mention it in the first three words.\n"
+        }
+        return "Directly address the question on screen reusing its exact terms (such as \(topic)).\n"
     }
 
     /// Short replies often refer to the conversation. When the draft names its own subject, prefer that topic.

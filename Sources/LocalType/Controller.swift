@@ -11,16 +11,19 @@ final class Controller {
     private let contextReader: (() -> FieldContext?)?
     private let selectionReader: (() -> AX.Selection?)?
     private let isSecureInput: () -> Bool
+    private let thermalState: () -> ProcessInfo.ThermalState
     private let postEvent: (CGEvent) -> Void
 
     init(llm: SuggestionSource = LLM(), readContext: (() -> FieldContext?)? = nil,
          readSelection: (() -> AX.Selection?)? = nil,
          isSecureInput: @escaping () -> Bool = { SecureInput.isEnabled },
+         thermalState: @escaping () -> ProcessInfo.ThermalState = { ProcessInfo.processInfo.thermalState },
          postEvent: @escaping (CGEvent) -> Void = { $0.post(tap: .cgSessionEventTap) }) {
         self.llm = llm
         self.contextReader = readContext
         self.selectionReader = readSelection
         self.isSecureInput = isSecureInput
+        self.thermalState = thermalState
         self.postEvent = postEvent
         choices.onSelect = { [weak self] index in
             guard let self, self.choices.items.indices.contains(index) else { return }
@@ -59,6 +62,12 @@ final class Controller {
     private var countedAcceptance = false
     // The target may still report a previous state during rapid Tab presses.
     private var pendingInsertions: [FieldContext] = []
+    private struct AcceptanceRecord {
+        let contextAfter: FieldContext
+        let inserted: String
+        let replaced: String
+    }
+    private var lastAcceptance: AcceptanceRecord?
 
     // MARK: Event tap
 
@@ -144,6 +153,9 @@ final class Controller {
         if let k = Settings.keyForce, k.matches(code: code, cgFlags: cg) {
             DispatchQueue.main.async { self.dismiss(); self.trigger(force: true) }
             return nil
+        }
+        if let k = Settings.keyUndo, k.matches(code: code, cgFlags: cg) {
+            if undoLastAcceptance() { return nil }
         }
         // A numbered list (alternatives or synonyms) is open: 1–n or ↓/↑ + Return/Tab picks, Esc closes just the list.
         if choices.isVisible {
@@ -239,6 +251,7 @@ final class Controller {
         }
 
         dismiss()
+        lastAcceptance = nil
         // Return sends a message in chat apps; shortcuts and page keys switch tabs, chats or scroll.
         if code == 36 || code == 76 || code == 116 || code == 121 || flags.contains(.maskCommand) || flags.contains(.maskControl) {
             ScreenContext.shared.screenMayHaveChanged()
@@ -255,7 +268,9 @@ final class Controller {
             if !(code == 53 && flags.isEmpty) { tracker.reset() }
             return Unmanaged.passUnretained(event)
         }
-        schedule()
+        // Deleting characters uses a calmer delay so rapid backspacing does not spam the Neural Engine.
+        let delay = (code == 51 || code == 117) ? max(Settings.debounceMs, 400) : Settings.debounceMs
+        schedule(afterMs: delay)
         return Unmanaged.passUnretained(event)
     }
 
@@ -343,6 +358,7 @@ final class Controller {
         dismiss()
         tracker.reset()
         lastContext = nil
+        lastAcceptance = nil
     }
 
     /// Check the field, its contents and current rules again after asynchronous work.
@@ -406,6 +422,7 @@ final class Controller {
             }
         }
         if Settings.pauseLowPower, ProcessInfo.processInfo.isLowPowerModeEnabled { return }
+        if !force, thermalState() == .critical { return }
         if Settings.pauseOnBattery, Controller.onBattery { return }
         if Settings.batteryOnDemand, !force, Controller.onBattery { return }
 
@@ -481,7 +498,7 @@ final class Controller {
     }
 
     // At the Medium limit, avoid separating an article, possessive or preposition from the word that follows.
-    private static let phraseStarts: Set<String> = [
+    static let phraseStarts: Set<String> = [
         "a", "an", "the", "my", "our", "your", "their", "his", "her", "its", "next",
         "at", "by", "from", "to", "in", "on", "of", "for", "with", "about", "behind",
         "el", "la", "los", "las", "un", "una", "unos", "unas", "mi", "mis", "tu", "tus", "su", "sus",
@@ -772,8 +789,14 @@ final class Controller {
         guard let ctx = lastContext else { return }
         pendingInsertions.append(ctx)
         type(text)
+        let updated = ctx.inserting(text)
+        if let prev = lastAcceptance, prev.replaced.isEmpty, prev.contextAfter.matches(ctx) {
+            lastAcceptance = AcceptanceRecord(contextAfter: updated, inserted: prev.inserted + text, replaced: "")
+        } else {
+            lastAcceptance = AcceptanceRecord(contextAfter: updated, inserted: text, replaced: "")
+        }
         // Process final punctuation now, even if the user never types another key.
-        updateContext(ctx.inserting(text), accepted: true)
+        updateContext(updated, accepted: true)
         guard !ctx.isPractice else { return }
         // Multiple Tab presses may accept parts of the same visible suggestion.
         let first = !countedAcceptance
@@ -787,10 +810,17 @@ final class Controller {
 
     private func applyFix(delete n: Int, with text: String) {
         let addSpace = fixTrailingSpace
+        let ctx = lastContext
+        let inserted = addSpace ? text + " " : text
         dismiss()
-        if lastContext?.isPractice == false { Settings.fixesApplied += 1 }
+        if let ctx {
+            let replaced = String(ctx.prefix.suffix(min(n, ctx.prefix.count)))
+            lastAcceptance = AcceptanceRecord(contextAfter: ctx.replacingSuffix(n, with: inserted),
+                                              inserted: inserted, replaced: replaced)
+        }
+        if ctx?.isPractice == false { Settings.fixesApplied += 1 }
         deleteBackward(n)
-        type(addSpace ? text + " " : text)
+        type(inserted)
         refill()
     }
 
@@ -799,14 +829,35 @@ final class Controller {
     private func refill() { schedule(afterMs: max(Settings.debounceMs, 150)) }
 
     private func acceptEmoji(_ item: Emoji.Item, delete n: Int) {
+        let ctx = lastContext
         dismiss()
-        if lastContext?.isPractice == false {
+        if let ctx {
+            let replaced = String(ctx.prefix.suffix(min(n, ctx.prefix.count)))
+            lastAcceptance = AcceptanceRecord(contextAfter: ctx.replacingSuffix(n, with: item.char),
+                                              inserted: item.char, replaced: replaced)
+        }
+        if ctx?.isPractice == false {
             Settings.emojiInserted += 1
             Emoji.recordUse(item.char)
         }
         deleteBackward(n)
         type(item.char)
-        if let ctx = lastContext, !ctx.isPractice { Stats.shared.record(item.char, app: ctx.bundleID) }
+        if let ctx, !ctx.isPractice { Stats.shared.record(item.char, app: ctx.bundleID) }
+    }
+
+    @discardableResult
+    func undoLastAcceptance() -> Bool {
+        guard let record = lastAcceptance else { return false }
+        guard let now = readContext(), record.contextAfter.matches(now) else {
+            lastAcceptance = nil
+            return false
+        }
+        lastAcceptance = nil
+        dismiss()
+        deleteBackward(record.inserted.count)
+        if !record.replaced.isEmpty { type(record.replaced) }
+        StatusHUD.shared.show("Undid Suggestion", symbol: "arrow.uturn.backward", accent: false)
+        return true
     }
 
     private func deleteBackward(_ n: Int) {

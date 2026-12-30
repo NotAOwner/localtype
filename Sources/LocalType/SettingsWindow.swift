@@ -968,6 +968,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                       selected: Settings.escapePauses ? 1 : 0, set: { Settings.escapePauses = $0 == 1 }),
                 recorder("Force-activate completions", "Some fields don't report typing; this requests a completion right now.",
                          get: { Settings.keyForce }, set: { Settings.keyForce = $0 }),
+                recorder("Undo last accepted suggestion",
+                         "Reverts the most recent accepted completion, typo fix, or emoji when the text has not changed.",
+                         get: { Settings.keyUndo }, set: { Settings.keyUndo = $0 }),
                 recorder("Temporarily toggle completions in the current app",
                          "Turns completions off for 5 minutes in the frontmost app, or back on if currently disabled.",
                          get: { Settings.keyToggleApp }, set: { Settings.keyToggleApp = $0 }),
@@ -1111,10 +1114,20 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         reload()
     }
 
+    static let instructionPresets: [(title: String, text: String)] = [
+        ("Formal email", "Write in clear, polite, professional prose. Keep sentences concise and avoid slang."),
+        ("Casual chat", "Keep replies short, warm, and conversational. Avoid unnecessary formality."),
+        ("Concise & technical", "Use clear, direct technical wording. Keep sentences short and precise."),
+        ("Bilingual English & Spanish", "Match the draft's language between English and Spanish naturally without mixing languages."),
+    ]
+
     static func editCustomInstructions(for name: String, current: String, save: @escaping (String) -> Void) {
         let a = NSAlert()
         a.messageText = "Custom instructions for \(name)"
-        a.informativeText = "Describe tone, language, or style just for \(name) (for example: “Keep replies brief and casual” or “Write in formal English”). Leave blank to use only your global instructions."
+        a.informativeText = "Describe tone, language, or style just for \(name). Leave blank to use only your global instructions."
+        let preset = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 26), pullsDown: true)
+        preset.addItem(withTitle: "Insert preset…")
+        for item in instructionPresets { preset.addItem(withTitle: item.title) }
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 340, height: 84))
         tv.isRichText = false
         tv.font = LT.Text.body
@@ -1123,11 +1136,28 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         tv.autoresizingMask = [.width]
         tv.textContainer?.widthTracksTextView = true
         tv.textContainerInset = NSSize(width: 6, height: 6)
+        let trampoline = Trampoline { sender in
+            guard let p = sender as? NSPopUpButton else { return }
+            let idx = p.indexOfSelectedItem - 1
+            guard instructionPresets.indices.contains(idx) else { return }
+            tv.string = instructionPresets[idx].text
+            p.selectItem(at: 0)
+        }
+        preset.target = trampoline
+        preset.action = #selector(Trampoline.fire(_:))
         let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: 340, height: 88))
         sv.documentView = tv
         sv.hasVerticalScroller = true
         sv.borderType = .bezelBorder
-        a.accessoryView = sv
+        let box = NSStackView(views: [preset, sv])
+        box.orientation = .vertical
+        box.alignment = .leading
+        box.spacing = LT.Space.sm
+        box.frame = NSRect(x: 0, y: 0, width: 340, height: 122)
+        preset.widthAnchor.constraint(equalToConstant: 340).isActive = true
+        sv.widthAnchor.constraint(equalToConstant: 340).isActive = true
+        sv.heightAnchor.constraint(equalToConstant: 88).isActive = true
+        a.accessoryView = box
         a.addButton(withTitle: "Save")
         a.addButton(withTitle: "Cancel")
         if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1135,7 +1165,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         }
         a.window.initialFirstResponder = tv
         NSApp.activate(ignoringOtherApps: true)
-        let response = a.runModal()
+        let response = withExtendedLifetime(trampoline) { a.runModal() }
         if response == .alertFirstButtonReturn {
             save(tv.string.trimmingCharacters(in: .whitespacesAndNewlines))
         } else if response == .alertThirdButtonReturn {

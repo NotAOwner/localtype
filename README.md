@@ -8,7 +8,7 @@ The language model runs **entirely on your Mac**. LocalType is an independent pr
 - Ghost-text suggestion at the caret · each **Tab** accepts one word · **⌥Tab** accepts it all · **Esc** dismisses
 - Models run inside LocalType on the Apple Neural Engine through LiteRT-LM. Download Gemma 4 E2B or import a Core AI `.litertlm` model from **Models…**.
 - Screen context: reads the window you're typing in (ScreenCaptureKit + on-device Vision OCR) so replies fit the conversation. Only the column of the field you're in counts (not a chat list or sidebar beside it), and after a click, another tab or chat, or a sent message it reads the window again before suggesting
-- Emoji: `:fire` → 🔥, `:thumbs_up:`, a lone ` :` for your most-used, emoticons (`:-)` → 🙂, `<3` → ❤️), preferred skin tone and gender (↓/↑ for other matches)
+- Emoji: `:fire` / `:fuego` → 🔥, `:thumbs_up:` / `:lgtm` → 👍, a lone ` :` for your most-used, emoticons (`:-)` → 🙂, `<3` → ❤️), preferred skin tone and gender (↓/↑ for other matches)
 - Inline ghost text in the field's own font (read via Accessibility), or a bubble; typo fixes strike through the typo
 - Set writing instructions, suggestions, and screen access for each app or website (including one-click access from the menu bar and accessory button). A website rule also applies to its subdomains.
 - The most specific website rule applies. Password managers require explicit app permission. A screen exclusion also stops background color sampling. LocalType also detects macOS Secure Input and reports which app is holding it.
@@ -21,12 +21,11 @@ The language model runs **entirely on your Mac**. LocalType is an independent pr
 - Statistics: today, a 7/30/90/365-day chart by day/week/month, daily average, estimated time saved
 - Battery: suggestions only on demand, a smaller model, shorter completions; "current word only" length; Setup page that flags macOS inline predictions
 - Works in Chromium/Electron apps (Chrome, Slack, Discord, VS Code…): enables their accessibility tree and finds the caret through text markers
-- Background-aware look: a tiny screenshot next to the caret gives readable contrast and a solid backing over text after the cursor
+- Background-aware look: a tiny screenshot next to the caret gives readable contrast (even when dark-mode apps report dark text color) and a solid backing over text after the cursor
 - Labs: alternative words under the cursor and synonyms for a selected word (press 1–5, use ↓/↑ + Return, or click); optional floating accessory button; temporary 15-minute or 1-hour pause from the menu bar
 - Typing history encrypted at rest; optional sync between your Macs through iCloud Drive, end-to-end encrypted with a passphrase
 - About page with a GitHub release check; `localtype://settings/<page>`, `localtype://setup`, `localtype://models`, `localtype://history`, `localtype://toggle`, `localtype://pause[/minutes]`, and `localtype://resume` links
-- Per-app enable/disable, typo guard with suggested fixes, custom style instructions, optional clipboard context,
-  optional local writing history for personalization, battery pausing, remappable shortcuts, local statistics
+- Per-app enable/disable, typo guard with suggested fixes, custom style instructions with presets, optional clipboard context (automatically skipping password-manager and secret tokens), optional local writing history for personalization, battery and critical-thermal pausing, remappable shortcuts (including undo last accepted suggestion), local statistics
 - LocalType needs no account and collects no analytics. Model downloads and update checks use the network. Optional history sync uses iCloud Drive.
 
 <p align="center"><img src="docs/settings.png" width="720" alt="LocalType Settings, General page, in dark mode"></p>

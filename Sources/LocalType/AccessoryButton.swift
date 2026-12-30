@@ -42,7 +42,7 @@ final class AccessoryButton {
 
     /// Starts or stops following the focused field according to the setting.
     func update() {
-        if Settings.showAccessoryButton && Settings.enabled {
+        if Settings.showAccessoryButton && Settings.enabled && !Controller.shared.isTemporarilyPaused {
             if timer == nil {
                 timer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in self?.follow() }
             }
@@ -71,7 +71,8 @@ final class AccessoryButton {
     }
 
     private func follow() {
-        guard let app = NSWorkspace.shared.frontmostApplication,
+        guard !SecureInput.isEnabled, !Controller.shared.isTemporarilyPaused,
+              let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               let el = AX.focusedElement(ofApp: app.processIdentifier),
               let frame = AX.editableTextFrame(el),

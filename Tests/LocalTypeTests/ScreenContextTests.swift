@@ -214,6 +214,11 @@ final class ScreenContextTests: XCTestCase {
         XCTAssertEqual(ScreenContext.replyCue(for: "Which concert?", latest: question), "")
         XCTAssertEqual(ScreenContext.replyCue(for: "I already have the tickets", latest: question), "")
         XCTAssertEqual(ScreenContext.replyCue(for: "Yes! ", latest: "See you at the concert."), "")
+        XCTAssertTrue(ScreenContext.replyCue(for: "Claro, ", latest: "¿Traes tú el postre?").contains("postre"))
+        let slack = "Hey! Did anyone review the onboarding mockups?\nI'll look at them after lunch"
+        XCTAssertTrue(ScreenContext.replyCue(for: "I had a look at the", latest: "I'll look at them after lunch", screen: slack).contains("mockups"))
+        let reddit = "I use Docker and light ML. Is 16 GB enough or should I get 24?"
+        XCTAssertTrue(ScreenContext.replyCue(for: "honestly for that workload", latest: "Is 16 GB enough or should I get 24?", screen: reddit).contains("Docker"))
     }
 
     func testLatestMessageUsesOnlyTheDraftTopicInAMixedChat() {
