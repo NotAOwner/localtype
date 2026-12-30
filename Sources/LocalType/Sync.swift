@@ -44,6 +44,7 @@ enum Sync {
         guard passphrase.count >= 8 else { throw PassphraseError.tooShort }
         guard let key = deriveKey(passphrase) else { throw PassphraseError.derivation }
         guard save(key) else { throw PassphraseError.keychain }
+        backgroundRunner.invalidate()
     }
 
     enum Result { case ok(added: Int, macs: Int), failed(String) }
@@ -103,8 +104,240 @@ enum Sync {
 
     // MARK: Schedule
 
+    /// Coordinates background sync I/O with a generation token and write lock so opt-out or passphrase changes
+    /// cannot race the final file replacement, and queued manual callbacks are never dropped.
+    final class BackgroundRunner {
+        struct Context {
+            let key: SymmetricKey
+            let folder: URL
+            let deviceID: String
+            let history: History
+        }
+
+        private struct QueuedRun {
+            var enqueuedGeneration: UInt64
+            var manual: Bool
+            var isAllowed: () -> Bool
+            var prepare: () -> Swift.Result<Context, SyncError>
+            var afterReadHook: (() -> Void)?
+            var beforeWriteHook: (() -> Void)?
+            var onSuccess: () -> Void
+            var onAbort: (() -> Void)?
+            var callbacks: [(Result) -> Void]
+        }
+
+        private let queue = DispatchQueue(label: "localtype.sync", qos: .utility)
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+        private var running = false
+        private var pendingRun: QueuedRun?
+
+        private func currentGeneration() -> UInt64 {
+            lock.lock(); defer { lock.unlock() }
+            return generation
+        }
+
+        @discardableResult
+        func invalidate() -> UInt64 {
+            lock.lock()
+            generation &+= 1
+            let next = generation
+            lock.unlock()
+            let cancelQueued = {
+                // Only cancel a queued run from before this invalidation; never cancel a newer replacement!
+                guard let queued = self.pendingRun, queued.enqueuedGeneration < next else { return }
+                self.pendingRun = nil
+                for cb in queued.callbacks { cb(.failed("Sync cancelled.")) }
+            }
+            if Thread.isMainThread { cancelQueued() }
+            else { DispatchQueue.main.async(execute: cancelQueued) }
+            return next
+        }
+
+        func start(manual: Bool = false,
+                   isAllowed: @escaping () -> Bool,
+                   prepare: @escaping () -> Swift.Result<Context, SyncError>,
+                   afterReadHook: (() -> Void)? = nil,
+                   beforeWriteHook: (() -> Void)? = nil,
+                   onSuccess: @escaping () -> Void = {},
+                   onAbort: (() -> Void)? = nil,
+                   done: ((Result) -> Void)? = nil) {
+            let startGen = currentGeneration()
+            let request = QueuedRun(
+                enqueuedGeneration: startGen,
+                manual: manual,
+                isAllowed: isAllowed,
+                prepare: prepare,
+                afterReadHook: afterReadHook,
+                beforeWriteHook: beforeWriteHook,
+                onSuccess: onSuccess,
+                onAbort: onAbort,
+                callbacks: done.map { [$0] } ?? []
+            )
+            let launch: () -> Void = { [weak self] in
+                guard let self else { return }
+                guard self.currentGeneration() == startGen else {
+                    for cb in request.callbacks { cb(.failed("Sync cancelled.")) }
+                    request.onAbort?()
+                    return
+                }
+                if self.running {
+                    if var existing = self.pendingRun {
+                        existing.enqueuedGeneration = max(existing.enqueuedGeneration, request.enqueuedGeneration)
+                        existing.callbacks.append(contentsOf: request.callbacks)
+                        if request.manual || !existing.manual {
+                            existing.manual = existing.manual || request.manual
+                            existing.isAllowed = existing.manual ? { true } : request.isAllowed
+                            existing.prepare = request.prepare
+                            existing.afterReadHook = request.afterReadHook
+                            existing.beforeWriteHook = request.beforeWriteHook
+                            existing.onSuccess = request.onSuccess
+                            existing.onAbort = request.onAbort
+                        }
+                        self.pendingRun = existing
+                    } else {
+                        self.pendingRun = request
+                    }
+                    return
+                }
+                self.execute(request)
+            }
+            if Thread.isMainThread { launch() } else { DispatchQueue.main.async(execute: launch) }
+        }
+
+        private func execute(_ run: QueuedRun) {
+            guard run.isAllowed() else {
+                for cb in run.callbacks { cb(.failed("Sync is disabled.")) }
+                run.onAbort?()
+                return
+            }
+            let gen = currentGeneration()
+            let ctx: Context
+            switch run.prepare() {
+            case .success(let value): ctx = value
+            case .failure(let err):
+                for cb in run.callbacks { cb(.failed(err.message)) }
+                return
+            }
+            running = true
+            let ownFile = "history-\(ctx.deviceID).lthist"
+            let finishOnMain: (Result?, Bool) -> Void = { [weak self] result, aborted in
+                guard let self else { return }
+                self.running = false
+                if aborted {
+                    for cb in run.callbacks { cb(.failed("Sync cancelled.")) }
+                    run.onAbort?()
+                } else if let result {
+                    if case .ok = result { run.onSuccess() }
+                    for cb in run.callbacks { cb(result) }
+                }
+                if let next = self.pendingRun {
+                    self.pendingRun = nil
+                    self.execute(next)
+                }
+            }
+
+            queue.async {
+                let fm = FileManager.default
+                var others: [History.Store] = [], unreadable = 0
+                let files: [URL]
+                do {
+                    try fm.createDirectory(at: ctx.folder, withIntermediateDirectories: true)
+                    files = try fm.contentsOfDirectory(at: ctx.folder, includingPropertiesForKeys: nil)
+                } catch {
+                    DispatchQueue.main.async {
+                        let aborted = self.currentGeneration() != gen || !run.isAllowed()
+                        finishOnMain(aborted ? nil : .failed("Couldn't read iCloud Drive: \(error.localizedDescription)"), aborted)
+                    }
+                    return
+                }
+                for f in files {
+                    if self.currentGeneration() != gen {
+                        DispatchQueue.main.async { finishOnMain(nil, true) }
+                        return
+                    }
+                    let name = f.lastPathComponent
+                    if (name.hasPrefix(".history-") || name.hasPrefix("history-")) && name.hasSuffix(".lthist.icloud") {
+                        try? fm.startDownloadingUbiquitousItem(at: f)
+                        continue
+                    }
+                    guard name.hasPrefix("history-"), name != ownFile, f.pathExtension == "lthist" else { continue }
+                    guard let sealed = try? Data(contentsOf: f) else {
+                        DispatchQueue.main.async {
+                            let aborted = self.currentGeneration() != gen || !run.isAllowed()
+                            finishOnMain(aborted ? nil : .failed("Could not read \(name). Check that iCloud Drive has downloaded the file."), aborted)
+                        }
+                        return
+                    }
+                    guard let d = Vault.open(sealed, with: ctx.key),
+                          let store = try? JSONDecoder().decode(History.Store.self, from: d) else {
+                        unreadable += 1; continue
+                    }
+                    others.append(store)
+                }
+                run.afterReadHook?()
+                DispatchQueue.main.async {
+                    guard self.currentGeneration() == gen, run.isAllowed() else {
+                        finishOnMain(nil, true)
+                        return
+                    }
+                    guard let changed = ctx.history.merge(others) else {
+                        finishOnMain(.failed("Couldn't save this Mac's history. The iCloud copy was left unchanged."), false)
+                        return
+                    }
+                    let snapshot = ctx.history.store
+                    let macs = others.count + 1
+                    self.queue.async {
+                        guard self.currentGeneration() == gen else {
+                            DispatchQueue.main.async { finishOnMain(nil, true) }
+                            return
+                        }
+                        guard let d = try? JSONEncoder().encode(snapshot), let sealed = Vault.seal(d, with: ctx.key) else {
+                            DispatchQueue.main.async {
+                                let aborted = self.currentGeneration() != gen || !run.isAllowed()
+                                finishOnMain(aborted ? nil : .failed("Couldn't encrypt the history."), aborted)
+                            }
+                            return
+                        }
+                        run.beforeWriteHook?()
+                        // Hold the generation lock across the final atomic file replacement so invalidate() cannot race it.
+                        self.lock.lock()
+                        let stale = self.generation != gen
+                        var writeErr: Error?
+                        if !stale {
+                            do { try sealed.write(to: ctx.folder.appendingPathComponent(ownFile), options: .atomic) }
+                            catch { writeErr = error }
+                        }
+                        self.lock.unlock()
+                        if stale {
+                            DispatchQueue.main.async { finishOnMain(nil, true) }
+                            return
+                        }
+                        let result: Result
+                        if let writeErr {
+                            result = .failed("Couldn't write to iCloud Drive: \(writeErr.localizedDescription)")
+                        } else if unreadable > 0 {
+                            result = .failed("\(unreadable) Mac(s) use a different sync passphrase; their history was skipped.")
+                        } else {
+                            result = .ok(added: changed, macs: macs)
+                        }
+                        DispatchQueue.main.async {
+                            let aborted = self.currentGeneration() != gen || !run.isAllowed()
+                            finishOnMain(aborted ? nil : result, aborted)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct SyncError: Error { let message: String }
+
+    static let backgroundRunner = BackgroundRunner()
+
     private static let schedule = Schedule(enabled: { Settings.syncHistory && Settings.recordWriting },
-                                           sync: { _ = run() })
+                                           sync: { runScheduledInBackground() },
+                                           onDisable: { _ = backgroundRunner.invalidate() })
 
     /// Reconcile at launch and whenever the recording, sync or passphrase setting changes.
     static func update() { schedule.update() }
@@ -112,13 +345,15 @@ enum Sync {
     final class Schedule {
         private let enabled: () -> Bool
         private let sync: () -> Void
+        private let onDisable: () -> Void
         private var timer: Timer?
         private var observer: NSObjectProtocol?
         private(set) var pending: DispatchWorkItem?
 
-        init(enabled: @escaping () -> Bool, sync: @escaping () -> Void) {
+        init(enabled: @escaping () -> Bool, sync: @escaping () -> Void, onDisable: @escaping () -> Void = {}) {
             self.enabled = enabled
             self.sync = sync
+            self.onDisable = onDisable
         }
 
         deinit { stop() }
@@ -158,12 +393,37 @@ enum Sync {
             pending = nil
             if let observer { NotificationCenter.default.removeObserver(observer) }
             observer = nil
+            onDisable()
         }
     }
 
-    /// History is main-thread confined; the work is small (a few hundred KB at most), so it runs right here.
+    private static func prepareBackgroundContext() -> Swift.Result<BackgroundRunner.Context, SyncError> {
+        guard available else { return .failure(SyncError(message: "iCloud Drive isn't turned on for this Mac.")) }
+        guard let key = Vault.syncKey else { return .failure(SyncError(message: "Set a sync passphrase first.")) }
+        guard History.shared.ensureLoaded() else {
+            return .failure(SyncError(message: "This Mac's history couldn't be read, so nothing was synced."))
+        }
+        return .success(.init(key: key, folder: iCloudDrive.appendingPathComponent("LocalType", isDirectory: true),
+                              deviceID: deviceID, history: .shared))
+    }
+
+    private static func runScheduledInBackground() {
+        backgroundRunner.start(
+            manual: false,
+            isAllowed: { Settings.syncHistory && Settings.recordWriting },
+            prepare: prepareBackgroundContext,
+            onSuccess: { Settings.preferences.set(Date(), forKey: "lastSync") }
+        )
+    }
+
+    /// Manual "Sync Now": runs disk I/O and encryption on a background serial queue while keeping History on the main thread.
     static func runInBackground(_ done: ((Result) -> Void)? = nil) {
-        let r = run()
-        done?(r)
+        backgroundRunner.start(
+            manual: true,
+            isAllowed: { true },
+            prepare: prepareBackgroundContext,
+            onSuccess: { Settings.preferences.set(Date(), forKey: "lastSync") },
+            done: done
+        )
     }
 }

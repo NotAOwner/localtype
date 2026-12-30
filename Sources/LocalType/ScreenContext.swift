@@ -221,7 +221,7 @@ final class ScreenContext {
             let line = raw.trimmingCharacters(in: .whitespaces)
             let lower = line.lowercased()
             guard line.contains(where: \.isLetter), seen.insert(lower).inserted else { continue }
-            if !line.contains("?") {
+            if !line.contains("?") && !line.contains("؟") {
                 // A short sentence can be the latest message. Two bare words are usually a name or label.
                 let count = line.split(whereSeparator: \.isWhitespace).count
                 guard count >= 3 || (count == 2 && (line.hasSuffix(".") || line.hasSuffix("!"))) else { continue }
@@ -261,9 +261,12 @@ final class ScreenContext {
     static func replyCue(for prefix: String, latest: String, screen: String? = nil) -> String {
         let words = prefix.split(whereSeparator: \.isWhitespace)
         let endsClause = ChatCompletion.endsSentence(prefix) || prefix.trimmingCharacters(in: .whitespaces).hasSuffix(",")
-        let acknowledgment = latest.contains("?") && endsClause
+        let acknowledgment = (latest.contains("?") || latest.contains("؟")) && endsClause
             && !ChatCompletion.endsInQuestion(prefix) && words.count <= 2
-        let needsNoun = words.last.map { ["a", "an", "the"].contains($0.lowercased()) } == true
+        let trailingLink = words.count >= 2
+            && ["is", "was", "es"].contains(words.last!.lowercased())
+            && ["issue", "problem", "blocker", "problema", "question", "reason"].contains(words[words.count - 2].lowercased())
+        let needsNoun = words.last.map { ["a", "an", "the"].contains($0.lowercased()) } == true || trailingLink
         let deictics: Set<String> = ["this", "that", "these", "those", "it", "esto", "eso", "esa", "ese"]
         let refersBack = latest.contains("?") && !ChatCompletion.endsInQuestion(prefix)
             && words.count <= 4 && words.contains { deictics.contains($0.lowercased()) }
@@ -312,10 +315,19 @@ final class ScreenContext {
                   let last = words.last, !["the", "a", "an", "el", "la", "un", "una"].contains(last) else { return lines }
         }
 
+        let genericNouns: Set<String> = [
+            "issue", "issues", "problem", "problems", "blocker", "question", "point", "thing", "things",
+            "detail", "details", "update", "status", "reason", "part",
+            "problema", "problemas", "tema", "asunto", "punto", "duda", "detalle", "detalles", "estado", "motivo",
+        ]
         let tagger = NLTagger(tagSchemes: [.lexicalClass])
         tagger.string = draft
         let nouns = Set(tagger.tags(in: draft.startIndex..<draft.endIndex, unit: .word, scheme: .lexicalClass)
-            .compactMap { tag, range in tag == .noun && draft[range].count >= 3 ? draft[range].lowercased() : nil })
+            .compactMap { tag, range -> String? in
+                guard tag == .noun, draft[range].count >= 3 else { return nil }
+                let w = draft[range].lowercased()
+                return genericNouns.contains(w) ? nil : w
+            })
         guard !nouns.isEmpty else { return question ? [] : lines }
         // A match in one message does not make the other messages relevant.
         // Compare whole words so that "training" cannot match "train".

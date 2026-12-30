@@ -40,11 +40,26 @@ enum Settings {
         set { d.set(newValue, forKey: "maxTokens") }
     }
     static var currentWordOnly: Bool { maxTokens == 0 }
+    static func currentWordOnly(bundleID: String?, domain: String? = nil) -> Bool {
+        maxTokens(bundleID: bundleID, domain: domain) == 0
+    }
     // Two extra tokens give the model room to finish the phrase when it repeats the start of the draft.
     // The Medium display limit still applies after the repeated words are removed.
     static let mediumGenerationLimit = 14
-    static var effectiveMaxTokens: Int {
-        let length = maxTokens
+    static var effectiveMaxTokens: Int { effectiveMaxTokens(bundleID: nil, domain: nil) }
+
+    static func maxTokens(bundleID: String?, domain: String? = nil) -> Int {
+        if let domain, let match = matchDomain(domain, in: domainLengths), (0...64).contains(match.value) {
+            return match.value
+        }
+        if let id = bundleID, let value = appLengths[id], (0...64).contains(value) {
+            return value
+        }
+        return maxTokens
+    }
+
+    static func effectiveMaxTokens(bundleID: String?, domain: String? = nil) -> Int {
+        let length = maxTokens(bundleID: bundleID, domain: domain)
         let n = length == 0 ? 5 : length
         if batteryShorter, Controller.onBattery { return max(4, n * 2 / 3) }
         return n == 12 ? mediumGenerationLimit : n
@@ -145,6 +160,26 @@ enum Settings {
         get { d.dictionary(forKey: "domainScreenRules") as? [String: Bool] ?? [:] }
         set { d.set(newValue, forKey: "domainScreenRules"); notify() }
     }
+    /// Per-app completion length overrides: bundle ID → maxTokens (0, 6, 12, 32, 64).
+    static var appLengths: [String: Int] {
+        get { d.dictionary(forKey: "appLengths") as? [String: Int] ?? [:] }
+        set { d.set(newValue, forKey: "appLengths"); notify() }
+    }
+    /// Per-website completion length overrides: domain → maxTokens (0, 6, 12, 32, 64).
+    static var domainLengths: [String: Int] {
+        get { d.dictionary(forKey: "domainLengths") as? [String: Int] ?? [:] }
+        set { d.set(newValue, forKey: "domainLengths"); notify() }
+    }
+    /// Per-app history recording overrides: bundle ID → allowed/disallowed.
+    static var appRecordRules: [String: Bool] {
+        get { d.dictionary(forKey: "appRecordRules") as? [String: Bool] ?? [:] }
+        set { d.set(newValue, forKey: "appRecordRules"); notify() }
+    }
+    /// Per-website history recording overrides: domain → allowed/disallowed.
+    static var domainRecordRules: [String: Bool] {
+        get { d.dictionary(forKey: "domainRecordRules") as? [String: Bool] ?? [:] }
+        set { d.set(newValue, forKey: "domainRecordRules"); notify() }
+    }
     static func canonicalHost(_ host: String) -> String {
         var h = host.lowercased()
         while h.hasSuffix(".") { h.removeLast() }
@@ -169,21 +204,44 @@ enum Settings {
     static func domainRule(for host: String) -> (domain: String, on: Bool)? {
         matchDomain(host, in: domainRules).map { ($0.domain, $0.value) }
     }
-    static func allowed(bundleID: String?, domain: String? = nil) -> Bool {
+    /// The most specific website screen-context rule that covers `host`, if any.
+    static func domainScreenRule(for host: String) -> (domain: String, on: Bool)? {
+        matchDomain(host, in: domainScreenRules).map { ($0.domain, $0.value) }
+    }
+    static var hasDomainCompletionExclusion: Bool { domainRules.values.contains(false) }
+
+    static func allowed(bundleID: String?, domain: String? = nil, isWebField: Bool = false) -> Bool {
         if let id = bundleID, isSensitive(id), appRules[id] != true { return false }
+        if isWebField && domain == nil && hasDomainCompletionExclusion { return false }
         if let domain, let r = domainRule(for: domain) { return r.on }
         if let id = bundleID, let on = appRules[id] { return on }
         return enabledByDefault
     }
+    static var hasDomainScreenExclusion: Bool { domainScreenRules.values.contains(false) }
+    static var hasDomainRecordingExclusion: Bool { domainRecordRules.values.contains(false) }
+
     /// An explicit screen exclusion also prevents sampling the field's background.
-    static func screenRuleAllows(bundleID: String?, domain: String? = nil) -> Bool {
+    /// Fails closed inside a web page when URL lookup fails and any website screen exclusion exists.
+    static func screenRuleAllows(bundleID: String?, domain: String? = nil, isWebField: Bool = false) -> Bool {
         if let id = bundleID, isSensitive(id), appScreenRules[id] != true { return false }
+        if isWebField && domain == nil && hasDomainScreenExclusion { return false }
         if let domain, let r = matchDomain(domain, in: domainScreenRules) { return r.value }
         if let id = bundleID, let on = appScreenRules[id] { return on }
         return true
     }
-    static func screenAllowed(bundleID: String?, domain: String? = nil) -> Bool {
-        useScreen && screenRuleAllows(bundleID: bundleID, domain: domain)
+    static func screenAllowed(bundleID: String?, domain: String? = nil, isWebField: Bool = false) -> Bool {
+        useScreen && screenRuleAllows(bundleID: bundleID, domain: domain, isWebField: isWebField)
+    }
+    /// Fails closed inside a web page when URL lookup fails and any website recording exclusion exists.
+    static func recordingRuleAllows(bundleID: String?, domain: String? = nil, isWebField: Bool = false) -> Bool {
+        if let id = bundleID, isSensitive(id), appRecordRules[id] != true { return false }
+        if isWebField && domain == nil && hasDomainRecordingExclusion { return false }
+        if let domain, let r = matchDomain(domain, in: domainRecordRules) { return r.value }
+        if let id = bundleID, let on = appRecordRules[id] { return on }
+        return true
+    }
+    static func recordingAllowed(bundleID: String?, domain: String? = nil, isWebField: Bool = false) -> Bool {
+        recordWriting && recordingRuleAllows(bundleID: bundleID, domain: domain, isWebField: isWebField)
     }
     /// Most specific custom AI instruction for this website or app, trimmed to a single line.
     static func instruction(for bundleID: String?, domain: String? = nil) -> String? {
@@ -457,6 +515,10 @@ enum Settings {
     static var keyUndo: Shortcut? {
         get { shortcut("keyUndo", nil) }
         set { setShortcut("keyUndo", newValue) }
+    }
+    static var keyPassTab: Shortcut? {
+        get { shortcut("keyPassTab", nil) }
+        set { setShortcut("keyPassTab", newValue) }
     }
 
     static var launchAtLogin: Bool {

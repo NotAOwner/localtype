@@ -159,9 +159,10 @@ final class Overlay {
         label.attributedStringValue = text
         label.sizeToFit()
         let inlineWidth = label.frame.width - inset + (hintText == nil ? 0 : keyGap + keyWidth)
+        let isRTL = ChatCompletion.startsRightToLeft(text.string)
         let wouldCoverTypedText = frame.map { caret.maxX + inlineWidth > $0.maxX - margin } ?? false
         let overflowsField = fieldMaxX.map { caret.maxX + inlineWidth > $0 + 18 } ?? false
-        let useBubble = !inline || forceBubble || wouldCoverTypedText || overflowsField || (coverText && backdrop == nil)
+        let useBubble = !inline || forceBubble || isRTL || wouldCoverTypedText || overflowsField || (coverText && backdrop == nil)
         let solid = !useBubble && coverText && backdrop != nil
         let lead = useBubble ? 0 : inlineLead
         let pad: CGFloat = useBubble ? 7 : 0
@@ -176,9 +177,16 @@ final class Overlay {
         if useBubble && plainSuggestion {
             let line = text.string.trimmingCharacters(in: .whitespaces)
             let f = text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil
-            label.attributedStringValue = NSAttributedString(string: line, attributes: [
+            var attrs: [NSAttributedString.Key: Any] = [
                 .font: f ?? LT.Text.body, .foregroundColor: LT.Palette.ink,
-            ])
+            ]
+            if isRTL {
+                let style = NSMutableParagraphStyle()
+                style.baseWritingDirection = .rightToLeft
+                style.alignment = .right
+                attrs[.paragraphStyle] = style
+            }
+            label.attributedStringValue = NSAttributedString(string: line, attributes: attrs)
             label.sizeToFit()
         }
         let maxLabelWidth = frame.map { max(20, $0.width - 2 * margin - 2 * pad - gap - keyWidth) } ?? label.frame.width
@@ -233,7 +241,7 @@ final class Overlay {
             strike.frame = NSRect(x: 0, y: (typo.midY - bottom).rounded(), width: typo.width, height: 1.5)
         }
 
-        var origin = NSPoint(x: caret.maxX - lead, y: bottom)
+        var origin = NSPoint(x: useBubble && isRTL ? caret.maxX - width : caret.maxX - lead, y: bottom)
         if solid, let frame, let end = coverUntilX, end > origin.x + width {
             width = max(width, min(end + 2, frame.maxX) - origin.x)
         }
@@ -252,6 +260,8 @@ final class Overlay {
         panel.orderFrontRegardless()
         if animate { NSAnimationContext.runAnimationGroup { $0.duration = LT.Motion.quickFade; panel.animator().alphaValue = 1 } }
     }
+
+    var isBubbleVisible: Bool { panel.isVisible && !bubble.isHidden }
 
     func hide() { panel.orderOut(nil); last = nil }
 }

@@ -963,9 +963,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             ]),
             section(nil, [
                 popup("When you press Escape",
-                      "Only changes what Escape does while a suggestion is showing. Once it clears a suggestion, a second press goes to the app.",
+                      "Only changes what Escape does while a suggestion is showing. Pausing applies only to the current field, and a second press goes to the app.",
                       items: ["Dismiss suggestion", "Pause completions for a few seconds"],
                       selected: Settings.escapePauses ? 1 : 0, set: { Settings.escapePauses = $0 == 1 }),
+                recorder("Pass Tab through to app",
+                         "Dismisses the visible suggestion and sends a literal Tab key to the app.",
+                         get: { Settings.keyPassTab }, set: { Settings.keyPassTab = $0 }),
                 recorder("Force-activate completions", "Some fields don't report typing; this requests a completion right now.",
                          get: { Settings.keyForce }, set: { Settings.keyForce = $0 }),
                 recorder("Undo last accepted suggestion",
@@ -1173,21 +1176,54 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         }
     }
 
+    private func editCompletionLength(for name: String, current: Int?, save: @escaping (Int?) -> Void) {
+        let a = NSAlert()
+        a.messageText = "Completion length for \(name)"
+        a.informativeText = "Override the global completion length just for \(name) (for example, Short in chat apps or Long in documents)."
+        let popup = styledPopup()
+        popup.frame = NSRect(x: 0, y: 0, width: 260, height: 28)
+        popup.addItem(withTitle: "Use default")
+        for item in lengths { popup.addItem(withTitle: item.0) }
+        if let current, let idx = lengths.enumerated().min(by: { abs($0.element.1 - current) < abs($1.element.1 - current) })?.offset {
+            popup.selectItem(at: idx + 1)
+        } else {
+            popup.selectItem(at: 0)
+        }
+        a.accessoryView = popup
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let selected = popup.indexOfSelectedItem
+        save(selected <= 0 ? nil : lengths[selected - 1].1)
+        reload()
+    }
+
+    private func lengthLabel(for value: Int?) -> String? {
+        guard let value else { return nil }
+        return lengths.min { abs($0.1 - value) < abs($1.1 - value) }?.0.split(separator: " ").first.map(String.init)
+    }
+
     private func appSettings() -> [NSView] {
         let appIDs = Set(Settings.appRules.keys)
             .union(Settings.appInstructions.keys)
             .union(Settings.appScreenRules.keys)
+            .union(Settings.appLengths.keys)
+            .union(Settings.appRecordRules.keys)
         let apps = appIDs.map { id in
             (id: id, on: Settings.allowed(bundleID: id), info: appInfo(id))
         }.sorted { $0.info.name.localizedCaseInsensitiveCompare($1.info.name) == .orderedAscending }
         var appRows: [NSView] = apps.map { app in
             let n = History.shared.count(app: app.id)
             let customInstr = Settings.appInstructions[app.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let customLength = Settings.appLengths[app.id]
             let screenOn = Settings.screenRuleAllows(bundleID: app.id)
+            let recordOn = Settings.recordingRuleAllows(bundleID: app.id)
             var parts: [String] = [app.id]
             if n > 0 { parts.append("\(n) texts recorded") }
             if !customInstr.isEmpty { parts.append("Custom instructions") }
+            if let lenName = lengthLabel(for: customLength) { parts.append("Length: \(lenName)") }
             if !screenOn { parts.append("Screen context off") }
+            if !recordOn { parts.append("Recording off") }
             var menu: [(String, () -> Void)] = [
                 (customInstr.isEmpty ? "Custom instructions…" : "Edit custom instructions…", {
                     SettingsWindow.editCustomInstructions(for: app.info.name, current: customInstr) { text in
@@ -1197,16 +1233,31 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                         self.reload()
                     }
                 }),
+                ("Completion length…", {
+                    self.editCompletionLength(for: app.info.name, current: customLength) { value in
+                        var dict = Settings.appLengths
+                        dict[app.id] = value
+                        Settings.appLengths = dict
+                    }
+                }),
                 (screenOn ? "Disable screen context" : "Enable screen context", {
                     var dict = Settings.appScreenRules
                     dict[app.id] = !screenOn
                     Settings.appScreenRules = dict
                     self.reload()
                 }),
+                (recordOn ? "Disable writing recording" : "Enable writing recording", {
+                    var dict = Settings.appRecordRules
+                    dict[app.id] = !recordOn
+                    Settings.appRecordRules = dict
+                    self.reload()
+                }),
                 ("Remove from list", {
                     var r = Settings.appRules; r[app.id] = nil; Settings.appRules = r
                     var instr = Settings.appInstructions; instr[app.id] = nil; Settings.appInstructions = instr
+                    var len = Settings.appLengths; len[app.id] = nil; Settings.appLengths = len
                     var scr = Settings.appScreenRules; scr[app.id] = nil; Settings.appScreenRules = scr
+                    var rec = Settings.appRecordRules; rec[app.id] = nil; Settings.appRecordRules = rec
                     self.reload()
                 }),
             ]
@@ -1240,14 +1291,20 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let siteKeys = Set(Settings.domainRules.keys)
             .union(Settings.domainInstructions.keys)
             .union(Settings.domainScreenRules.keys)
+            .union(Settings.domainLengths.keys)
+            .union(Settings.domainRecordRules.keys)
             .sorted()
         var siteRows: [NSView] = siteKeys.map { domain in
             let on = Settings.allowed(bundleID: nil, domain: domain)
             let customInstr = Settings.domainInstructions[domain]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let customLength = Settings.domainLengths[domain]
             let screenOn = Settings.screenRuleAllows(bundleID: nil, domain: domain)
+            let recordOn = Settings.recordingRuleAllows(bundleID: nil, domain: domain)
             var parts: [String] = []
             if !customInstr.isEmpty { parts.append("Custom instructions") }
+            if let lenName = lengthLabel(for: customLength) { parts.append("Length: \(lenName)") }
             if !screenOn { parts.append("Screen context off") }
+            if !recordOn { parts.append("Recording off") }
             let menu: [(String, () -> Void)] = [
                 (customInstr.isEmpty ? "Custom instructions…" : "Edit custom instructions…", {
                     SettingsWindow.editCustomInstructions(for: domain, current: customInstr) { text in
@@ -1257,16 +1314,31 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                         self.reload()
                     }
                 }),
+                ("Completion length…", {
+                    self.editCompletionLength(for: domain, current: customLength) { value in
+                        var dict = Settings.domainLengths
+                        dict[domain] = value
+                        Settings.domainLengths = dict
+                    }
+                }),
                 (screenOn ? "Disable screen context" : "Enable screen context", {
                     var dict = Settings.domainScreenRules
                     dict[domain] = !screenOn
                     Settings.domainScreenRules = dict
                     self.reload()
                 }),
+                (recordOn ? "Disable writing recording" : "Enable writing recording", {
+                    var dict = Settings.domainRecordRules
+                    dict[domain] = !recordOn
+                    Settings.domainRecordRules = dict
+                    self.reload()
+                }),
                 ("Remove from list", {
                     var r = Settings.domainRules; r[domain] = nil; Settings.domainRules = r
                     var instr = Settings.domainInstructions; instr[domain] = nil; Settings.domainInstructions = instr
+                    var len = Settings.domainLengths; len[domain] = nil; Settings.domainLengths = len
                     var scr = Settings.domainScreenRules; scr[domain] = nil; Settings.domainScreenRules = scr
+                    var rec = Settings.domainRecordRules; rec[domain] = nil; Settings.domainRecordRules = rec
                     self.reload()
                 }),
             ]

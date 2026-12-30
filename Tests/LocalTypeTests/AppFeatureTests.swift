@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import XCTest
 @testable import LocalType
 
@@ -232,5 +233,76 @@ final class AppFeatureTests: IsolatedSettingsTestCase {
         XCTAssertEqual(preserved.blueComponent, 0.65, accuracy: 0.02)
         XCTAssertGreaterThan(Backdrop.luminance(Overlay.contrastInk(fieldColor: nil, backdrop: .black, alpha: 0.6)), 0.9)
         XCTAssertLessThan(Backdrop.luminance(Overlay.contrastInk(fieldColor: nil, backdrop: .white, alpha: 0.6)), 0.1)
+    }
+
+    @MainActor
+    func testLastCharacterUTF16LengthAndRTLBubbleLayout() {
+        XCTAssertEqual(AX.lastCharacterUTF16Length(in: "hello", caret: 5), 1)
+        XCTAssertEqual(AX.lastCharacterUTF16Length(in: "hi 😊", caret: 5), 2)
+        XCTAssertEqual(AX.lastCharacterUTF16Length(in: "hi 👋🏽", caret: 7), 4)
+        XCTAssertEqual(AX.lastCharacterUTF16Length(in: "😊", caret: 1), 1)
+        XCTAssertEqual(AX.lastCharacterUTF16Length(in: "", caret: 0), 0)
+
+        let savedStyle = Settings.suggestionStyle
+        defer { Settings.suggestionStyle = savedStyle }
+        Settings.suggestionStyle = 0
+        let app = NSApplication.shared
+        let key = app.keyWindow
+        let caret = NSRect(x: -16000, y: -16000, width: 1, height: 16)
+        let overlay = Overlay()
+        defer { overlay.hide() }
+
+        overlay.show(" hello", at: caret)
+        XCTAssertTrue(overlay.isVisible)
+        XCTAssertFalse(overlay.isBubbleVisible)
+
+        overlay.show(" مرحبا بكم", at: caret)
+        XCTAssertTrue(overlay.isVisible)
+        XCTAssertTrue(overlay.isBubbleVisible)
+        XCTAssertEqual(app.keyWindow, key)
+    }
+
+    @MainActor
+    func testHistoryWindowCopiesAndDeletesSelectedRowsWithoutTouchingUserClipboard() throws {
+        _ = NSApplication.shared
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = SymmetricKey(size: .bits256)
+        let history = History(directory: dir) { key }
+        history.add("First recorded sentence for testing.", app: "com.apple.TextEdit")
+        history.add("Second recorded sentence for testing.", app: "com.apple.mail")
+        XCTAssertEqual(history.count, 2)
+
+        let controller = HistoryWindow(history: history)
+        let window = try XCTUnwrap(controller.prepare())
+        XCTAssertFalse(window.isVisible)
+        XCTAssertNil(controller.selectedTextForCopy())
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        // Rows appear newest-first; selecting row 0 picks the second recorded sentence.
+        controller.selectRows(IndexSet([0]))
+        let copied = controller.copySelected(to: pasteboard)
+        XCTAssertEqual(copied, "Second recorded sentence for testing.")
+        XCTAssertEqual(pasteboard.string(forType: .string), "Second recorded sentence for testing.")
+
+        controller.deleteSelected()
+        XCTAssertEqual(history.count, 1)
+        XCTAssertEqual(history.entries.map(\.text), ["First recorded sentence for testing."])
+    }
+
+    func testResolveCaretRectPrefersInsertionPointAndFallsBackByDirection() {
+        let prev = CGRect(x: 100, y: 200, width: 12, height: 18)
+        let validRTL = CGRect(x: 100, y: 200, width: 0, height: 18)
+        let resolvedValid = AX.resolveCaretRect(insertionPoint: validRTL, previousChar: prev, isRTL: true)
+        XCTAssertEqual(resolvedValid.x, 100)
+
+        let offLine = CGRect(x: 100, y: 260, width: 0, height: 18)
+        XCTAssertEqual(AX.resolveCaretRect(insertionPoint: offLine, previousChar: prev, isRTL: false).x, 112)
+        XCTAssertEqual(AX.resolveCaretRect(insertionPoint: nil, previousChar: prev, isRTL: false).x, 112)
+        XCTAssertEqual(AX.resolveCaretRect(insertionPoint: nil, previousChar: prev, isRTL: true).x, 100)
     }
 }

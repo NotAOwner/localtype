@@ -1,6 +1,54 @@
 import Darwin
 import Foundation
 
+/// Fixed-capacity LRU cache of system-prompt sessions keyed by `maxTokens`.
+/// Changing `system` clears all entries; a failed creation leaves existing entries intact.
+struct SystemSessionCache<Session> {
+    let capacity: Int
+    private(set) var systemPrompt: String?
+    private var entries: [Int: Session] = [:]
+    private(set) var order: [Int] = []
+
+    init(capacity: Int = 3) { self.capacity = max(1, capacity) }
+
+    var count: Int { entries.count }
+
+    mutating func get(system: String, maxTokens: Int,
+                      create: () throws -> Session,
+                      delete: (Session) -> Void,
+                      onEvict: ((Int) -> Void)? = nil,
+                      onPromptChange: (() -> Void)? = nil) throws -> Session {
+        if systemPrompt != system {
+            clear(delete: delete)
+            onPromptChange?()
+            systemPrompt = system
+        }
+        if let cached = entries[maxTokens] {
+            order.removeAll { $0 == maxTokens }
+            order.append(maxTokens)
+            return cached
+        }
+        let created = try create()
+        if order.count >= capacity {
+            let evicted = order.removeFirst()
+            if let old = entries.removeValue(forKey: evicted) { delete(old) }
+            onEvict?(evicted)
+        }
+        entries[maxTokens] = created
+        order.append(maxTokens)
+        return created
+    }
+
+    mutating func clear(delete: (Session) -> Void) {
+        for key in order {
+            if let session = entries.removeValue(forKey: key) { delete(session) }
+        }
+        entries.removeAll()
+        order.removeAll()
+        systemPrompt = nil
+    }
+}
+
 /// Owns the LiteRT-LM engine on a serial queue. Only the text executor is enabled.
 final class CoreAIEngine {
     static let shared = CoreAIEngine()
@@ -11,7 +59,7 @@ final class CoreAIEngine {
     private var runtime: Runtime?
     private var engine: OpaquePointer?
     private var loadedURL: URL?
-    private var cachedSession: Runtime.CachedSystemSession?
+    private var sessionCache = SystemSessionCache<Runtime.CachedSystemSession>(capacity: 3)
     private var cachedContextSession: Runtime.CachedContextSession?
     private var lastStableContext: String?
     private var idleWork: DispatchWorkItem?
@@ -59,8 +107,7 @@ final class CoreAIEngine {
         lastStableContext = nil
         if let cachedContextSession { runtime?.deleteSession(cachedContextSession.session) }
         cachedContextSession = nil
-        if let cachedSession { runtime?.deleteSession(cachedSession.session) }
-        cachedSession = nil
+        sessionCache.clear { self.runtime?.deleteSession($0.session) }
         if let engine { runtime?.deleteEngine(engine) }
         engine = nil
         loadedURL = nil
@@ -117,20 +164,24 @@ final class CoreAIEngine {
     }
 
     private func systemSession(runtime: Runtime, engine: OpaquePointer, system: String, maxTokens: Int) throws -> Runtime.CachedSystemSession {
-        if let cached = cachedSession, cached.system == system, cached.maxTokens == maxTokens {
-            return cached
-        }
-        if let oldCtx = cachedContextSession {
-            runtime.deleteSession(oldCtx.session)
-            cachedContextSession = nil
-        }
-        if let old = cachedSession {
-            runtime.deleteSession(old.session)
-            cachedSession = nil
-        }
-        let created = try runtime.createSystemSession(engine, system: system, maxTokens: maxTokens)
-        cachedSession = created
-        return created
+        try sessionCache.get(
+            system: system,
+            maxTokens: maxTokens,
+            create: { try runtime.createSystemSession(engine, system: system, maxTokens: maxTokens) },
+            delete: { runtime.deleteSession($0.session) },
+            onEvict: { evicted in
+                if let oldCtx = self.cachedContextSession, oldCtx.maxTokens == evicted {
+                    runtime.deleteSession(oldCtx.session)
+                    self.cachedContextSession = nil
+                }
+            },
+            onPromptChange: {
+                if let oldCtx = self.cachedContextSession {
+                    runtime.deleteSession(oldCtx.session)
+                    self.cachedContextSession = nil
+                }
+            }
+        )
     }
 
     private func contextSession(runtime: Runtime, base: Runtime.CachedSystemSession,

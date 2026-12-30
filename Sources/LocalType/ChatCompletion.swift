@@ -30,10 +30,15 @@ enum ChatCompletion {
         "best regards", "kind regards", "warm regards", "regards", "all the best", "sincerely", "yours sincerely",
         "yours faithfully", "cheers", "best,", "thanks,", "thank you,", "saludos", "un saludo", "un abrazo",
         "atentamente", "cordialmente", "gracias,", "muchas gracias,",
+        "cordialement", "bien cordialement", "bien à vous", "amicalement", "merci d'avance", "merci d’avance", "merci,",
+        "mit freundlichen grüßen", "mit freundlichen grüssen", "freundliche grüße", "freundliche grüsse",
+        "viele grüße", "viele grüsse", "beste grüße", "beste grüsse", "liebe grüße", "liebe grüsse",
+        "cordiali saluti", "distinti saluti", "cari saluti", "a presto,", "grazie,",
+        "atenciosamente", "com os melhores cumprimentos", "cumprimentos", "abraços", "um abraço", "obrigado,", "obrigada,",
     ]
 
     private static let writerName = try? NSRegularExpression(pattern:
-        #"(?i:(?:^|[.!?;\r\n])\h*(?:my name is|me llamo|mi nombre es|sign (?:my emails )?as|firma como|(?:name|nombre):))\h+["“«]?(\p{Lu}[\p{L}\p{M}’'-]*(?:\h+(?:(?:de|la|del|da|van|von)\h+){0,2}\p{Lu}[\p{L}\p{M}’'-]*){0,4})"#)
+        #"(?i:(?:^|[.!?;\r\n])\h*(?:my name is|me llamo|mi nombre es|je m['’]appelle|mon nom est|ich hei(?:ß|ss)e|mein name ist|mi chiamo|il mio nome è|meu nome é|chamo-me|sign (?:my emails )?as|firma como|(?:name|nombre|nom|nome):))\h+["“«]?(\p{Lu}[\p{L}\p{M}’'-]*(?:\h+(?:(?:de|la|del|da|dos|das|di|du|van|von)\h+){0,2}\p{Lu}[\p{L}\p{M}’'-]*){0,4})"#)
 
     private static let writerEmail = try? NSRegularExpression(pattern:
         #"(?i:(?:^|[.!?;\r\n])\h*(?:(?:my\h+)?e-?mail(?:\h+address)?\h*(?:is|:)|(?:mi\h+)?(?:dirección\h+de\h+)?correo(?:\h+electrónico)?\h*(?:es|:)))\h+["“«]?([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"#)
@@ -109,7 +114,7 @@ enum ChatCompletion {
         let space = prefix.last?.isWhitespace == true ? "" : " "
         let nextVisible = suffix.prefix { !$0.isNewline }.first(where: { !$0.isWhitespace })
 
-        if lower.range(of: #"(?:^|[\s,.;:!?¡¿"“«'‘(\-])(?:my name is|me llamo|mi nombre es)\s*$"#,
+        if lower.range(of: #"(?:^|[\s,.;:!?¡¿"“«'‘(\-])(?:my name is|me llamo|mi nombre es|je m['’]appelle|mon nom est|ich hei(?:ß|ss)e|mein name ist|mi chiamo|il mio nome è|meu nome é|chamo-me)\s*$"#,
                        options: .regularExpression) != nil {
             guard nextVisible?.isUppercase != true, let name = profileName(in: profile) else { return "" }
             return stripSuffixOverlap(space + name, suffix: suffix)
@@ -124,11 +129,20 @@ enum ChatCompletion {
         }
 
         let privatePrompt = #"\b(?:"# + [
-            #"(?:phone|mobile|cell|telephone|flight|order|tracking|confirmation|booking|reservation|reference|account|invoice|receipt|passport|serial|case|ticket|verification|security|access|pin)\h+(?:number|no\.?|code|id)\h+(?:is|was)"#,
+            #"(?:phone|mobile|cell|telephone|flight|order|tracking|confirmation|booking|reservation|reference|account|invoice|receipt|passport|serial|case|ticket|verification|security|access|pin|otp|2fa|two-factor|mfa)\h+(?:number|no\.?|code|id|token)\h+(?:is|was)"#,
+            #"(?:my|our|your|the)\h+(?:otp|2fa|two-factor|mfa)\h+(?:is|was)"#,
+            #"(?:(?:prescribed|recommended|daily|starting|current)\h+dos(?:e|age)|dos(?:e|age))\h+(?:is|was)"#,
             #"(?:(?:my|our|your|the)\h+(?:(?:home|work|mailing|shipping|billing|street)\h+)?address|(?:zip|postal)\h+code|password|passcode|passphrase)\h+(?:is|was)"#,
-            #"(?:número\h+de\h+(?:teléfono|móvil|celular|vuelo|pedido|seguimiento|reserva|referencia|cuenta|factura|pasaporte)|código\h+de\h+(?:confirmación|verificación|seguimiento|reserva|acceso)|código\h+postal|contraseña|(?:mi|nuestro|su|tu)\h+(?:teléfono|móvil)|(?:mi|nuestra|la)\h+dirección(?:\h+(?:postal|de\h+envío))?)\h+(?:es|fue)"#,
+            #"(?:número\h+de\h+(?:teléfono|móvil|celular|vuelo|pedido|seguimiento|reserva|referencia|cuenta|factura|pasaporte)|código\h+de\h+(?:confirmación|verificación|seguimiento|reserva|acceso|doble\h+factor|autenticación)|código\h+(?:postal|otp|2fa)|dosis(?:\h+(?:prescrita|recomendada|diaria))?|contraseña|(?:mi|nuestro|su|tu)\h+(?:teléfono|móvil)|(?:mi|nuestra|la)\h+dirección(?:\h+(?:postal|de\h+envío))?)\h+(?:es|fue)"#,
         ].joined(separator: "|") + #")\s*$"#
         if lower.range(of: privatePrompt, options: .regularExpression) != nil { return "" }
+
+        let deadlinePrompt = #"\b(?:appeal|motion|claim|filing|lawsuit|tax\h+return)\h+(?:must\h+be\h+filed|is\h+due)\h+by\s*$"#
+        if lower.range(of: deadlinePrompt, options: .regularExpression) != nil {
+            let source = context + "\n" + prefix
+            let datePattern = #"(?i)\b(?:\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\h+\d{1,2}|\d{1,2}\h+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b"#
+            if source.range(of: datePattern, options: .regularExpression) == nil { return "" }
+        }
 
         let scheduleTime = #"\b(?:(?:starts?|begins?|ends?|leaves?|departs?|arrives?|opens?|closes?)\h+at|(?:sale|saldrá|empieza|comienza|termina|acaba|llega|abre|cierra|quedamos|nos\h+vemos)\h+a\h+las)\s*$"#
         if lower.range(of: scheduleTime, options: .regularExpression) != nil {
@@ -166,7 +180,7 @@ enum ChatCompletion {
         var ending: Character?
         for c in text.reversed() {
             if c.isWhitespace || "\"'”’»)]}".contains(c) { continue }
-            if c == "?" { return c }
+            if c == "?" || c == "؟" { return "?" }
             guard ".!…".contains(c) || isEmoji(c) else { break }
             ending = c
         }
@@ -177,7 +191,7 @@ enum ChatCompletion {
     static func endsSentence(_ text: String) -> Bool { sentenceEnding(text) != nil }
 
     private static func lastSentence(in text: String) -> Substring {
-        text.suffix(240).split(whereSeparator: { $0.isNewline || ".!?…".contains($0) })
+        text.suffix(240).split(whereSeparator: { $0.isNewline || ".!?؟…".contains($0) })
             .last(where: { $0.contains(where: \.isLetter) }) ?? ""
     }
 
@@ -203,6 +217,8 @@ enum ChatCompletion {
             return "The draft is an outgoing thank-you. Continue as the sender, not the recipient.\n"
         case .spanish:
             return "The draft thanks someone. Add a sentence about why the sender appreciates their help.\n"
+        case .french, .german, .italian, .portuguese:
+            return "The draft is an outgoing thank-you. Continue as the sender, not the recipient.\n"
         default: return ""
         }
     }
@@ -228,13 +244,18 @@ enum ChatCompletion {
         let sentence = lastSentence(in: text)
         if sentence.range(of: #"(?i)^\s*(thanks|thank you|i (really )?appreciate (it|your help))\b"#, options: .regularExpression) != nil { return .english }
         if sentence.range(of: #"(?i)^\s*¡?(muchas )?gracias\b"#, options: .regularExpression) != nil { return .spanish }
+        if sentence.range(of: #"(?i)^\s*(merci( beaucoup)?|je vous remercie)\b"#, options: .regularExpression) != nil { return .french }
+        if sentence.range(of: #"(?i)^\s*(danke( sehr| schön)?|vielen dank)\b"#, options: .regularExpression) != nil { return .german }
+        if sentence.range(of: #"(?i)^\s*(grazie( mille)?)\b"#, options: .regularExpression) != nil { return .italian }
+        if sentence.range(of: #"(?i)^\s*(muito )?obrigad[oa]\b"#, options: .regularExpression) != nil { return .portuguese }
         return nil
     }
 
     /// A chat model's reply turned into the suggestion: re-joined to the text, then the checks for made-up figures,
     /// a switch of language and replies that talk to the person.
-    static func finish(_ reply: String, cut: Bool, context: String, prefix: String, suffix: String = "") -> String {
-        var s = dropDoubledClitic(dropDoubledWord(join(reply, after: prefix, cut: cut), prefix: prefix), prefix: prefix)
+    static func finish(_ reply: String, cut: Bool, context: String, prefix: String, suffix: String = "",
+                       extraWords: [String] = []) -> String {
+        var s = dropDoubledClitic(dropDoubledWord(join(reply, after: prefix, cut: cut, extraWords: extraWords), prefix: prefix), prefix: prefix)
         s = removeRepeatedSubject(s, after: prefix)
         s = firstSentence(cutRunOn(cutAtBracket(s, prefix: prefix), prefix: prefix))
         s = dropRepeats(s, prefix: prefix)
@@ -384,7 +405,7 @@ enum ChatCompletion {
         }
         func norm(_ w: Substring) -> String { w.lowercased().filter { $0.isLetter || $0.isNumber } }
         let pw = prefix.split(whereSeparator: \.isWhitespace).map(norm).filter { !$0.isEmpty }
-        let rw = reply.split(whereSeparator: \.isWhitespace)
+        let rw = reply.split(whereSeparator: \.isWhitespace).filter { !norm($0).isEmpty }
         let midWord = prefix.last?.isLetter == true || prefix.last == "'" || prefix.last == "’"
         let normalized = rw.map(norm)
         for k in stride(from: min(pw.count, rw.count), through: 1, by: -1) {
@@ -393,6 +414,11 @@ enum ChatCompletion {
             if k == 1, pw.count > 1, endsSentence(prefix) { break }
             let tail = pw.suffix(k)
             guard normalized.starts(with: tail.dropLast()), let last = tail.last else { continue }
+            // German relative clauses validly repeat der/die/das right after a comma ("Die Frau, die die Arbeit macht").
+            if k == 1, ["der", "die", "das"].contains(last),
+               prefix.trimmingCharacters(in: .whitespaces).dropLast(last.count).trimmingCharacters(in: .whitespaces).hasSuffix(",") {
+                break
+            }
             let word = rw[k - 1], key = normalized[k - 1]
             if key == last {
                 // "how are you doing?" extends a question the writer already closed with "how are you?".
@@ -435,12 +461,43 @@ enum ChatCompletion {
         return nil
     }
 
+    private static func isRightToLeftScalar(_ s: Unicode.Scalar) -> Bool {
+        let v = s.value
+        return (v >= 0x0590 && v <= 0x08FF) || (v >= 0xFB1D && v <= 0xFDFF) || (v >= 0xFE70 && v <= 0xFEFC)
+    }
+
+    /// True when `text` contains right-to-left script characters (Hebrew, Arabic, Syriac, Thaana, N'Ko, etc.).
+    static func isRightToLeft(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: isRightToLeftScalar)
+    }
+
+    /// True when the last strong directional letter before the caret is right-to-left.
+    static func isRightToLeftNearCaret(_ text: String) -> Bool {
+        for ch in text.reversed() where ch.isLetter {
+            return ch.unicodeScalars.contains(where: isRightToLeftScalar)
+        }
+        return false
+    }
+
+    /// True when the first strong directional letter of a suggestion is right-to-left.
+    static func startsRightToLeft(_ text: String) -> Bool {
+        for ch in text where ch.isLetter {
+            return ch.unicodeScalars.contains(where: isRightToLeftScalar)
+        }
+        return false
+    }
+
     /// The model starts with the word the text ends in ("Could you add a" + " a quick comment"): for words that are
     /// never doubled (articles, prepositions, conjunctions) the repeat goes.
+    /// Excludes German der/die/das because relative clauses ("die Frau, die die Arbeit macht") validly repeat them.
     static func dropDoubledWord(_ s: String, prefix: String) -> String {
         let never: Set<String> = ["a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "and", "or", "but", "my", "your",
                                   "el", "la", "los", "las", "un", "una", "de", "del", "al", "en", "y", "o", "que", "por", "para",
-                                  "con", "mi", "tu", "su"]
+                                  "con", "mi", "tu", "su",
+                                  "le", "les", "du", "au", "aux", "des", "une", "dans", "sur", "avec", "et", "ou", "mais",
+                                  "ein", "eine", "mit", "für", "von", "zu", "und", "oder", "aber",
+                                  "il", "lo", "gli", "di", "da", "per", "e", "ma",
+                                  "um", "uma", "com", "em", "dos", "ao", "mas"]
         let lead = String(s.prefix { $0 == " " })
         guard !lead.isEmpty || prefix.last?.isWhitespace == true,
               let last = prefix.split(whereSeparator: \.isWhitespace).last?.lowercased(), never.contains(last) else { return s }
@@ -575,15 +632,20 @@ enum ChatCompletion {
         return matches.first.map { $0.count > tail.count } == true ? tail : nil
     }
 
+    private static func isExtraWord(_ word: String, _ extraWords: [String]) -> Bool {
+        !extraWords.isEmpty && extraWords.contains { $0.caseInsensitiveCompare(word) == .orderedSame }
+    }
+
     /// The model finished a half-typed word into something that's neither a usual completion nor a common word
     /// ("esta tar" + "je para…" → "tarje", a rare verb form): a garbled try at the word the context calls for. Use the
     /// dictionary's most common completion and keep the rest of the reply ("de para…"). When the reply instead starts
     /// a new common word ("apprec" + "your help"), completeIgnoredWord keeps it.
-    private static func replaceUnlikelyWord(_ prefix: String, _ reply: String) -> String? {
+    private static func replaceUnlikelyWord(_ prefix: String, _ reply: String, extraWords: [String] = []) -> String? {
         guard let tail = fragment(prefix) else { return nil }
         let head = String(reply.prefix { $0.isLetter })
         guard !head.isEmpty, head.first?.isLowercase == true else { return nil }
         let joined = tail + head
+        if isExtraWord(joined, extraWords) { return nil }
         let candidates = Spelling.completions(of: tail, in: prefix)
         if candidates.contains(where: { $0.caseInsensitiveCompare(joined) == .orderedSame }) || Spelling.isCommonWord(joined, in: prefix) {
             return nil
@@ -603,6 +665,10 @@ enum ChatCompletion {
         #"how can i (help|assist) you|is there anything (else )?i can (help|assist) you with"#,
         #"sí|claro( que sí)?|estoy (muy )?bien|me parece (muy )?bien|¿qué (necesitas|sucede)"#,
         #"¿hay algo (más )?en lo que pueda ayudarte|¿(en qué|cómo) (te puedo ayudar|puedo ayudarte)"#,
+        #"oui|non|bien sûr|d'accord|je vais (très )?bien|comment puis-je (vous |t')aider"#,
+        #"ja|nein|natürlich|gerne|mir geht es (sehr )?gut|wie kann ich (dir|ihnen) helfen"#,
+        #"sì|certo|volentieri|sto (molto )?bene|come posso aiutart[ei]"#,
+        #"sim|não|com certeza|tudo bem|como posso (te )?ajudar"#,
     ].joined(separator: "|") + #")\b"#
 
     private static let assistantPhrases = #"\b("# + [
@@ -611,6 +677,10 @@ enum ChatCompletion {
         #"what to (write|say) next|without (more|additional) context|so i can (better )?assist you"#,
         #"i understand (your frustration|(this|that|it) (is|can be|must be) frustrating)"#,
         #"estoy aqu[ií] para ayudar|qu[eé] quieres decir con|a qu[eé] te refieres|como (una )?ia|como modelo de lenguaje"#,
+        #"en tant qu'ia|comme modèle de langage|je suis là pour (vous |t')aider|que voulez-vous dire"#,
+        #"als ki|als sprachmodell|ich bin hier um zu helfen|was meinst du mit"#,
+        #"come (una )?ia|come modello linguistico|sono qui per aiutare|cosa intendi con"#,
+        #"como (uma )?ia|como modelo de linguagem|estou aqui para ajudar|o que você quer dizer"#,
     ].joined(separator: "|") + #")\b"#
 
     private static let replyOpening = #"^("# + [
@@ -649,7 +719,7 @@ enum ChatCompletion {
         if start.range(of: assistantPhrases, options: .regularExpression) != nil ||
             start.range(of: replyOpening, options: .regularExpression) != nil { return "" }
         if thankYouLanguage(prefix) != nil {
-            let welcome = #"^¡?(no problem|anytime|my pleasure|it was (a |my )?pleasure|i('m| am) (happy|glad) to (help|assist)|de nada|con gusto|fue un placer|un placer|me alegra (mucho )?(poder|haber))\b"#
+            let welcome = #"^¡?(no problem|anytime|my pleasure|it was (a |my )?pleasure|i('m| am) (happy|glad) to (help|assist)|de nada|con gusto|fue un placer|un placer|me alegra (mucho )?(poder|haber)|de rien|avec plaisir|je vous en prie|pas de problème|gern geschehen|gerne|kein problem|bitte sehr|prego|di niente|figurati|por nada|disponha)\b"#
             if start.range(of: welcome, options: .regularExpression) != nil { return "" }
         }
         if endsSentence(prefix),
@@ -731,7 +801,7 @@ enum ChatCompletion {
     static func dropLanguageSwitch(_ suggestion: String, prefix: String) -> String {
         func language(_ s: String) -> (NLLanguage, Double)? {
             let r = NLLanguageRecognizer()
-            r.languageConstraints = [.english, .spanish, .french, .german, .italian, .portuguese]
+            r.languageConstraints = [.english, .spanish, .french, .german, .italian, .portuguese, .arabic, .hebrew]
             r.processString(s)
             return r.languageHypotheses(withMaximum: 1).first.map { ($0.key, $0.value) }
         }
@@ -752,7 +822,7 @@ enum ChatCompletion {
 
     /// Chat models reply as a separate message, so they drop the joining space, sometimes echo the end of
     /// the text, or wrap the reply in quotes. Turn the reply into what should be typed after `prefix`.
-    static func join(_ reply: String, after prefix: String, cut: Bool = false) -> String {
+    static func join(_ reply: String, after prefix: String, cut: Bool = false, extraWords: [String] = []) -> String {
         var t = reply.replacingOccurrences(of: "‸", with: "")
         t = t.trimmingCharacters(in: .whitespacesAndNewlines)
         for q in ["\"", "“", "”", "`"] where t.hasPrefix(q) && !prefix.hasSuffix(q) { t.removeFirst() }
@@ -796,7 +866,15 @@ enum ChatCompletion {
         if t.isEmpty { return "" }
         guard let first = t.first, let last = prefix.last else { return t }
         if last.isNewline { return continueList(t, after: prefix) }
-        if last.isWhitespace { return t }
+        if last.isWhitespace {
+            let line = prefix.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last ?? ""
+            let marker = line.trimmingCharacters(in: .whitespaces)
+            if ["-", "*", "•", "–"].contains(marker),
+               let r = t.range(of: #"^[-*•–]\s+"#, options: .regularExpression) {
+                t.removeSubrange(r)
+            }
+            return t
+        }
         if last == "'" || last == "’", prefix.dropLast().last?.isLetter == true {
             return first == "'" || first == "’" ? String(t.dropFirst()) : t
         }
@@ -807,19 +885,19 @@ enum ChatCompletion {
             // A space in the model's copy of the sentence is stronger evidence than a possible compound.
             if separated, fragment(prefix) == nil { return " " + t }
             // Mid-word: the reply finishes the word ("I'll send the docum" + "ents").
-            t = repairOverlap(prefix, t)
+            t = repairOverlap(prefix, t, extraWords: extraWords)
             // The reply repeated the whole last word ("I think that" + "that would work"): a new word follows.
             if t.first?.isWhitespace != false {
                 let rest = t.trimmingCharacters(in: .whitespaces)
                 return rest.isEmpty ? "" : " " + rest
             }
-            if let fixed = replaceUnlikelyWord(prefix, t) { return fixed }
-            if let fixed = completeIgnoredWord(prefix, t) { return fixed }
-            if finishesWord(prefix, t) { return t }
+            if let fixed = replaceUnlikelyWord(prefix, t, extraWords: extraWords) { return fixed }
+            if let fixed = completeIgnoredWord(prefix, t, extraWords: extraWords) { return fixed }
+            if finishesWord(prefix, t, extraWords: extraWords) { return t }
             // A new word right after a complete one. A lowercase non-word there is a garbled attempt at finishing
             // the word ("esta tar" + "che", "Could you plea" + "sease"): show nothing rather than " che".
             let head = String(t.prefix { $0.isLetter })
-            if head.count >= 2, head.first?.isLowercase == true, !Spelling.isWord(head) { return "" }
+            if head.count >= 2, head.first?.isLowercase == true, !Spelling.isWord(head, in: prefix), !isExtraWord(head, extraWords) { return "" }
             return " " + t
         }
         if "([{\"“‘/-".contains(last) { return t }
@@ -858,14 +936,16 @@ enum ChatCompletion {
 
     /// Small models sometimes repeat the end of a partial word ("timel" → "eline" for "timeline").
     /// If dropping the repeated letters turns the join into a real word (and the plain join isn't one), drop them.
-    private static func repairOverlap(_ prefix: String, _ reply: String) -> String {
+    private static func repairOverlap(_ prefix: String, _ reply: String, extraWords: [String] = []) -> String {
         let tail = String(prefix.reversed().prefix { $0.isLetter }.reversed())
         let head = String(reply.prefix { $0.isLetter })
-        guard tail.count >= 2, !head.isEmpty, !Spelling.isWord(tail + head, in: prefix) else { return reply }
+        guard tail.count >= 2, !head.isEmpty, !Spelling.isWord(tail + head, in: prefix),
+              !isExtraWord(tail + head, extraWords) else { return reply }
         // "this" + "is" and "with" + "the" are two words. Removing their shared letters corrupts both.
         if fragment(prefix) == nil, Spelling.isWord(head, in: prefix) { return reply }
         for k in stride(from: min(tail.count, head.count), through: 1, by: -1)
-        where tail.suffix(k).lowercased() == head.prefix(k).lowercased() && Spelling.isWord(tail + head.dropFirst(k), in: prefix) {
+        where tail.suffix(k).lowercased() == head.prefix(k).lowercased()
+            && (Spelling.isWord(tail + head.dropFirst(k), in: prefix) || isExtraWord(tail + head.dropFirst(k), extraWords)) {
             return String(reply.dropFirst(k))
         }
         return reply
@@ -874,11 +954,15 @@ enum ChatCompletion {
     /// The model sometimes skips a half-typed word and starts a new one ("I really apprec" → "your help"), and
     /// gluing them gives "apprecyour help". Finish the word from the dictionary instead ("iate your help"); if the
     /// reply is garbled too, or no dictionary word fits, return "" so nothing is shown.
-    private static func completeIgnoredWord(_ prefix: String, _ reply: String) -> String? {
+    private static func completeIgnoredWord(_ prefix: String, _ reply: String, extraWords: [String] = []) -> String? {
         let tail = String(prefix.reversed().prefix { $0.isLetter }.reversed())
         let head = String(reply.prefix { $0.isLetter })
-        guard fragment(prefix) == tail, !head.isEmpty, !Spelling.isWord(tail + head, in: prefix) else { return nil }
-        guard Spelling.isWord(head, in: prefix) else { return "" }   // neither finishes the word nor makes sense on its own
+        guard fragment(prefix) == tail, !head.isEmpty, !Spelling.isWord(tail + head, in: prefix),
+              !isExtraWord(tail + head, extraWords) else { return nil }
+        guard Spelling.isWord(head, in: prefix) || isExtraWord(head, extraWords) else { return "" }   // neither finishes the word nor makes sense on its own
+        if let extra = extraWords.first(where: { $0.count > tail.count && $0.lowercased().hasPrefix(tail.lowercased()) }) {
+            return String(extra.dropFirst(tail.count)) + " " + reply
+        }
         guard let word = Spelling.completion(of: tail, in: prefix) else { return "" }
         return String(word.dropFirst(tail.count)) + " " + reply
     }
@@ -888,13 +972,14 @@ enum ChatCompletion {
     /// when the two together make a word ("con" + "firmar", "the" + "re"). A reply starting with a short word of its
     /// own is the exception: joining then needs the joined word to be one of the most common completions in the
     /// text's language, so "tar" + "de" is "tarde" (its first completion) but "in" + "to the store" stays two words.
-    private static func finishesWord(_ prefix: String, _ reply: String) -> Bool {
+    private static func finishesWord(_ prefix: String, _ reply: String, extraWords: [String] = []) -> Bool {
         let tail = String(prefix.reversed().prefix { $0.isLetter }.reversed())
         let head = String(reply.prefix { $0.isLetter })
         guard !tail.isEmpty, !head.isEmpty else { return false }
+        let joined = tail + head
+        if isExtraWord(joined, extraWords) { return true }
         if head.first?.isUppercase == true, tail.last?.isLowercase == true { return false }   // "update" + "Talk soon"
         if fragment(prefix) != nil { return true }   // half-typed (names and common words aren't)
-        let joined = tail + head
         guard Spelling.isWord(joined, in: prefix) else { return false }
         let shortWord = Spelling.shortWords(for: prefix).contains(head.lowercased())
         guard shortWord || Spelling.isCommonWord(head, in: prefix) else { return true }
@@ -955,9 +1040,17 @@ enum Spelling {
                                "is", "be", "do", "go", "no", "up", "us", "we", "me", "my", "you", "he", "she", "they", "not", "all", "with"]
         let es: Set<String> = ["y", "e", "o", "u", "a", "de", "la", "el", "en", "un", "una", "que", "se", "lo", "le", "mi", "tu", "su",
                                "es", "al", "del", "con", "por", "no", "me", "te", "ya", "si"]
+        let fr: Set<String> = ["à", "au", "de", "du", "un", "une", "le", "la", "les", "et", "ou", "en", "ce", "je", "tu", "il", "on", "ne", "se", "me", "te", "ma", "ta", "sa", "si", "y"]
+        let de: Set<String> = ["an", "am", "im", "in", "zu", "um", "ab", "es", "er", "so", "da", "ja", "ob", "wo", "du", "wir", "die", "der", "das", "ein", "und", "mit", "von", "für"]
+        let it: Set<String> = ["a", "e", "o", "i", "di", "da", "in", "il", "lo", "la", "un", "su", "si", "no", "ci", "vi", "mi", "ti", "se", "ne", "per", "con", "che"]
+        let pt: Set<String> = ["a", "o", "e", "é", "de", "da", "do", "em", "na", "no", "um", "ao", "os", "as", "se", "me", "te", "ou", "com", "por", "que", "não"]
         switch language(of: text).map({ String($0.prefix(2)) }) {
         case "es"?: return es
         case "en"?: return en
+        case "fr"?: return fr
+        case "de"?: return de
+        case "it"?: return it
+        case "pt"?: return pt
         default: return en.union(es)
         }
     }
@@ -968,7 +1061,17 @@ enum Spelling {
         return languageMemo.value(text) { detectLanguage(text) }
     }
 
+    private static let availableLanguages = NSSpellChecker.shared.availableLanguages
+
     private static func detectLanguage(_ text: String) -> String? {
+        let preferred = Set(languages.map { String($0.prefix { $0 != "_" }) })
+        let broad = NLLanguageRecognizer()
+        broad.languageConstraints = [.english, .spanish, .french, .german, .italian, .portuguese, .arabic, .hebrew]
+        broad.processString(text)
+        if let (lang, p) = broad.languageHypotheses(withMaximum: 1).first, p > 0.8, !preferred.contains(lang.rawValue),
+           let match = availableLanguages.first(where: { $0 == lang.rawValue || $0.hasPrefix(lang.rawValue + "_") }) {
+            return match
+        }
         let r = NLLanguageRecognizer()
         // Only the user's own languages: far more confident on short texts ("Nos vemos esta" is 51 % Spanish
         // unconstrained, 99.9 % among English and Spanish).

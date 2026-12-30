@@ -430,4 +430,157 @@ final class StorageTests: IsolatedSettingsTestCase {
         let slackMatches = history.relevant(to: "Let me know", app: "com.tinyspeck.slackmacgap", limit: 2)
         XCTAssertEqual(slackMatches.first, "Let me know if you want to pair on LocalType today.")
     }
+
+    func testDeletionTombstonesPersistBeyondNinetyDays() {
+        let history = History(directory: directory.appendingPathComponent(UUID().uuidString)) { self.key }
+        let text = "Deleted sentence from a year ago."
+        let deletedAt = Date().addingTimeInterval(-400 * 24 * 3600)
+        let olderEntry = History.Entry(text: text, date: deletedAt.addingTimeInterval(-3600), app: "com.apple.TextEdit")
+        let tombstone = [History.fingerprint(text): deletedAt]
+        XCTAssertEqual(history.merge([.init(entries: [], deleted: tombstone)]), 0)
+        XCTAssertNotNil(history.deleted[History.fingerprint(text)])
+        // An offline Mac reconnecting over a year later must not resurrect the deleted entry.
+        XCTAssertEqual(history.merge([.init(entries: [olderEntry], deleted: [:])]), 0)
+        XCTAssertTrue(history.entries.isEmpty)
+        XCTAssertNotNil(history.deleted[History.fingerprint(text)])
+    }
+
+    func testHistorySeparatesPersonalizationByWebsiteDomainAndRecordingRules() {
+        let savedRecord = Settings.recordWriting
+        let savedAppRec = Settings.appRecordRules
+        let savedSiteRec = Settings.domainRecordRules
+        defer {
+            Settings.recordWriting = savedRecord
+            Settings.appRecordRules = savedAppRec
+            Settings.domainRecordRules = savedSiteRec
+        }
+
+        let history = History(directory: directory.appendingPathComponent(UUID().uuidString)) { self.key }
+        history.add("Please review the quarterly budget summary before Friday.", app: "com.google.Chrome", domain: "mail.google.com")
+        history.add("Please review the quarterly budget summary in this pull request.", app: "com.google.Chrome", domain: "github.com")
+        let gmail = history.relevant(to: "Please review the quarterly budget summary", app: "com.google.Chrome",
+                                     domain: "WWW.Mail.Google.com.", limit: 2)
+        XCTAssertEqual(gmail.first, "Please review the quarterly budget summary before Friday.")
+
+        Settings.recordWriting = true
+        Settings.appRecordRules = ["com.google.Chrome": true, "com.apple.Notes": false]
+        Settings.domainRecordRules = ["bank.example.com": false]
+        XCTAssertFalse(Settings.recordingAllowed(bundleID: "com.apple.Notes"))
+        XCTAssertFalse(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: "secure.bank.example.com"))
+        XCTAssertTrue(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: "mail.google.com"))
+        XCTAssertFalse(Settings.recordingAllowed(bundleID: "com.apple.Passwords"))
+    }
+
+    func testSystemSessionCacheLRUOrderPromptChangeFailureAndClear() throws {
+        struct Boom: Error {}
+        var cache = SystemSessionCache<Int>(capacity: 3)
+        var nextID = 1
+        var deleted: [Int] = []
+        var evictedKeys: [Int] = []
+        var promptChanges = 0
+
+        func fetch(_ system: String, _ tokens: Int, fail: Bool = false) throws -> Int {
+            try cache.get(
+                system: system,
+                maxTokens: tokens,
+                create: {
+                    if fail { throw Boom() }
+                    defer { nextID += 1 }
+                    return nextID
+                },
+                delete: { deleted.append($0) },
+                onEvict: { evictedKeys.append($0) },
+                onPromptChange: { promptChanges += 1 }
+            )
+        }
+
+        let s6 = try fetch("sysA", 6)
+        let s12 = try fetch("sysA", 12)
+        let s32 = try fetch("sysA", 32)
+        XCTAssertEqual(cache.count, 3)
+        XCTAssertEqual(try fetch("sysA", 6), s6) // cache hit moves 6 to MRU; 12 is now LRU
+
+        // Failed creation leaves existing entries intact.
+        XCTAssertThrowsError(try fetch("sysA", 64, fail: true))
+        XCTAssertEqual(cache.count, 3)
+        XCTAssertTrue(deleted.isEmpty)
+
+        // Adding a 4th length evicts 12 (the LRU), not 6.
+        let s64 = try fetch("sysA", 64)
+        XCTAssertEqual(evictedKeys, [12])
+        XCTAssertEqual(deleted, [s12])
+        XCTAssertEqual(cache.order, [32, 6, 64])
+
+        // Changing system prompt clears all 3 remaining sessions.
+        let b12 = try fetch("sysB", 12)
+        XCTAssertEqual(promptChanges, 2)
+        XCTAssertEqual(deleted, [s12, s32, s6, s64])
+        XCTAssertEqual(cache.count, 1)
+
+        cache.clear { deleted.append($0) }
+        XCTAssertEqual(deleted, [s12, s32, s6, s64, b12])
+        XCTAssertEqual(cache.count, 0)
+    }
+
+    func testWebFieldWithUnknownDomainFailsClosedWhenWebsiteExclusionExists() {
+        let savedRecord = Settings.recordWriting
+        let savedAppRec = Settings.appRecordRules
+        let savedSiteRec = Settings.domainRecordRules
+        let savedSiteScreen = Settings.domainScreenRules
+        defer {
+            Settings.recordWriting = savedRecord
+            Settings.appRecordRules = savedAppRec
+            Settings.domainRecordRules = savedSiteRec
+            Settings.domainScreenRules = savedSiteScreen
+        }
+
+        Settings.recordWriting = true
+        Settings.appRecordRules = ["com.google.Chrome": true]
+        Settings.domainRecordRules = [:]
+        Settings.domainScreenRules = [:]
+        // Without website exclusions, browsers whose AXWebArea hides URL still work normally.
+        XCTAssertTrue(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: nil, isWebField: true))
+        XCTAssertTrue(Settings.screenRuleAllows(bundleID: "com.google.Chrome", domain: nil, isWebField: true))
+
+        // Once any website exclusion exists, a web field whose domain lookup failed fails closed.
+        Settings.domainRecordRules = ["bank.example.com": false]
+        Settings.domainScreenRules = ["bank.example.com": false]
+        XCTAssertFalse(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: nil, isWebField: true))
+        XCTAssertFalse(Settings.screenRuleAllows(bundleID: "com.google.Chrome", domain: nil, isWebField: true))
+        // Native apps and web fields with a known allowed domain remain unaffected.
+        XCTAssertTrue(Settings.recordingAllowed(bundleID: "com.apple.TextEdit", domain: nil, isWebField: false))
+        XCTAssertTrue(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: "docs.example.com", isWebField: true))
+
+        // Ancestry classification: only chains cleanly reaching AXWindow/AXApplication are confirmed native.
+        func classify(_ chain: [(role: String?, url: URL?, hasNext: Bool)], maxDepth: Int = 40) -> AX.WebContext {
+            var i = 0
+            return AX.classifyWebAncestry(maxDepth: maxDepth) {
+                guard i < chain.count else { return nil }
+                defer { i += 1 }
+                return chain[i]
+            }
+        }
+        let native = classify([(kAXTextAreaRole, nil, true), (kAXScrollAreaRole, nil, true), (kAXWindowRole, nil, false)])
+        XCTAssertEqual(native, .native)
+        XCTAssertTrue(Settings.recordingAllowed(bundleID: "com.apple.TextEdit", domain: native.domain, isWebField: native.isWebOrUnknown))
+
+        let webOK = classify([(kAXTextAreaRole, nil, true), ("AXWebArea", URL(string: "https://www.docs.example.com/edit"), false)])
+        XCTAssertEqual(webOK, .web(domain: "docs.example.com"))
+        XCTAssertTrue(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: webOK.domain, isWebField: webOK.isWebOrUnknown))
+
+        let webNoURL = classify([(kAXTextAreaRole, nil, true), ("AXWebArea", nil, false)])
+        XCTAssertEqual(webNoURL, .unknown)
+        XCTAssertFalse(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: webNoURL.domain, isWebField: webNoURL.isWebOrUnknown))
+
+        // Failed parent lookup before reaching window root fails closed as .unknown.
+        let brokenParent = classify([(kAXTextAreaRole, nil, true), ("AXGroup", nil, false)])
+        XCTAssertEqual(brokenParent, .unknown)
+        XCTAssertFalse(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: brokenParent.domain, isWebField: brokenParent.isWebOrUnknown))
+        XCTAssertFalse(Settings.screenRuleAllows(bundleID: "com.google.Chrome", domain: brokenParent.domain, isWebField: brokenParent.isWebOrUnknown))
+
+        // Depth-limit cutoff (>maxDepth nested containers) fails closed as .unknown.
+        let tooDeep = classify(Array(repeating: ("AXGroup", nil, true), count: 5), maxDepth: 4)
+        XCTAssertEqual(tooDeep, .unknown)
+        XCTAssertFalse(Settings.recordingAllowed(bundleID: "com.google.Chrome", domain: tooDeep.domain, isWebField: tooDeep.isWebOrUnknown))
+    }
 }

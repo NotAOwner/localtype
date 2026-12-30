@@ -1,15 +1,37 @@
 import AppKit
 
-/// Shows the locally recorded writing (Personalization → Show Typing History): search, delete selected, delete all.
+private final class HistoryTableView: NSTableView {
+    var onDelete: (() -> Void)?
+    var onCopy: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods.isEmpty, event.keyCode == 51 || event.keyCode == 117 {
+            onDelete?()
+            return
+        }
+        if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
+            onCopy?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    @objc func copy(_ sender: Any?) { onCopy?() }
+}
+
+/// Shows the locally recorded writing (Personalization → Show Typing History): search, copy, delete selected, delete all.
 final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     static let shared = HistoryWindow()
 
+    private let history: History
     private var window: NSWindow?
-    private let table = NSTableView()
+    private let table = HistoryTableView()
     private let tableCard = CardView()
     private let search = NSSearchField()
     private let countLabel = NSTextField(labelWithString: "")
     private let emptyState = EmptyStateView(symbol: "tray", title: "", message: "")
+    private let copySel = ltButton("Copy selected")
     private let delSel = ltButton("Delete selected", destructive: true)
     private let delAll = ltButton("Delete all…", destructive: true)
     private var rows: [History.Entry] = []
@@ -21,6 +43,11 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         f.timeStyle = .short
         return f
     }()
+
+    init(history: History = .shared) {
+        self.history = history
+        super.init()
+    }
 
     deinit {
         if let historyObserver { NotificationCenter.default.removeObserver(historyObserver) }
@@ -112,6 +139,8 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         table.gridStyleMask = []
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.setAccessibilityLabel("Recorded writing")
+        table.onDelete = { [weak self] in self?.deleteSelected() }
+        table.onCopy = { [weak self] in _ = self?.copySelected() }
         let sv = NSScrollView()
         sv.documentView = table
         sv.hasVerticalScroller = true
@@ -132,9 +161,10 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             emptyState.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
         ])
 
+        copySel.target = self; copySel.action = #selector(copySelectedAction)
         delSel.target = self; delSel.action = #selector(deleteSelected)
         delAll.target = self; delAll.action = #selector(deleteAll)
-        let bottom = NSStackView(views: [delAll, NSView(), delSel])
+        let bottom = NSStackView(views: [delAll, NSView(), copySel, delSel])
         bottom.orientation = .horizontal
         bottom.alignment = .centerY
         bottom.spacing = LT.Space.md
@@ -175,7 +205,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     }
 
     private func reloadRows() {
-        guard History.shared.ensureLoaded() else {
+        guard history.ensureLoaded() else {
             rows = []
             table.deselectAll(nil)
             table.reloadData()
@@ -192,10 +222,10 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             return
         }
         let q = search.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
-        rows = History.shared.entries.reversed().filter { q.isEmpty || $0.text.lowercased().contains(q) || appName($0.app).lowercased().contains(q) }
+        rows = history.entries.reversed().filter { q.isEmpty || $0.text.lowercased().contains(q) || appName($0.app).lowercased().contains(q) }
         table.deselectAll(nil)
         table.reloadData()
-        let total = History.shared.count
+        let total = history.count
         countLabel.stringValue = q.isEmpty
             ? "\(rows.count) \(rows.count == 1 ? "text" : "texts")"
             : "\(rows.count) of \(total) \(total == 1 ? "text" : "texts")"
@@ -231,8 +261,9 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
 
     private func updateActions() {
         let hasSelection = !table.selectedRowIndexes.isEmpty
+        copySel.isEnabled = hasSelection
         delSel.isEnabled = hasSelection
-        delAll.isEnabled = History.shared.count > 0
+        delAll.isEnabled = history.count > 0
     }
 
     func controlTextDidChange(_ obj: Notification) { reloadRows() }
@@ -276,10 +307,30 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
 
     func tableViewSelectionDidChange(_ notification: Notification) { updateActions() }
 
-    @objc private func deleteSelected() {
+    func selectRows(_ indexes: IndexSet) {
+        table.selectRowIndexes(indexes, byExtendingSelection: false)
+        updateActions()
+    }
+
+    func selectedTextForCopy() -> String? {
+        let selected = table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].text : nil }
+        return selected.isEmpty ? nil : selected.joined(separator: "\n")
+    }
+
+    @discardableResult
+    func copySelected(to pasteboard: NSPasteboard = .general) -> String? {
+        guard let text = selectedTextForCopy() else { return nil }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return text
+    }
+
+    @objc private func copySelectedAction(_ sender: Any?) { _ = copySelected() }
+
+    @objc func deleteSelected() {
         let sel = table.selectedRowIndexes.map { rows[$0] }
         guard !sel.isEmpty else { return }
-        if !History.shared.delete(sel) { Self.showDeleteFailure() }
+        if !history.delete(sel) { Self.showDeleteFailure() }
         reloadRows()
     }
 
@@ -289,7 +340,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         a.informativeText = "This removes the local history used for personalization. It can't be undone."
         a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
         if a.runModal() == .alertFirstButtonReturn {
-            if !History.shared.deleteAll() { Self.showDeleteFailure() }
+            if !history.deleteAll() { Self.showDeleteFailure() }
             reloadRows()
         }
     }

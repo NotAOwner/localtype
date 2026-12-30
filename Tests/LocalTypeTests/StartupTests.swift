@@ -259,4 +259,42 @@ final class StartupTests: IsolatedSettingsTestCase {
         XCTAssertFalse(ctrl.isTemporarilyPaused)
         XCTAssertTrue(Settings.enabled)
     }
+
+    @MainActor
+    func testMenuScreenContextToggleRespectsGlobalSettingAppsWebsitesAndSensitiveApps() throws {
+        _ = NSApplication.shared
+        Settings.useScreen = false
+        Settings.appRules = ["test.editor": true]
+        Settings.appScreenRules = [:]
+        Settings.domainScreenRules = [:]
+
+        let delegate = AppDelegate()
+        let menu = delegate.makeMenu()
+        menu.delegate = nil
+
+        // Hidden when global screen context is off.
+        delegate.updateMenu(words: 0, bundleID: "test.editor", name: "Editor", domain: nil)
+        XCTAssertTrue(menu.items.filter { $0.title.contains("Screen Context") }.allSatisfy(\.isHidden))
+
+        // App toggle when global screen context is on.
+        Settings.useScreen = true
+        delegate.updateMenu(words: 0, bundleID: "test.editor", name: "Editor", domain: nil)
+        let appScreen = try XCTUnwrap(menu.item(withTitle: "Disable Screen Context in Editor"))
+        XCTAssertFalse(appScreen.isHidden)
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(appScreen.action), to: appScreen.target, from: appScreen))
+        XCTAssertEqual(Settings.appScreenRules["test.editor"], false)
+        delegate.updateMenu(words: 0, bundleID: "test.editor", name: "Editor", domain: nil)
+        XCTAssertEqual(appScreen.title, "Enable Screen Context in Editor")
+
+        // Website toggle overrides app rule and targets closest domain.
+        Settings.domainScreenRules = ["example.test": false]
+        delegate.updateMenu(words: 0, bundleID: "test.editor", name: "Editor", domain: "mail.example.test")
+        XCTAssertEqual(appScreen.title, "Enable Screen Context on example.test")
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(appScreen.action), to: appScreen.target, from: appScreen))
+        XCTAssertEqual(Settings.domainScreenRules["example.test"], true)
+
+        // Sensitive password manager without explicit opt-in hides the toggle.
+        delegate.updateMenu(words: 0, bundleID: "com.apple.Passwords", name: "Passwords", domain: nil)
+        XCTAssertTrue(appScreen.isHidden)
+    }
 }

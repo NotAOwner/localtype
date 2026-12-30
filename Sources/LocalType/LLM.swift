@@ -53,7 +53,7 @@ final class LLM: SuggestionSource {
             return completion(known)
         }
         guard let url = ModelStore.inferenceURL else { return completion(nil) }
-        let maxTokens = Settings.effectiveMaxTokens
+        let maxTokens = Settings.effectiveMaxTokens(bundleID: bundleID, domain: domain)
         // Read the pasteboard and the writer's preferences before leaving the main thread.
         var clipboard = ""
         if Settings.useClipboard,
@@ -64,13 +64,18 @@ final class LLM: SuggestionSource {
         var dynamic = ""
         if Settings.recordWriting {
             let n = Int((Settings.personalization * 4).rounded())
-            let ex = History.shared.relevant(to: prefix, app: bundleID, limit: n)
+            let ex = History.shared.relevant(to: prefix, app: bundleID, domain: domain, limit: n)
             if !ex.isEmpty { dynamic += "[The user's own phrasing: " + ex.map { "\"\($0)\"" }.joined(separator: " ") + "]\n" }
         }
-        dynamic += ChatCompletion.unfinishedWordHint(prefix, extraWords: Settings.knownVocabulary(bundleID: bundleID, domain: domain)) ?? ""
+        var extraWords = Settings.knownVocabulary(bundleID: bundleID, domain: domain)
+        if Settings.recordWriting, prefix.last?.isLetter == true {
+            let tail = String(prefix.reversed().prefix { $0.isLetter }.reversed())
+            if tail.count >= 2 { extraWords.append(contentsOf: History.shared.completions(of: tail, limit: 6)) }
+        }
+        dynamic += ChatCompletion.unfinishedWordHint(prefix, extraWords: extraWords) ?? ""
         // Loading a language tagger for the first screen can take longer than the interval between keystrokes.
         // The reserved generation prevents this work from superseding a newer request.
-        let submit = { [clipboard, dynamic, appRule, profile] in
+        let submit = { [clipboard, dynamic, appRule, profile, extraWords] in
             var stable = appName.map { "[Writing in \($0)]\n" } ?? ""
             if let appRule {
                 stable += "[Instructions for this app: \(appRule)]\n"
@@ -87,7 +92,7 @@ final class LLM: SuggestionSource {
             let header = stable + dynamic + cue
             Self.complete(url: url, context: header.isEmpty ? "" : header + "\n", stableContext: stable.isEmpty ? nil : stable,
                           prefix: prefix, suffix: suffix, maxTokens: maxTokens, generation: generation, retryText: nil,
-                          preview: preview, completion: completion)
+                          extraWords: extraWords, preview: preview, completion: completion)
         }
         if screen == nil { submit() }
         else { DispatchQueue.global(qos: .userInitiated).async { submit() } }
@@ -102,7 +107,7 @@ final class LLM: SuggestionSource {
             return completion(known)
         }
         complete(url: url, context: context, stableContext: stableContext, prefix: prefix, suffix: suffix,
-                 maxTokens: maxTokens, generation: generation, retryText: nil,
+                 maxTokens: maxTokens, generation: generation, retryText: nil, extraWords: [],
                  preview: preview, completion: completion)
     }
 
@@ -145,7 +150,7 @@ final class LLM: SuggestionSource {
     }
 
     /// Wait for the full text when the first token might be a reply to the writer or an echo of the draft.
-    static func previewWord(_ reply: String, context: String, prefix: String) -> String? {
+    static func previewWord(_ reply: String, context: String, prefix: String, extraWords: [String] = []) -> String? {
         guard prefix.contains(where: { !$0.isWhitespace }), !ChatCompletion.endsSentence(prefix),
               !reply.contains("[") else { return nil }
         func normalized(_ word: some StringProtocol) -> String {
@@ -157,19 +162,19 @@ final class LLM: SuggestionSource {
         guard !word.isEmpty, !uncertain.contains(word),
               !prefix.split(whereSeparator: \.isWhitespace).contains(where: { normalized($0) == word })
         else { return nil }
-        let candidate = ChatCompletion.finish(reply, cut: false, context: context, prefix: prefix)
+        let candidate = ChatCompletion.finish(reply, cut: false, context: context, prefix: prefix, extraWords: extraWords)
         let wordOnly = candidate.reversed().drop(while: \.isPunctuation).reversed()
         return wordOnly.contains(where: \.isLetter) ? String(wordOnly) : nil
     }
 
     private static func complete(url: URL, context: String, stableContext: String?, prefix: String, suffix: String,
-                                 maxTokens: Int, generation: UInt64, retryText: String?, preview: ((String) -> Void)?,
-                                 completion: @escaping (String?) -> Void) {
+                                 maxTokens: Int, generation: UInt64, retryText: String?, extraWords: [String],
+                                 preview: ((String) -> Void)?, completion: @escaping (String?) -> Void) {
         let messages = ChatCompletion.messages(context: context, text: retryText ?? prefix, suffix: suffix)
         let firstWord: ((String) -> Void)? = preview.map { preview in
             return { reply in
                 if suffix.contains(where: { !$0.isWhitespace }) { return }
-                if let word = previewWord(reply, context: context, prefix: prefix) { preview(word) }
+                if let word = previewWord(reply, context: context, prefix: prefix, extraWords: extraWords) { preview(word) }
             }
         }
         CoreAIEngine.shared.generate(url: url, messages: messages, maxTokens: maxTokens,
@@ -177,29 +182,29 @@ final class LLM: SuggestionSource {
             guard let result else { return completion(nil) }
             switch result {
             case .success(let reply):
-                let out = ChatCompletion.finish(reply, cut: true, context: context, prefix: prefix, suffix: suffix)
+                let out = ChatCompletion.finish(reply, cut: true, context: context, prefix: prefix, suffix: suffix, extraWords: extraWords)
                 // A guessed amount or email was the entire continuation. Give the model one chance to use words instead.
                 if retryText == nil, out.isEmpty, maxTokens > 5,
                    ChatCompletion.dropInventedFigures(reply, context: context + prefix + suffix) != reply {
                     let cue = "The figure is unknown. Use a short grammatical phrase without making claims about the value. Omit numbers, estimates, emails and currencies.\n"
                     return Self.complete(url: url, context: context + cue, stableContext: stableContext, prefix: prefix,
                                          suffix: suffix, maxTokens: max(24, maxTokens), generation: generation,
-                                         retryText: prefix, preview: nil, completion: completion)
+                                         retryText: prefix, extraWords: extraWords, preview: nil, completion: completion)
                 }
                 if retryText == nil, out.isEmpty, maxTokens > 5 {
-                    let joined = ChatCompletion.join(reply, after: prefix, cut: true)
+                    let joined = ChatCompletion.join(reply, after: prefix, cut: true, extraWords: extraWords)
                     if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         if ChatCompletion.dropInvalidPreposition(joined, prefix: prefix).isEmpty {
                             let cue = "Continue with a place or event after 'at', not a day of the week or 'tomorrow'.\n"
                             return Self.complete(url: url, context: context + cue, stableContext: stableContext, prefix: prefix,
                                                  suffix: suffix, maxTokens: max(24, maxTokens), generation: generation,
-                                                 retryText: prefix, preview: nil, completion: completion)
+                                                 retryText: prefix, extraWords: extraWords, preview: nil, completion: completion)
                         }
                         if ChatCompletion.dropAssistantReply(joined, prefix: prefix).isEmpty {
                             let cue = "The draft is the start of a phrase, not a message to you. Continue the writer's text directly with 2 to 4 ordinary words.\n"
                             return Self.complete(url: url, context: context + cue, stableContext: stableContext, prefix: prefix,
                                                  suffix: suffix, maxTokens: max(24, maxTokens), generation: generation,
-                                                 retryText: prefix, preview: nil, completion: completion)
+                                                 retryText: prefix, extraWords: extraWords, preview: nil, completion: completion)
                         }
                     }
                 }
@@ -233,7 +238,8 @@ final class LLM: SuggestionSource {
                     if debug { print("Core AI echo cut short \(reply.debugDescription), retrying with \(room) tokens") }
                     return Self.complete(url: url, context: context + cue, stableContext: stableContext, prefix: prefix,
                                          suffix: suffix, maxTokens: room, generation: generation,
-                                         retryText: (exact && !canExtendWord) ? prefix + " " : prefix, preview: nil, completion: completion)
+                                         retryText: (exact && !canExtendWord) ? prefix + " " : prefix,
+                                         extraWords: extraWords, preview: nil, completion: completion)
                 }
                 if debug { print("Core AI reply \(reply.debugDescription) → \(out.debugDescription)") }
                 completion(out)

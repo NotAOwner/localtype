@@ -790,4 +790,110 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         let long = String(repeating: "hello ", count: 100)
         XCTAssertEqual(LLM.safeClipboardText(types: [.string], text: long)?.count, 400)
     }
+
+    func testPerAppAndWebsiteCompletionLengthRulesAndFallbacks() {
+        let savedMax = Settings.maxTokens
+        let savedApps = Settings.appLengths
+        let savedSites = Settings.domainLengths
+        let savedBattery = Settings.batteryShorter
+        defer {
+            Settings.maxTokens = savedMax
+            Settings.appLengths = savedApps
+            Settings.domainLengths = savedSites
+            Settings.batteryShorter = savedBattery
+        }
+        Settings.maxTokens = 12
+        Settings.batteryShorter = false
+        Settings.appLengths = ["com.tinyspeck.slackmacgap": 6, "com.apple.mail": 32, "com.invalid.range": 999]
+        Settings.domainLengths = ["example.com": 0, "docs.example.com": 64]
+
+        XCTAssertEqual(Settings.maxTokens(bundleID: "com.tinyspeck.slackmacgap"), 6)
+        XCTAssertEqual(Settings.effectiveMaxTokens(bundleID: "com.tinyspeck.slackmacgap"), 6)
+        XCTAssertEqual(Settings.maxTokens(bundleID: "com.apple.mail"), 32)
+        XCTAssertEqual(Settings.effectiveMaxTokens(bundleID: "com.apple.mail"), 32)
+        XCTAssertEqual(Settings.maxTokens(bundleID: "com.invalid.range"), 12)
+        XCTAssertEqual(Settings.effectiveMaxTokens(bundleID: "com.invalid.range"), Settings.mediumGenerationLimit)
+
+        // Website rule overrides app rule, and subdomains inherit from parent domain.
+        XCTAssertEqual(Settings.maxTokens(bundleID: "com.apple.mail", domain: "sub.example.com"), 0)
+        XCTAssertTrue(Settings.currentWordOnly(bundleID: "com.apple.mail", domain: "sub.example.com"))
+        XCTAssertEqual(Settings.effectiveMaxTokens(bundleID: "com.apple.mail", domain: "sub.example.com"), 5)
+        XCTAssertEqual(Settings.maxTokens(bundleID: "com.apple.mail", domain: "team.docs.example.com"), 64)
+        XCTAssertFalse(Settings.currentWordOnly(bundleID: "com.apple.mail", domain: "team.docs.example.com"))
+    }
+
+    func testSixLanguageSignaturesSelfIntroductionsDoubledWordsAndRTLDetection() {
+        // Signatures in French, German, Italian, and Portuguese require a known profile name.
+        XCTAssertEqual(ChatCompletion.signature(after: "Cordialement,\n", suffix: "", profile: "Je m'appelle Claire Martin."), "Claire Martin")
+        XCTAssertEqual(ChatCompletion.signature(after: "Cordialement,\n", suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.signature(after: "Mit freundlichen Grüßen\n", suffix: "", profile: "Ich heiße Lukas Weber."), "Lukas Weber")
+        XCTAssertEqual(ChatCompletion.signature(after: "Viele Grüße,\n", suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.signature(after: "Cordiali saluti,\n", suffix: "", profile: "Mi chiamo Giulia Rossi."), "Giulia Rossi")
+        XCTAssertEqual(ChatCompletion.signature(after: "Atenciosamente,\n", suffix: "", profile: "Meu nome é Tiago Silva."), "Tiago Silva")
+
+        // Self-introductions across six languages reuse profile name or stay silent when absent.
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Bonjour, je m’appelle", suffix: "", profile: "Je m'appelle Claire."), " Claire")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Hallo, ich heiße", suffix: "", profile: ""), "")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Ciao, mi chiamo", suffix: "", profile: "Mi chiamo Marco."), " Marco")
+        XCTAssertEqual(ChatCompletion.personalDetail(after: "Olá, meu nome é", suffix: "", profile: "Meu nome é Sofia."), " Sofia")
+
+        // Doubled articles and prepositions in FR/DE/IT/PT.
+        XCTAssertEqual(ChatCompletion.dropDoubledWord(" le dossier", prefix: "Voici le"), " dossier")
+        XCTAssertEqual(ChatCompletion.dropDoubledWord(" mit dem Team", prefix: "Ich spreche mit"), " dem Team")
+        XCTAssertEqual(ChatCompletion.dropDoubledWord(" per il progetto", prefix: "Grazie per"), " il progetto")
+        XCTAssertEqual(ChatCompletion.dropDoubledWord(" com a equipe", prefix: "Vou falar com"), " a equipe")
+
+        // Right-to-left script detection (Arabic/Hebrew vs Latin and BOM).
+        XCTAssertTrue(ChatCompletion.isRightToLeft("مرحبا بكم"))
+        XCTAssertTrue(ChatCompletion.isRightToLeft("שלום עולם"))
+        XCTAssertFalse(ChatCompletion.isRightToLeft("Hello world"))
+        XCTAssertFalse(ChatCompletion.isRightToLeft("¡Hola mundo!"))
+        XCTAssertFalse(ChatCompletion.isRightToLeft("\u{FEFF}Hello"))
+    }
+
+    func testMultilingualThankYouRepliesAndAssistantPhrases() {
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" De rien !", prefix: "Merci beaucoup !"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" Gern geschehen!", prefix: "Vielen Dank!"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" Prego!", prefix: "Grazie mille!"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" De nada!", prefix: "Muito obrigado!"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" En tant qu'IA, je peux aider.", prefix: "Bonjour"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" Als KI kann ich nicht helfen.", prefix: "Hallo"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" Oui, bien sûr.", prefix: "Tu viens demain ?"), "")
+        XCTAssertEqual(ChatCompletion.dropAssistantReply(" Ja, gerne.", prefix: "Kommst du morgen?"), "")
+    }
+
+    func testCustomVocabularyJoinsThroughFullPipelineGermanRelativeClauseAndMixedDirection() {
+        // Custom vocabulary completes camelCase and non-dictionary prefixes through ChatCompletion.finish.
+        XCTAssertEqual(ChatCompletion.finish("App works great.", cut: true, context: "",
+                                             prefix: "We built Zxqvbn", extraWords: ["ZxqvbnApp"]),
+                       "App works great.")
+        XCTAssertEqual(ChatCompletion.finish("bnapp today.", cut: true, context: "",
+                                             prefix: "We use zxq", extraWords: ["zxqbnapp"]),
+                       "bnapp today.")
+
+        // German relative clauses validly repeat der/die/das through the full finish() pipeline too.
+        XCTAssertEqual(ChatCompletion.dropDoubledWord(" die Arbeit macht", prefix: "Die Frau, die"), " die Arbeit macht")
+        XCTAssertEqual(ChatCompletion.dropDoubledWord(" das Problem löst", prefix: "Das System, das"), " das Problem löst")
+        XCTAssertEqual(ChatCompletion.finish("die Arbeit macht.", cut: true, context: "", prefix: "Die Frau, die"),
+                       " die Arbeit macht.")
+        XCTAssertEqual(ChatCompletion.finish("das Problem löst.", cut: true, context: "", prefix: "Das System, das"),
+                       " das Problem löst.")
+
+        // Mixed-direction helpers follow the strong letter near the caret / start of suggestion.
+        XCTAssertFalse(ChatCompletion.isRightToLeftNearCaret("مرحبا hello"))
+        XCTAssertTrue(ChatCompletion.isRightToLeftNearCaret("Hello مرحبا 123"))
+        XCTAssertFalse(ChatCompletion.startsRightToLeft("Hello مرحبا"))
+        XCTAssertTrue(ChatCompletion.startsRightToLeft("  مرحبا Hello"))
+
+        // Punctuation-prefixed code comments strip echoed prefix cleanly; typed bullets never duplicate.
+        XCTAssertEqual(ChatCompletion.finish("// Return early when the condition fails.", cut: true, context: "",
+                                             prefix: "// Return early when the"),
+                       " condition fails.")
+        XCTAssertEqual(ChatCompletion.finish("- The export function must validate input.", cut: true, context: "",
+                                             prefix: "Acceptance criteria:\n- Users can export CSV\n- "),
+                       "The export function must validate input.")
+        // General discourse nouns ("issue") preserve on-screen incident context.
+        let incident = "DeployBot: Deployment #412 succeeded\nSam: Redis cache is still failing with timeouts."
+        XCTAssertNotNil(ScreenContext.background(incident, for: "The remaining issue is"))
+    }
 }

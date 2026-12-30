@@ -11,7 +11,15 @@ final class History {
     struct Entry: Codable, Hashable {
         let text: String
         let date: Date
-        let app: String?   // bundle ID it was written in (nil in data from older builds)
+        let app: String?      // bundle ID it was written in (nil in data from older builds)
+        let domain: String?   // website host when written in a browser (nil for native apps or older builds)
+
+        init(text: String, date: Date, app: String?, domain: String? = nil) {
+            self.text = text
+            self.date = date
+            self.app = app
+            self.domain = domain
+        }
     }
     /// What's stored (and synced): the entries, plus when each deleted text was deleted, so a deletion on one Mac
     /// also removes the text on the others instead of being re-added by the next merge.
@@ -96,9 +104,8 @@ final class History {
         let merged = byText.values.filter { e in tomb[History.fingerprint(e.text)].map { e.date > $0 } ?? true }
             .sorted { $0.date < $1.date }.suffix(History.cap)
         let changed = Set(merged.map(\.text)).symmetricDifference(entries.map(\.text)).count
-        // Old tombstones aren't needed once every copy is gone; keep them 90 days.
-        let cutoff = Date().addingTimeInterval(-90 * 24 * 3600)
-        let next = Store(entries: Array(merged), deleted: tomb.filter { $0.value > cutoff })
+        // Keep deletion tombstones permanently so an offline Mac can never restore deleted sentences.
+        let next = Store(entries: Array(merged), deleted: tomb)
         guard write(next) else { return nil }   // a merge must not schedule another sync
         deleted = next.deleted
         entries = next.entries
@@ -154,13 +161,13 @@ final class History {
         return true
     }
 
-    func add(_ text: String, app: String?) {
+    func add(_ text: String, app: String?, domain: String? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count >= 15, t.count <= 300 else { return }
         guard ensureLoaded() else { return }
         guard !entries.contains(where: { $0.text == t }) else { return }
         var next = store
-        next.entries.append(Entry(text: t, date: Date(), app: app))
+        next.entries.append(Entry(text: t, date: Date(), app: app, domain: domain.map(Settings.canonicalHost)))
         if next.entries.count > History.cap { next.entries.removeFirst(next.entries.count - History.cap) }
         _ = save(next)
     }
@@ -242,8 +249,8 @@ final class History {
         return index
     }
 
-    /// Past sentences sharing phrases or meaningful words with what's being typed, boosted for the same app.
-    func relevant(to prefix: String, app: String? = nil, limit: Int) -> [String] {
+    /// Past sentences sharing phrases or meaningful words with what's being typed, boosted for the same site or app.
+    func relevant(to prefix: String, app: String? = nil, domain: String? = nil, limit: Int) -> [String] {
         guard limit > 0, !entries.isEmpty else { return [] }
         let recent = prefix.lowercased().split { !$0.isLetter }.suffix(10).map(String.init)
         let contentWords = Set(recent.filter { $0.count > 3 && !Self.stopwords.contains($0) })
@@ -259,8 +266,11 @@ final class History {
             for i in index[pair] ?? [] { scores[i] += 5 }
         }
         let matches = scores.indices.filter { scores[$0] > 0 }
-        if let app {
-            for i in matches where entries[i].app == app { scores[i] += 2 }
+        let canonicalDomain = domain.map(Settings.canonicalHost)
+        if let canonicalDomain {
+            for i in matches where entries[i].domain == canonicalDomain { scores[i] += 3 }
+        } else if let app {
+            for i in matches where entries[i].app == app && entries[i].domain == nil { scores[i] += 2 }
         }
         return matches.sorted { (scores[$0], $0) > (scores[$1], $1) }.prefix(limit).map { entries[$0].text }
     }

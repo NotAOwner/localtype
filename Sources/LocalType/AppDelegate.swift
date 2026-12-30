@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let pauseSubmenu = NSMenu()
     private let perApp = NSMenuItem(title: "", action: #selector(toggleFrontmostApp), keyEquivalent: "")
     private let perSite = NSMenuItem(title: "", action: #selector(toggleFrontmostSite), keyEquivalent: "")
+    private let perScreenContext = NSMenuItem(title: "", action: #selector(toggleFrontmostScreenContext), keyEquivalent: "")
     private let perInstructions = NSMenuItem(title: "", action: #selector(editFrontmostInstructions), keyEquivalent: "")
     private var frontmostDomain: String?
     private var frontmostName: String?
@@ -49,10 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let p60 = NSMenuItem(title: "For 1 Hour", action: #selector(pause1Hour), keyEquivalent: "")
         for p in [p15, p60] { p.target = self; pauseSubmenu.addItem(p) }
         pauseItem.submenu = pauseSubmenu
-        for i in [toggle, pauseItem, perApp, perSite, perInstructions, models, settings, setup] { i.target = self; m.addItem(i) }
+        for i in [toggle, pauseItem, perApp, perSite, perScreenContext, perInstructions, models, settings, setup] { i.target = self; m.addItem(i) }
         let symbols: [(NSMenuItem, String)] = [(toggle, "power"), (pauseItem, "pause.circle"), (perApp, "app.dashed"),
-                                               (perSite, "globe"), (perInstructions, "text.quote"), (models, "cpu"),
-                                               (settings, "gearshape"), (setup, "checkmark.seal"), (update, "arrow.down.circle")]
+                                               (perSite, "globe"), (perScreenContext, "text.viewfinder"), (perInstructions, "text.quote"),
+                                               (models, "cpu"), (settings, "gearshape"), (setup, "checkmark.seal"),
+                                               (update, "arrow.down.circle")]
         for (i, sym) in symbols { i.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil) }
         update.target = self
         update.isHidden = true
@@ -188,16 +190,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let site = Settings.domainRule(for: domain)?.domain ?? domain
             perSite.isHidden = false
             perSite.title = Settings.allowed(bundleID: frontmostID, domain: domain) ? "Disable on \(site)" : "Enable on \(site)"
+            if Settings.useScreen {
+                let screenSite = Settings.domainScreenRule(for: domain)?.domain ?? site
+                let allowed = Settings.screenRuleAllows(bundleID: frontmostID, domain: domain)
+                perScreenContext.isHidden = false
+                perScreenContext.title = allowed ? "Disable Screen Context on \(screenSite)" : "Enable Screen Context on \(screenSite)"
+            } else {
+                perScreenContext.isHidden = true
+            }
             let hasInstr = Settings.domainInstructions[site]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             perInstructions.isHidden = false
             perInstructions.title = hasInstr ? "Edit Instructions for \(site)…" : "Instructions for \(site)…"
         } else {
             perSite.isHidden = true
             if let id = frontmostID, let name, !blocked {
+                if Settings.useScreen {
+                    let allowed = Settings.screenRuleAllows(bundleID: id, domain: nil)
+                    perScreenContext.isHidden = false
+                    perScreenContext.title = allowed ? "Disable Screen Context in \(name)" : "Enable Screen Context in \(name)"
+                } else {
+                    perScreenContext.isHidden = true
+                }
                 let hasInstr = Settings.appInstructions[id]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                 perInstructions.isHidden = false
                 perInstructions.title = hasInstr ? "Edit Instructions for \(name)…" : "Instructions for \(name)…"
             } else {
+                perScreenContext.isHidden = true
                 perInstructions.isHidden = true
             }
         }
@@ -236,6 +254,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 dict[id] = text.isEmpty ? nil : text
                 Settings.appInstructions = dict
             }
+        }
+    }
+
+    @objc private func toggleFrontmostScreenContext() {
+        if let domain = frontmostDomain {
+            let site = Settings.domainScreenRule(for: domain)?.domain ?? Settings.domainRule(for: domain)?.domain ?? domain
+            let next = !Settings.screenRuleAllows(bundleID: frontmostID, domain: domain)
+            var rules = Settings.domainScreenRules
+            rules[site] = next
+            Settings.domainScreenRules = rules
+            ScreenContext.shared.screenMayHaveChanged()
+            StatusHUD.shared.show(next ? "Screen Context On for \(site)" : "Screen Context Off for \(site)",
+                                  symbol: "text.viewfinder", accent: next)
+        } else if let id = frontmostID, let name = frontmostName {
+            let next = !Settings.screenRuleAllows(bundleID: id, domain: nil)
+            var rules = Settings.appScreenRules
+            rules[id] = next
+            Settings.appScreenRules = rules
+            ScreenContext.shared.screenMayHaveChanged()
+            StatusHUD.shared.show(next ? "Screen Context On in \(name)" : "Screen Context Off in \(name)",
+                                  symbol: "text.viewfinder", accent: next)
         }
     }
 

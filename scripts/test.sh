@@ -108,9 +108,10 @@ if [[ -n "$model" ]]; then
     check --selftest-prompts
     check --selftest-halfwords
     check --selftest-midline
+    check --selftest-diverse
 else
     echo "No model found. Skipped the Neural Engine checks."
-    skipped=$((skipped + 7))
+    skipped=$((skipped + 8))
 fi
 
 if (( full )); then
