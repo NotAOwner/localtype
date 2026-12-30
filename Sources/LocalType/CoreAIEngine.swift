@@ -16,7 +16,7 @@ final class CoreAIEngine {
     private var lastStableContext: String?
     private var idleWork: DispatchWorkItem?
     private static let idleTimeout: TimeInterval = 10 * 60
-    private static let minCachedContextChars = 250
+    private static let minCachedContextChars = 120
 
     enum Request { case completion, list }
 

@@ -202,6 +202,82 @@ enum Settings {
         }
         return nil
     }
+
+    /// User-defined words (names, acronyms, domain terms) protected from typo fixes and offered as unfinished-word hints.
+    static var customVocabulary: [String] {
+        get { d.stringArray(forKey: "customVocabulary") ?? [] }
+        set {
+            var seen = Set<String>(), cleaned: [String] = []
+            for raw in newValue {
+                for piece in raw.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isNewline || $0.isWhitespace }) {
+                    let word = piece.trimmingCharacters(in: CharacterSet(charactersIn: "'’-.,;:!?\"“”()[]"))
+                    guard word.count >= 2, word.contains(where: \.isLetter) else { continue }
+                    if seen.insert(word.lowercased()).inserted { cleaned.append(word) }
+                }
+            }
+            d.set(cleaned, forKey: "customVocabulary")
+        }
+    }
+
+    /// Custom words from the personal vocabulary list plus global and active per-app/website instructions.
+    static func knownVocabulary(bundleID: String? = nil, domain: String? = nil) -> [String] {
+        var seen = Set<String>(), out: [String] = []
+        for word in customVocabulary + instructionWords(bundleID: bundleID, domain: domain) {
+            if seen.insert(word.lowercased()).inserted { out.append(word) }
+        }
+        return out
+    }
+
+    /// Custom words from global and active per-app/website instructions, preserving original casing.
+    static func instructionWords(bundleID: String? = nil, domain: String? = nil) -> [String] {
+        let combined = [instruction(for: bundleID, domain: domain), instructions]
+            .compactMap { $0 }
+            .joined(separator: "\n")
+        guard !combined.isEmpty else { return [] }
+        var seen = Set<String>(), out: [String] = []
+        for raw in combined.split(whereSeparator: { !($0.isLetter || $0 == "'" || $0 == "’" || $0 == "-") }) {
+            let word = raw.trimmingCharacters(in: CharacterSet(charactersIn: "'’-"))
+            guard word.count >= 2, word.contains(where: \.isLetter) else { continue }
+            if seen.insert(word.lowercased()).inserted { out.append(word) }
+        }
+        return out
+    }
+    /// Code editors and terminals keep straight ASCII quotes even when macOS Smart Quotes is enabled.
+    static let codeBundleIDs: Set<String> = [
+        "com.apple.dt.Xcode",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.microsoft.VSCode",
+        "com.todesktop.230313mzl4w4u92",   // Cursor
+        "dev.zed.Zed",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable",
+        "com.sublimetext.4",
+        "com.barebones.bbedit",
+        "com.panic.Nova",
+        "org.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+    ]
+
+    static func isCodeApp(_ bundleID: String?) -> Bool {
+        guard let id = bundleID?.lowercased() else { return false }
+        if id.hasPrefix("com.jetbrains.") { return true }
+        return codeBundleIDs.contains { $0.lowercased() == id }
+    }
+
+    static var matchSmartQuotes: Bool {
+        get { d.object(forKey: "matchSmartQuotes") == nil ? true : d.bool(forKey: "matchSmartQuotes") }
+        set { d.set(newValue, forKey: "matchSmartQuotes") }
+    }
+
+    static var systemSmartQuotesEnabled: Bool {
+        guard let value = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["NSAutomaticQuoteSubstitutionEnabled"] as? Bool else {
+            return true
+        }
+        return value
+    }
+
     /// Suggest even when there is text after the caret on the same line.
     static var completeInside: Bool {
         get { (d.object(forKey: "completeInside") == nil ? false : d.bool(forKey: "completeInside")) }

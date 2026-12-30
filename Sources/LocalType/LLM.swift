@@ -66,7 +66,7 @@ final class LLM: SuggestionSource {
             let ex = History.shared.relevant(to: prefix, app: bundleID, limit: n)
             if !ex.isEmpty { dynamic += "[The user's own phrasing: " + ex.map { "\"\($0)\"" }.joined(separator: " ") + "]\n" }
         }
-        dynamic += ChatCompletion.unfinishedWordHint(prefix) ?? ""
+        dynamic += ChatCompletion.unfinishedWordHint(prefix, extraWords: Settings.knownVocabulary(bundleID: bundleID, domain: domain)) ?? ""
         // Loading a language tagger for the first screen can take longer than the interval between keystrokes.
         // The reserved generation prevents this work from superseding a newer request.
         let submit = { [clipboard, dynamic, appRule, profile] in

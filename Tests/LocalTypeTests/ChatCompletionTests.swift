@@ -687,4 +687,77 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         XCTAssertEqual(ChatCompletion.finish("the cafe tomorrow.", cut: true, context: "", prefix: "I’ll see you at"), " the cafe tomorrow.")
         XCTAssertEqual(ChatCompletion.finish("tomorrow.", cut: true, context: "", prefix: "I’ll see you"), " tomorrow.")
     }
+
+    func testMatchTypographyFollowsDraftStyleCodeAppsAndSystemSmartQuotes() {
+        XCTAssertEqual(ChatCompletion.matchTypography(" don't forget \"this\".", prefix: "Thanks, I’ll",
+                                                      bundleID: "com.apple.mail", smartQuotes: true, systemSmartQuotes: false),
+                       " don’t forget “this”.")
+        XCTAssertEqual(ChatCompletion.matchTypography(" don’t forget “this”.", prefix: "Thanks, I'll",
+                                                      bundleID: "com.apple.mail", smartQuotes: true, systemSmartQuotes: true),
+                       " don't forget \"this\".")
+        XCTAssertEqual(ChatCompletion.matchTypography(" don’t fail.", prefix: "Run `swift test` and",
+                                                      bundleID: "com.apple.Notes", smartQuotes: true, systemSmartQuotes: true),
+                       " don't fail.")
+        for codeApp in ["com.apple.dt.Xcode", "com.microsoft.VSCode", "com.jetbrains.intellij"] {
+            XCTAssertEqual(ChatCompletion.matchTypography(" don’t worry.", prefix: "Please check",
+                                                          bundleID: codeApp, smartQuotes: true, systemSmartQuotes: true),
+                           " don't worry.", codeApp)
+        }
+        XCTAssertEqual(ChatCompletion.matchTypography(" it's 'smart' like the '90s.", prefix: "Yes,",
+                                                      bundleID: "com.apple.mail", smartQuotes: true, systemSmartQuotes: true),
+                       " it’s ‘smart’ like the ’90s.")
+        XCTAssertEqual(ChatCompletion.matchTypography(" it's ready.", prefix: "Yes,",
+                                                      bundleID: "com.apple.mail", smartQuotes: true, systemSmartQuotes: false),
+                       " it's ready.")
+        XCTAssertEqual(ChatCompletion.matchTypography(" don't change.", prefix: "I’ll",
+                                                      bundleID: "com.apple.mail", smartQuotes: false, systemSmartQuotes: true),
+                       " don't change.")
+    }
+
+    func testAdvanceSuggestionMatchesStraightAndCurlyQuotes() {
+        XCTAssertEqual(Controller.advanceSuggestion(" I’ll check it.", typed: " I'll"), " check it.")
+        XCTAssertEqual(Controller.advanceSuggestion(" I'll check it.", typed: " I’ll"), " check it.")
+        XCTAssertEqual(Controller.advanceSuggestion(" “hello”", typed: " \"hello\""), "")
+        XCTAssertNil(Controller.advanceSuggestion(" I’ll check", typed: " I'm"))
+    }
+
+    func testInstructionVocabularyProtectsCustomWordsAndHintsFragments() {
+        let savedGlobal = Settings.instructions
+        let savedApps = Settings.appInstructions
+        defer { Settings.instructions = savedGlobal; Settings.appInstructions = savedApps }
+        Settings.instructions = "I'm Ramiro building LocalType with LiteRT-LM."
+        Settings.appInstructions = ["com.apple.mail": "Collaborating with ZxqvbnCorp."]
+        let words = Settings.instructionWords(bundleID: "com.apple.mail")
+        XCTAssertTrue(words.contains("LocalType"))
+        XCTAssertTrue(words.contains("Ramiro"))
+        XCTAssertTrue(words.contains("ZxqvbnCorp"))
+        XCTAssertEqual(ChatCompletion.unfinishedWordHint("We built Loc", extraWords: words)?.contains("LocalType"), true)
+        XCTAssertEqual(ChatCompletion.unfinishedWordHint("We built LocalT", extraWords: words)?.contains("LocalType"), true)
+        XCTAssertNil(ChatCompletion.unfinishedWordHint("I opened the", extraWords: ["There", "LocalType"]))
+    }
+
+    func testCustomVocabularyDeduplicatesAndFeedsKnownVocabulary() {
+        let savedVocab = Settings.customVocabulary
+        let savedInstr = Settings.instructions
+        defer { Settings.customVocabulary = savedVocab; Settings.instructions = savedInstr }
+        Settings.customVocabulary = ["LocalType, CoreAI\nlocaltype; LiteRT-LM, a"]
+        XCTAssertEqual(Settings.customVocabulary, ["LocalType", "CoreAI", "LiteRT-LM"])
+        Settings.instructions = "Building LocalType with Ramiro."
+        let known = Settings.knownVocabulary()
+        XCTAssertTrue(known.contains("CoreAI"))
+        XCTAssertTrue(known.contains("Ramiro"))
+        XCTAssertEqual(known.filter { $0.lowercased() == "localtype" }.count, 1)
+    }
+
+    func testCapitalizeSentenceStartHandlesPunctuationSpanishAndAbbreviations() {
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart("let me know.", prefix: "Thanks for the update. "), "Let me know.")
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart(" let me know.", prefix: "Thanks for the update."), " Let me know.")
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart(" ¿te viene bien?", prefix: "Te llamo luego."), " ¿Te viene bien?")
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart("hope you are well.", prefix: "Hi Tom,\n\n"), "Hope you are well.")
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart("in memory.", prefix: "Use a cache, e.g. "), "in memory.")
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart("smith today.", prefix: "I met Dr. "), "smith today.")
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart("really?", prefix: "Wait... "), "really?")
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart("3 is out.", prefix: "Version 1.2."), "3 is out.")
+        XCTAssertEqual(ChatCompletion.capitalizeSentenceStart(" ¿te viene bien?", prefix: "Hola Elena,\n\nEl jueves"), " ¿te viene bien?")
+    }
 }

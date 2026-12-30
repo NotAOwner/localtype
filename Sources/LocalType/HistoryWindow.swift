@@ -14,12 +14,17 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private let delAll = ltButton("Delete all…", destructive: true)
     private var rows: [History.Entry] = []
     private var appNames: [String: String] = [:]
+    private var historyObserver: NSObjectProtocol?
     private let dateFormat: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .short
         f.timeStyle = .short
         return f
     }()
+
+    deinit {
+        if let historyObserver { NotificationCenter.default.removeObserver(historyObserver) }
+    }
 
     func prepare() -> NSWindow? {
         if window == nil { build() }
@@ -154,6 +159,10 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         ])
         w.contentView = content
         window = w
+        historyObserver = NotificationCenter.default.addObserver(forName: .historyChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.window?.isVisible == true else { return }
+            self.reloadRows()
+        }
     }
 
     private func appName(_ id: String?) -> String {

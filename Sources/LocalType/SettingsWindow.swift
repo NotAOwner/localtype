@@ -717,21 +717,29 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         modelRow.alignment = .centerY
         modelRow.spacing = LT.Space.md
         let predictionOn = SettingsWindow.inlinePredictionOn
-        let ready = ax && haveModel && !predictionOn
+        let secureOwner = SecureInput.activeOwner()
+        let ready = ax && haveModel && !predictionOn && secureOwner == nil
+        var requiredRows: [NSView] = [
+            row("Accessibility permission", "Lets LocalType read the text before your cursor and type the suggestions you accept.",
+                status(ax, "Granted", "Not granted", button: ("Grant…", {
+                    _ = AX.trusted(prompt: true)
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                }))),
+            row("AI model", "The model that writes the suggestions.", modelRow),
+        ]
+        if let secureOwner {
+            let source = secureOwner.isEmpty ? "another app" : secureOwner
+            requiredRows.append(row("macOS Secure Input",
+                                    "macOS is hiding keystrokes while Secure Input is active in \(source). Close password prompts or turn off Secure Keyboard Entry to resume suggestions.",
+                                    status(false, "Off", "Active")))
+        }
         return [
             section(nil, [
                 row(ready ? "All set" : "Almost there",
                     ready ? "LocalType is ready. The items below are here if you want to check or change them."
                           : "Fix the highlighted items below for LocalType to work well.", nil),
             ]),
-            section("Required", [
-                row("Accessibility permission", "Lets LocalType read the text before your cursor and type the suggestions you accept.",
-                    status(ax, "Granted", "Not granted", button: ("Grant…", {
-                        _ = AX.trusted(prompt: true)
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-                    }))),
-                row("AI model", "The model that writes the suggestions.", modelRow),
-            ]),
+            section("Required", requiredRows),
             section("Recommended", [
                 row("Screen Recording permission",
                     "For screen context: the window you're typing in is read on this Mac to make suggestions fit. Nothing is stored or sent anywhere.",
@@ -801,6 +809,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                 toggle("Complete inside existing text",
                        "Normally LocalType suggests only at the end of a line. Turn this on to get mid-line completions that fit the text already after the cursor.",
                        get: { Settings.completeInside }, set: { Settings.completeInside = $0 }),
+                toggle("Match smart quotes",
+                       "Matches curly or straight quotes and apostrophes to your document and macOS Smart Quotes, while keeping code editors straight.",
+                       get: { Settings.matchSmartQuotes }, set: { Settings.matchSmartQuotes = $0 }),
                 popup("Maximum completion length",
                       "Controls how long generated completions can be. Medium is recommended: longer completions are slower and more likely to drift from your intent — the next-word shortcut lets you take just part of them. “Current word only” finishes the word you're typing and never suggests the next one: spelling help without writing suggestions.",
                       items: lengths.map { $0.0 },
@@ -925,6 +936,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             section("Custom AI Instructions", [
                 row("Custom AI Instructions", "Describe how you write: your occupation, languages, tone. A few sentences work best; keep it short — it is added to every prompt.", reset),
                 textArea(height: 110, text: Settings.instructions) { Settings.instructions = $0 },
+            ]),
+            section("Custom Vocabulary", [
+                row("Custom words", "Names, product terms, or acronyms (comma- or line-separated) that LocalType never flags as typos and suggests when finishing partial words.", nil),
+                textArea(height: 68, text: Settings.customVocabulary.joined(separator: ", ")) { text in
+                    Settings.customVocabulary = [text]
+                },
             ]),
         ]
     }
@@ -1094,7 +1111,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         reload()
     }
 
-    private func editCustomInstructions(for name: String, current: String, save: @escaping (String) -> Void) {
+    static func editCustomInstructions(for name: String, current: String, save: @escaping (String) -> Void) {
         let a = NSAlert()
         a.messageText = "Custom instructions for \(name)"
         a.informativeText = "Describe tone, language, or style just for \(name) (for example: “Keep replies brief and casual” or “Write in formal English”). Leave blank to use only your global instructions."
@@ -1117,13 +1134,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             a.addButton(withTitle: "Clear")
         }
         a.window.initialFirstResponder = tv
+        NSApp.activate(ignoringOtherApps: true)
         let response = a.runModal()
         if response == .alertFirstButtonReturn {
             save(tv.string.trimmingCharacters(in: .whitespacesAndNewlines))
-            reload()
         } else if response == .alertThirdButtonReturn {
             save("")
-            reload()
         }
     }
 
@@ -1144,10 +1160,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             if !screenOn { parts.append("Screen context off") }
             var menu: [(String, () -> Void)] = [
                 (customInstr.isEmpty ? "Custom instructions…" : "Edit custom instructions…", {
-                    self.editCustomInstructions(for: app.info.name, current: customInstr) { text in
+                    SettingsWindow.editCustomInstructions(for: app.info.name, current: customInstr) { text in
                         var dict = Settings.appInstructions
                         dict[app.id] = text.isEmpty ? nil : text
                         Settings.appInstructions = dict
+                        self.reload()
                     }
                 }),
                 (screenOn ? "Disable screen context" : "Enable screen context", {
@@ -1203,10 +1220,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             if !screenOn { parts.append("Screen context off") }
             let menu: [(String, () -> Void)] = [
                 (customInstr.isEmpty ? "Custom instructions…" : "Edit custom instructions…", {
-                    self.editCustomInstructions(for: domain, current: customInstr) { text in
+                    SettingsWindow.editCustomInstructions(for: domain, current: customInstr) { text in
                         var dict = Settings.domainInstructions
                         dict[domain] = text.isEmpty ? nil : text
                         Settings.domainInstructions = dict
+                        self.reload()
                     }
                 }),
                 (screenOn ? "Disable screen context" : "Enable screen context", {

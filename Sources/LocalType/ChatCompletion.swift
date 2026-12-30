@@ -241,7 +241,36 @@ enum ChatCompletion {
         s = dropInventedFigures(s, context: context + prefix + suffix)
         s = dropInvalidPreposition(s, prefix: prefix)
         s = dropAssistantReply(dropLanguageSwitch(s, prefix: prefix), prefix: prefix)
+        s = capitalizeSentenceStart(s, prefix: prefix)
         return stripSuffixOverlap(s, suffix: suffix)
+    }
+
+    private static let abbreviations: Set<String> = [
+        "dr", "mr", "mrs", "ms", "prof", "sr", "sra", "srta", "st",
+        "vs", "etc", "e.g", "i.e", "fig", "no", "núm", "pág", "vol",
+    ]
+
+    /// Capitalize the opening letter when the draft ends a real sentence (not an abbreviation, ellipsis, or version number).
+    static func capitalizeSentenceStart(_ suggestion: String, prefix: String) -> String {
+        guard !suggestion.isEmpty else { return suggestion }
+        let trimmed = prefix.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return suggestion }
+        let afterBlankLine = prefix.hasSuffix("\n\n") || prefix.hasSuffix("\r\n\r\n")
+        if !afterBlankLine {
+            guard let last = trimmed.last, ".!?".contains(last) else { return suggestion }
+            if last == "." {
+                if trimmed.hasSuffix("..") { return suggestion }
+                let token = String(trimmed.dropLast().reversed().prefix { $0.isLetter || $0.isNumber || $0 == "." }.reversed()).lowercased()
+                if token.isEmpty || token.last?.isNumber == true || abbreviations.contains(token) { return suggestion }
+            }
+        }
+        var idx = suggestion.startIndex
+        while idx < suggestion.endIndex, suggestion[idx].isWhitespace || "¡¿\"“‘(".contains(suggestion[idx]) {
+            idx = suggestion.index(after: idx)
+        }
+        guard idx < suggestion.endIndex, suggestion[idx].isLetter, suggestion[idx].isLowercase else { return suggestion }
+        let upper = String(suggestion[idx]).uppercased()
+        return String(suggestion[..<idx]) + upper + suggestion[suggestion.index(after: idx)...]
     }
 
     /// Reject ungrammatical English "at tomorrow" / "at Tuesday" continuations while keeping possessives ("at tomorrow's meeting").
@@ -254,6 +283,53 @@ enum ChatCompletion {
             "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
         ]
         return bareDays.contains(first) ? "" : suggestion
+    }
+
+    /// Align straight or curly quotes and apostrophes with the current draft, app type, and macOS Smart Quotes.
+    static func matchTypography(_ text: String, prefix: String, bundleID: String? = nil,
+                                smartQuotes: Bool = Settings.matchSmartQuotes,
+                                systemSmartQuotes: Bool = Settings.systemSmartQuotesEnabled) -> String {
+        guard smartQuotes, text.contains(where: { "'\"‘’“”".contains($0) }) else { return text }
+        let preferCurly: Bool
+        if prefix.contains("`") {
+            preferCurly = false
+        } else if prefix.contains(where: { "‘’“”".contains($0) }) {
+            preferCurly = true
+        } else if prefix.contains(where: { "'\"".contains($0) }) {
+            preferCurly = false
+        } else if Settings.isCodeApp(bundleID) {
+            preferCurly = false
+        } else {
+            preferCurly = systemSmartQuotes
+        }
+        if !preferCurly {
+            return String(text.map { ch -> Character in
+                switch ch {
+                case "’", "‘": return "'"
+                case "“", "”": return "\""
+                default: return ch
+                }
+            })
+        }
+        var out = ""
+        out.reserveCapacity(text.count)
+        let chars = Array(text)
+        var prev: Character? = prefix.last
+        for i in chars.indices {
+            let ch = chars[i]
+            let openingBoundary = prev == nil || prev!.isWhitespace || "([{\"-—–“‘".contains(prev!)
+            if ch == "\"" {
+                out.append(openingBoundary ? "“" : "”")
+            } else if ch == "'" {
+                let nextIsLetter = i + 1 < chars.count && chars[i + 1].isLetter
+                let hasClosing = nextIsLetter && chars[(i + 1)...].contains("'")
+                out.append(openingBoundary && hasClosing ? "‘" : "’")
+            } else {
+                out.append(ch)
+            }
+            prev = ch
+        }
+        return out
     }
 
     /// When completing mid-line (text already follows ‸), strip any tail of the suggestion that repeats the start of
@@ -450,21 +526,37 @@ enum ChatCompletion {
     /// ("esta tar" → "che", "a contarte"); with the options listed they pick the one that fits.
     /// Only where the model needs it: short fragments ("reu") and rare words that usually start a longer one ("tar").
     /// Longer fragments it finishes well by itself, and a list there nudges it off the right form ("forw" + "arding").
-    static func unfinishedWordHint(_ prefix: String) -> String? {
-        guard let tail = fragment(prefix), tail.count <= 3 || Spelling.isWord(tail, in: prefix) else { return nil }
+    static func unfinishedWordHint(_ prefix: String, extraWords: [String] = []) -> String? {
+        guard let last = prefix.last, last.isLetter else { return nil }
+        let rawTail = String(prefix.reversed().prefix { $0.isLetter }.reversed())
+        guard rawTail.count >= 2 else { return nil }
+        if let before = prefix.dropLast(rawTail.count).last, before == "'" || before == "’" { return nil }
+
+        let frag = fragment(prefix)
+        let lowerTail = rawTail.lowercased()
         var seen = Set<String>(), words: [String] = []
-        if Settings.recordWriting {
-            for w in History.shared.completions(of: tail, limit: 3)
-            where seen.insert(w.lowercased()).inserted {
-                words.append(w)
+        // Personal/instruction vocabulary helps even for longer non-dictionary prefixes ("LocalT" → "LocalType").
+        if !extraWords.isEmpty, (frag != nil || !Spelling.isCommonWord(rawTail, in: prefix)) {
+            for w in extraWords
+            where w.count > rawTail.count && w.lowercased().hasPrefix(lowerTail) && !w.contains("'") && seen.insert(w.lowercased()).inserted {
+                words.append(rawTail + w.dropFirst(rawTail.count))
+                if words.count == 3 { break }
             }
         }
-        for w in Spelling.completions(of: tail, in: prefix)
-        where w.count > tail.count && w.lowercased().hasPrefix(tail.lowercased()) && !w.contains("'") && seen.insert(w.lowercased()).inserted {
-            words.append(tail + w.dropFirst(tail.count))   // as typed: "Universi" → "Universidad"
-            if words.count == 6 { break }
+        if let tail = frag, tail.count <= 3 || Spelling.isWord(tail, in: prefix) {
+            if Settings.recordWriting {
+                for w in History.shared.completions(of: tail, limit: 3)
+                where seen.insert(w.lowercased()).inserted {
+                    words.append(w)
+                }
+            }
+            for w in Spelling.completions(of: tail, in: prefix)
+            where w.count > tail.count && w.lowercased().hasPrefix(lowerTail) && !w.contains("'") && seen.insert(w.lowercased()).inserted {
+                words.append(tail + w.dropFirst(tail.count))   // as typed: "Universi" → "Universidad"
+                if words.count == 6 { break }
+            }
         }
-        return words.isEmpty ? nil : "[Unfinished word \"\(tail)\": \(words.joined(separator: ", "))]\n"
+        return words.isEmpty ? nil : "[Unfinished word \"\(rawTail)\": \(words.joined(separator: ", "))]\n"
     }
 
     /// The half-typed word the text ends in: letters that aren't a word yet ("docum"), or a rare lowercase word that's

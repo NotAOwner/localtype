@@ -10,8 +10,10 @@ The language model runs **entirely on your Mac**. LocalType is an independent pr
 - Screen context: reads the window you're typing in (ScreenCaptureKit + on-device Vision OCR) so replies fit the conversation. Only the column of the field you're in counts (not a chat list or sidebar beside it), and after a click, another tab or chat, or a sent message it reads the window again before suggesting
 - Emoji: `:fire` → 🔥, `:thumbs_up:`, a lone ` :` for your most-used, emoticons (`:-)` → 🙂, `<3` → ❤️), preferred skin tone and gender (↓/↑ for other matches)
 - Inline ghost text in the field's own font (read via Accessibility), or a bubble; typo fixes strike through the typo
-- Set writing instructions, suggestions, and screen access for each app or website. A website rule also applies to its subdomains.
-- The most specific website rule applies. Password managers require explicit app permission. A screen exclusion also stops background color sampling.
+- Set writing instructions, suggestions, and screen access for each app or website (including one-click access from the menu bar and accessory button). A website rule also applies to its subdomains.
+- The most specific website rule applies. Password managers require explicit app permission. A screen exclusion also stops background color sampling. LocalType also detects macOS Secure Input and reports which app is holding it.
+- Smart Quotes matching aligns curly or straight quotes and apostrophes with your document, code editor, and macOS Smart Quotes, while keeping type-ahead tolerant of both quote styles.
+- Words in your custom vocabulary list or global and per-app instructions are automatically learned for typo protection and unfinished-word hints. Dismissing a typo fix with **Esc** ignores that word for the current session.
 - Turn on **Complete inside existing text** to insert suggestions before text on the same line. LocalType removes repeated words at the boundary.
 - To complete an email signature, give your name in writing instructions. For example, use “My name is Alex.” or “Me llamo Ana.”
 - For a budget or invoice total, LocalType can reuse an amount stated in the same draft. Check suggested facts before you accept them.
@@ -20,9 +22,9 @@ The language model runs **entirely on your Mac**. LocalType is an independent pr
 - Battery: suggestions only on demand, a smaller model, shorter completions; "current word only" length; Setup page that flags macOS inline predictions
 - Works in Chromium/Electron apps (Chrome, Slack, Discord, VS Code…): enables their accessibility tree and finds the caret through text markers
 - Background-aware look: a tiny screenshot next to the caret gives readable contrast and a solid backing over text after the cursor
-- Labs: alternative words under the cursor and synonyms for a selected word (press 1–5); optional floating accessory button
+- Labs: alternative words under the cursor and synonyms for a selected word (press 1–5, use ↓/↑ + Return, or click); optional floating accessory button; temporary 15-minute or 1-hour pause from the menu bar
 - Typing history encrypted at rest; optional sync between your Macs through iCloud Drive, end-to-end encrypted with a passphrase
-- About page with a GitHub release check; `localtype://settings/<page>`, `localtype://setup`, `localtype://history` links
+- About page with a GitHub release check; `localtype://settings/<page>`, `localtype://setup`, `localtype://models`, `localtype://history`, `localtype://toggle`, `localtype://pause[/minutes]`, and `localtype://resume` links
 - Per-app enable/disable, typo guard with suggested fixes, custom style instructions, optional clipboard context,
   optional local writing history for personalization, battery pausing, remappable shortcuts, local statistics
 - LocalType needs no account and collects no analytics. Model downloads and update checks use the network. Optional history sync uses iCloud Drive.

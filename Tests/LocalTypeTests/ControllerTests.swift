@@ -353,4 +353,101 @@ final class ControllerTests: IsolatedSettingsTestCase {
             XCTAssertTrue(editor.lists.isEmpty, prompt)
         }
     }
+
+    @MainActor
+    func testSecureInputBlocksSuggestionsAndDismissesActiveOverlay() async throws {
+        var secure = false
+        let editor = Editor("We should")
+        let controller = Controller(llm: editor, readContext: { editor.field }, readSelection: { editor.selection },
+                                    isSecureInput: { secure }, postEvent: editor.receive)
+        Settings.enabled = true
+        Settings.appRules = ["test.editor": true]
+        Settings.pauseOnBattery = false
+        Settings.batteryOnDemand = false
+        Settings.pauseLowPower = false
+        defer { controller.dismiss() }
+
+        controller.trigger()
+        try XCTUnwrap(editor.replies.first)(" check the report")
+        await drainMainQueue()
+        XCTAssertEqual(controller.suggestion, " check the report")
+
+        secure = true
+        controller.trigger(force: true)
+        XCTAssertNil(controller.suggestion)
+        XCTAssertEqual(editor.replies.count, 1)
+    }
+
+    @MainActor
+    func testGlobalTimedPauseBlocksSuggestionsUntilResumed() async throws {
+        let editor = Editor("We should")
+        let controller = controller(editor)
+        controller.pauseGlobally(for: 60)
+        XCTAssertTrue(controller.isTemporarilyPaused)
+        controller.trigger()
+        XCTAssertTrue(editor.replies.isEmpty)
+        controller.resumeGlobalPause()
+        XCTAssertFalse(controller.isTemporarilyPaused)
+        controller.trigger()
+        XCTAssertEqual(editor.replies.count, 1)
+    }
+
+    @MainActor
+    func testChoicesPanelSupportsArrowNavigationAndReturnAcceptance() async throws {
+        enableChoiceShortcuts()
+        let editor = Editor("We should")
+        let controller = controller(editor)
+        controller.trigger()
+        try XCTUnwrap(editor.replies.first)(" call")
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(0, in: controller, flags: .maskControl))
+        await drainMainQueue()
+        try XCTUnwrap(editor.lists.first)(["call", "review the notes", "check again"])
+        await drainMainQueue()
+        // Down twice selects "check again", Up once returns to "review the notes", Return inserts it.
+        XCTAssertTrue(try consumes(125, in: controller))
+        XCTAssertTrue(try consumes(125, in: controller))
+        XCTAssertTrue(try consumes(126, in: controller))
+        XCTAssertTrue(try consumes(36, in: controller))
+        await drainMainQueue()
+        XCTAssertEqual(editor.inserted, " review the notes")
+        XCTAssertNil(controller.suggestion)
+    }
+
+    @MainActor
+    func testInstructionWordsPreventFalseTypoGuard() {
+        let savedInstr = Settings.instructions
+        let savedRecord = Settings.recordWriting
+        defer { Settings.instructions = savedInstr; Settings.recordWriting = savedRecord }
+        Settings.instructions = "Working on ZxqvbnApp."
+        Settings.recordWriting = false
+        let editor = Editor("I opened ZxqvbnApp ")
+        let controller = controller(editor)
+        controller.trigger()
+        XCTAssertEqual(editor.replies.count, 1)
+    }
+
+    @MainActor
+    func testDismissingATypoFixWithEscapeIgnoresThatWordForTheSession() throws {
+        let editor = Editor("I will recieve ")
+        let controller = controller(editor)
+        controller.trigger()
+        XCTAssertEqual(controller.suggestion, "receive")
+        XCTAssertTrue(editor.replies.isEmpty)
+        XCTAssertTrue(try consumes(53, in: controller))
+        XCTAssertNil(controller.suggestion)
+        controller.trigger(force: true)
+        XCTAssertEqual(editor.replies.count, 1)
+    }
+
+    @MainActor
+    func testCustomVocabularySkipsTypoGuard() {
+        let saved = Settings.customVocabulary
+        defer { Settings.customVocabulary = saved }
+        Settings.customVocabulary = ["RecieveApp"]
+        let editor = Editor("I opened RecieveApp ")
+        let controller = controller(editor)
+        controller.trigger()
+        XCTAssertEqual(editor.replies.count, 1)
+    }
 }

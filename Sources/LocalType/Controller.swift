@@ -10,15 +10,22 @@ final class Controller {
     private let llm: SuggestionSource
     private let contextReader: (() -> FieldContext?)?
     private let selectionReader: (() -> AX.Selection?)?
+    private let isSecureInput: () -> Bool
     private let postEvent: (CGEvent) -> Void
 
     init(llm: SuggestionSource = LLM(), readContext: (() -> FieldContext?)? = nil,
          readSelection: (() -> AX.Selection?)? = nil,
+         isSecureInput: @escaping () -> Bool = { SecureInput.isEnabled },
          postEvent: @escaping (CGEvent) -> Void = { $0.post(tap: .cgSessionEventTap) }) {
         self.llm = llm
         self.contextReader = readContext
         self.selectionReader = readSelection
+        self.isSecureInput = isSecureInput
         self.postEvent = postEvent
+        choices.onSelect = { [weak self] index in
+            guard let self, self.choices.items.indices.contains(index) else { return }
+            _ = self.applyChoice(self.choices.items[index])
+        }
     }
 
     private func readContext() -> FieldContext? {
@@ -38,6 +45,10 @@ final class Controller {
     var finalSuggestion: String? { overlay.isVisible && !overlay.isPreview ? suggestion : nil }
     /// Set when the suggestion is a typo fix: delete `typo` characters, then type `suggestion`.
     private var fixDelete: Int?
+    /// Word currently being offered a typo fix; pressing Esc remembers it for this session.
+    private var fixWord: String?
+    /// Words whose typo fix the user dismissed with Esc in this session.
+    private var ignoredSessionTypos: Set<String> = []
     /// True when the typo fix was triggered after a trailing space (re-insert the space after fixing).
     private var fixTrailingSpace = false
     /// Set while an emoji suggestion is showing: matches, the selected one, and how many characters ":query" spans.
@@ -88,10 +99,16 @@ final class Controller {
             return Unmanaged.passUnretained(event)
         }
         if type == .leftMouseUp {   // a click or drag may have just selected a word (synonyms)
+            if choices.isVisible, choices.contains(cgPoint: event.location) {
+                return Unmanaged.passUnretained(event)
+            }
             DispatchQueue.main.async { self.scheduleSelectionCheck() }
             return Unmanaged.passUnretained(event)
         }
         if type != .keyDown {
+            if type == .leftMouseDown, choices.isVisible, choices.contains(cgPoint: event.location) {
+                return Unmanaged.passUnretained(event)
+            }
             ScreenContext.shared.screenMayHaveChanged()   // a click may open another chat, tab or message
             AX.invalidateDomainCache()
             Backdrop.invalidate()
@@ -106,6 +123,11 @@ final class Controller {
 
         if let k = Settings.keyToggleGlobal, k.matches(code: code, cgFlags: cg) {
             DispatchQueue.main.async {
+                if self.isTemporarilyPaused {
+                    self.resumeGlobalPause()
+                    StatusHUD.shared.show("LocalType Resumed", symbol: "text.cursor", accent: true)
+                    return
+                }
                 Settings.enabled.toggle()
                 StatusHUD.shared.show(Settings.enabled ? "LocalType Enabled" : "LocalType Paused",
                                       symbol: Settings.enabled ? "text.cursor" : "pause.circle",
@@ -113,7 +135,7 @@ final class Controller {
             }
             return nil
         }
-        guard Settings.enabled else { return Unmanaged.passUnretained(event) }
+        guard Settings.enabled, !isTemporarilyPaused else { return Unmanaged.passUnretained(event) }
 
         if let k = Settings.keyToggleApp, k.matches(code: code, cgFlags: cg) {
             DispatchQueue.main.async { self.toggleCurrentAppTemporarily() }
@@ -123,12 +145,22 @@ final class Controller {
             DispatchQueue.main.async { self.dismiss(); self.trigger(force: true) }
             return nil
         }
-        // A numbered list (alternatives or synonyms) is open: 1–n picks, Esc closes just the list.
+        // A numbered list (alternatives or synonyms) is open: 1–n or ↓/↑ + Return/Tab picks, Esc closes just the list.
         if choices.isVisible {
             let digits: [Int64: Int] = [18: 1, 19: 2, 20: 3, 21: 4, 23: 5]
             if flags.isEmpty, let n = digits[code], n <= choices.items.count {
                 // A stale menu must not swallow a digit meant for the new field.
                 if applyChoice(choices.items[n - 1]) { return nil }
+            }
+            if flags.isEmpty, code == 125 || code == 126 {
+                choices.moveSelection(delta: code == 125 ? 1 : -1)
+                return nil
+            }
+            if let idx = choices.selectedIndex, choices.items.indices.contains(idx) {
+                let confirm = (flags.isEmpty && (code == 36 || code == 76))
+                    || Settings.keyAcceptWord?.matches(code: code, cgFlags: cg) == true
+                    || Settings.keyAcceptAll?.matches(code: code, cgFlags: cg) == true
+                if confirm, applyChoice(choices.items[idx]) { return nil }
             }
             if code == 53 && flags.isEmpty {
                 closeChoices()
@@ -184,6 +216,7 @@ final class Controller {
                 return nil
             }
             if code == 53 && flags.isEmpty {   // Esc: clear the suggestion; the app doesn't see this press
+                if let dismissedTypo = fixWord { ignoredSessionTypos.insert(dismissedTypo.lowercased()) }
                 dismiss()
                 if Settings.escapePauses { pausedUntil = Date().addingTimeInterval(5) }
                 return nil
@@ -229,7 +262,34 @@ final class Controller {
     // MARK: Per-app temporary override
 
     private var pausedUntil = Date.distantPast
+    private(set) var globalPauseUntil = Date.distantPast
+    private var globalResumeWork: DispatchWorkItem?
     private var overrides: [String: (enabled: Bool, until: Date)] = [:]
+
+    var isTemporarilyPaused: Bool { globalPauseUntil > Date() }
+
+    func pauseGlobally(for seconds: TimeInterval) {
+        globalResumeWork?.cancel()
+        guard seconds > 0 else { resumeGlobalPause(); return }
+        globalPauseUntil = Date().addingTimeInterval(seconds)
+        dismiss()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.globalPauseUntil = .distantPast
+            self.globalResumeWork = nil
+            NotificationCenter.default.post(name: .settingsChanged, object: nil)
+        }
+        globalResumeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+        NotificationCenter.default.post(name: .settingsChanged, object: nil)
+    }
+
+    func resumeGlobalPause() {
+        globalResumeWork?.cancel()
+        globalResumeWork = nil
+        globalPauseUntil = .distantPast
+        NotificationCenter.default.post(name: .settingsChanged, object: nil)
+    }
 
     func isAllowed(_ bundleID: String?, domain: String? = nil) -> Bool {
         if let id = bundleID, let o = overrides[id] {
@@ -293,6 +353,14 @@ final class Controller {
     }
 
     func trigger(force: Bool = false) {
+        guard !isSecureInput() else {
+            resetWritingContext()
+            return
+        }
+        guard !isTemporarilyPaused || force else {
+            resetWritingContext()
+            return
+        }
         guard Date() >= pausedUntil || force else { return }
         guard Settings.enabled, let ctx = readContext(), isAllowed(ctx.bundleID, domain: ctx.domain) else {
             resetWritingContext()
@@ -341,18 +409,27 @@ final class Controller {
         if Settings.pauseOnBattery, Controller.onBattery { return }
         if Settings.batteryOnDemand, !force, Controller.onBattery { return }
 
-        if Settings.typoGuard, let match = Controller.detectTypo(in: ctx.prefix) {
-            if Settings.suggestFixes, let fix = match.fix {
-                suggestion = fix
-                fixDelete = match.deleteCount
-                fixTrailingSpace = match.trailingSpace
-                anchorRect = ctx.caretRect
-                let length = match.word.utf16.count
-                let start = ctx.caretIndex - length - (match.trailingSpace ? 1 : 0)
-                let typoRect = ctx.isPractice ? nil : AX.screenRect(ctx.element, location: start, length: length)
-                overlay.show(fix, at: ctx.caretRect, isFix: true, typo: typoRect)
+        if Settings.typoGuard {
+            let knownVocab = Set(Settings.knownVocabulary(bundleID: ctx.bundleID, domain: ctx.domain).map { $0.lowercased() })
+            let isKnown: (String) -> Bool = { word in
+                let lower = word.lowercased()
+                return self.ignoredSessionTypos.contains(lower) || knownVocab.contains(lower)
+                    || (Settings.recordWriting && History.shared.knowsWord(word))
             }
-            return
+            if let match = Controller.detectTypo(in: ctx.prefix, knownWord: isKnown) {
+                if Settings.suggestFixes, let fix = match.fix {
+                    suggestion = fix
+                    fixDelete = match.deleteCount
+                    fixWord = match.word
+                    fixTrailingSpace = match.trailingSpace
+                    anchorRect = ctx.caretRect
+                    let length = match.word.utf16.count
+                    let start = ctx.caretIndex - length - (match.trailingSpace ? 1 : 0)
+                    let typoRect = ctx.isPractice ? nil : AX.screenRect(ctx.element, location: start, length: length)
+                    overlay.show(fix, at: ctx.caretRect, isFix: true, typo: typoRect)
+                }
+                return
+            }
         }
         guard Settings.screenAllowed(bundleID: ctx.bundleID, domain: ctx.domain), !ctx.isPractice else {
             return suggest(ctx, screen: nil, generation: gen)
@@ -374,6 +451,7 @@ final class Controller {
             guard gen == generation, !finished else { return }
             finished = final
             var text = raw.map { Controller.clean($0, prefix: ctx.prefix, suffix: ctx.suffix) } ?? ""
+            text = ChatCompletion.matchTypography(text, prefix: ctx.prefix, bundleID: ctx.bundleID)
             if Settings.currentWordOnly {
                 text = ChatCompletion.stripSuffixOverlap(Controller.restOfWord(text, after: ctx.prefix), suffix: ctx.suffix)
             }
@@ -610,6 +688,7 @@ final class Controller {
         countedAcceptance = false
         pendingInsertions.removeAll()
         fixDelete = nil
+        fixWord = nil
         fixTrailingSpace = false
         emoji = nil
         overlay.hide()
@@ -796,10 +875,23 @@ final class Controller {
         keepRemainder(rest, advancedBy: take, afterMs: 85, rescheduleOnMismatch: false)
     }
 
-    /// Returns the remaining suggestion after typing `typed`, or nil if `typed` does not match its start.
+    /// Returns the remaining suggestion after typing `typed`, matching straight and curly quotes equivalently.
     static func advanceSuggestion(_ suggestion: String, typed: String) -> String? {
-        guard !typed.isEmpty, suggestion.hasPrefix(typed) else { return nil }
-        return String(suggestion.dropFirst(typed.count))
+        guard !typed.isEmpty else { return nil }
+        if suggestion.hasPrefix(typed) { return String(suggestion.dropFirst(typed.count)) }
+        func norm(_ c: Character) -> Character {
+            switch c {
+            case "’", "‘": return "'"
+            case "“", "”": return "\""
+            default: return c
+            }
+        }
+        var idx = suggestion.startIndex
+        for ch in typed {
+            guard idx < suggestion.endIndex, norm(suggestion[idx]) == norm(ch) else { return nil }
+            idx = suggestion.index(after: idx)
+        }
+        return String(suggestion[idx...])
     }
 
     private static func typedString(from event: CGEvent) -> String? {
@@ -832,6 +924,7 @@ final class Controller {
         let gen = generation
         llm.cancel()
         fixDelete = nil
+        fixWord = nil
         fixTrailingSpace = false
         emoji = nil
         suggestion = rest

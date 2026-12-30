@@ -498,6 +498,11 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--selftest-pro
         ("T3 Code", "It still doesn't work.", nil, ["en", "writer", "avoid:apologize|your frustration|sorry to hear"]),
         ("T3 Code", "Can you fix this", nil, ["en", "writer", "avoid:i can|i will|i'll|happy to"]),
         ("T3 Code", "Please review this code", nil, ["en", "writer", "avoid:here is|i can|i will|i'll|happy to"]),
+        ("T3 Code", "Can you refactor this function to", nil, ["en", "starts: "]),
+        ("T3 Code", "Fix the bug where the cache", nil, ["en", "starts: "]),
+        ("Google Chrome on github.com", "In this PR, I updated the", nil, ["en", "starts: "]),
+        ("T3 Code", "When I run swift test, it", nil, ["en", "starts: "]),
+        ("T3 Code", "¿Puedes revisar este código para", nil, ["es", "starts: "]),
         // An unrelated message in the same window must not change the writer's subject.
         ("Messages", "How are you?", "Are you still coming to the pizza party on Friday?", ["en", "writer", "avoid:pizza|friday|party|thanks for asking"]),
         ("Messages", "Can you call me back?", "Can you email me the budget report?", ["en", "writer", "avoid:call you|report|budget"]),

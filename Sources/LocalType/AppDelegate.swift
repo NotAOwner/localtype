@@ -4,9 +4,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
     private let statusLine = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let toggle = NSMenuItem(title: "Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
+    private let pauseItem = NSMenuItem(title: "Pause Temporarily", action: nil, keyEquivalent: "")
+    private let pauseSubmenu = NSMenu()
     private let perApp = NSMenuItem(title: "", action: #selector(toggleFrontmostApp), keyEquivalent: "")
     private let perSite = NSMenuItem(title: "", action: #selector(toggleFrontmostSite), keyEquivalent: "")
+    private let perInstructions = NSMenuItem(title: "", action: #selector(editFrontmostInstructions), keyEquivalent: "")
     private var frontmostDomain: String?
+    private var frontmostName: String?
     private let models = NSMenuItem(title: "Models…", action: #selector(openModels), keyEquivalent: "m")
     private let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
     private let setup = NSMenuItem(title: "Setup…", action: #selector(openSetup), keyEquivalent: "")
@@ -16,11 +20,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wasEnabled = Settings.enabled
     private var permissionTimer: Timer?
     private var frontmostID: String?
+    private var baseStatus: (text: String, ok: Bool?, fix: (title: String, action: Selector)?)?
     private let preload: (URL, @escaping (Error?) -> Void) -> Void
+    private let secureInputOwner: () -> String?
+    private let controller: Controller
     private var preparation = 0
 
-    init(preload: @escaping (URL, @escaping (Error?) -> Void) -> Void = CoreAIEngine.shared.preload) {
+    init(preload: @escaping (URL, @escaping (Error?) -> Void) -> Void = CoreAIEngine.shared.preload,
+         secureInputOwner: @escaping () -> String? = SecureInput.activeOwner,
+         controller: Controller = .shared) {
         self.preload = preload
+        self.secureInputOwner = secureInputOwner
+        self.controller = controller
         super.init()
     }
 
@@ -33,8 +44,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         today.isEnabled = false
         m.addItem(today)
         m.addItem(.separator())
-        for i in [toggle, perApp, perSite, models, settings, setup] { i.target = self; m.addItem(i) }
-        let symbols: [(NSMenuItem, String)] = [(toggle, "power"), (perApp, "app.dashed"), (perSite, "globe"), (models, "cpu"),
+        pauseSubmenu.removeAllItems()
+        let p15 = NSMenuItem(title: "For 15 Minutes", action: #selector(pause15Minutes), keyEquivalent: "")
+        let p60 = NSMenuItem(title: "For 1 Hour", action: #selector(pause1Hour), keyEquivalent: "")
+        for p in [p15, p60] { p.target = self; pauseSubmenu.addItem(p) }
+        pauseItem.submenu = pauseSubmenu
+        for i in [toggle, pauseItem, perApp, perSite, perInstructions, models, settings, setup] { i.target = self; m.addItem(i) }
+        let symbols: [(NSMenuItem, String)] = [(toggle, "power"), (pauseItem, "pause.circle"), (perApp, "app.dashed"),
+                                               (perSite, "globe"), (perInstructions, "text.quote"), (models, "cpu"),
                                                (settings, "gearshape"), (setup, "checkmark.seal"), (update, "arrow.down.circle")]
         for (i, sym) in symbols { i.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil) }
         update.target = self
@@ -114,8 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refresh() {
         toggle.state = Settings.enabled ? .on : .off
-        item.button?.appearsDisabled = !Settings.enabled
-        item.isVisible = Settings.showMenuBarIcon
+        item?.button?.appearsDisabled = !Settings.enabled || controller.isTemporarilyPaused
+        item?.isVisible = Settings.showMenuBarIcon
     }
 
     // Frontmost app is unchanged while our menu is open (we're an accessory app).
@@ -127,13 +144,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateMenu(words: Int, bundleID: String?, name: String?, domain: String?) {
         toggle.state = Settings.enabled ? .on : .off
+        if Settings.enabled, let owner = secureInputOwner() {
+            let label = owner.isEmpty ? "Paused · Secure Input active" : "Paused · Secure Input in \(owner)"
+            renderStatus(label, ok: false, fix: ("Details…", #selector(openSetupSettings)))
+        } else if Settings.enabled && controller.isTemporarilyPaused {
+            let until = DateFormatter.localizedString(from: controller.globalPauseUntil, dateStyle: .none, timeStyle: .short)
+            renderStatus("Paused until \(until)", ok: nil, fix: ("Resume", #selector(resumePause)))
+        } else if let baseStatus {
+            renderStatus(baseStatus.text, ok: baseStatus.ok, fix: baseStatus.fix)
+        }
+        if !Settings.enabled {
+            pauseItem.isHidden = true
+        } else if controller.isTemporarilyPaused {
+            pauseItem.isHidden = false
+            pauseItem.title = "Resume Suggestions"
+            pauseItem.submenu = nil
+            pauseItem.action = #selector(resumePause)
+        } else {
+            pauseItem.isHidden = false
+            pauseItem.title = "Pause Temporarily"
+            pauseItem.submenu = pauseSubmenu
+            pauseItem.action = nil
+        }
         today.isHidden = words == 0
         today.attributedTitle = NSAttributedString(string: "Today: \(words) word\(words == 1 ? "" : "s") typed for you",
             attributes: [.foregroundColor: LT.Palette.inkMuted, .font: NSFont.menuFont(ofSize: 0)])
         frontmostID = bundleID
+        frontmostName = name
         if let id = frontmostID, let name {
             perApp.isHidden = false
-            if let temp = Controller.shared.temporaryOverride(for: id) {
+            if let temp = controller.temporaryOverride(for: id) {
                 perApp.title = temp ? "Disable in \(name) (enabled temporarily)" : "Enable in \(name) (paused for 5 min)"
             } else {
                 perApp.title = Settings.allowed(bundleID: id) ? "Disable in \(name)" : "Enable in \(name)"
@@ -148,8 +188,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let site = Settings.domainRule(for: domain)?.domain ?? domain
             perSite.isHidden = false
             perSite.title = Settings.allowed(bundleID: frontmostID, domain: domain) ? "Disable on \(site)" : "Enable on \(site)"
+            let hasInstr = Settings.domainInstructions[site]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            perInstructions.isHidden = false
+            perInstructions.title = hasInstr ? "Edit Instructions for \(site)…" : "Instructions for \(site)…"
         } else {
             perSite.isHidden = true
+            if let id = frontmostID, let name, !blocked {
+                let hasInstr = Settings.appInstructions[id]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                perInstructions.isHidden = false
+                perInstructions.title = hasInstr ? "Edit Instructions for \(name)…" : "Instructions for \(name)…"
+            } else {
+                perInstructions.isHidden = true
+            }
+        }
+    }
+
+    @objc private func pause15Minutes() {
+        controller.pauseGlobally(for: 15 * 60)
+        StatusHUD.shared.show("LocalType Paused (15 min)", symbol: "pause.circle", accent: false)
+    }
+
+    @objc private func pause1Hour() {
+        controller.pauseGlobally(for: 60 * 60)
+        StatusHUD.shared.show("LocalType Paused (1 hr)", symbol: "pause.circle", accent: false)
+    }
+
+    @objc private func resumePause() {
+        controller.resumeGlobalPause()
+        StatusHUD.shared.show("LocalType Resumed", symbol: "text.cursor", accent: true)
+    }
+
+    @objc private func openSetupSettings() { SettingsWindow.shared.show(page: "Setup") }
+
+    @objc private func editFrontmostInstructions() {
+        if let domain = frontmostDomain {
+            let site = Settings.domainRule(for: domain)?.domain ?? domain
+            let current = Settings.domainInstructions[site] ?? ""
+            SettingsWindow.editCustomInstructions(for: site, current: current) { text in
+                var dict = Settings.domainInstructions
+                dict[site] = text.isEmpty ? nil : text
+                Settings.domainInstructions = dict
+            }
+        } else if let id = frontmostID, let name = frontmostName {
+            let current = Settings.appInstructions[id] ?? ""
+            SettingsWindow.editCustomInstructions(for: name, current: current) { text in
+                var dict = Settings.appInstructions
+                dict[id] = text.isEmpty ? nil : text
+                Settings.appInstructions = dict
+            }
         }
     }
 
@@ -161,18 +247,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Settings.domainRules = rules
     }
 
-    @objc private func toggleEnabled() { Settings.enabled.toggle() }
+    @objc private func toggleEnabled() {
+        if controller.isTemporarilyPaused {
+            controller.resumeGlobalPause()
+            return
+        }
+        Settings.enabled.toggle()
+    }
 
     @objc private func toggleFrontmostApp() {
         guard let id = frontmostID else { return }
-        let next = !Controller.shared.isAllowed(id)
-        Controller.shared.clearOverride(for: id)
+        let next = !controller.isAllowed(id)
+        controller.clearOverride(for: id)
         var rules = Settings.appRules
         rules[id] = next
         Settings.appRules = rules
     }
 
-    /// localtype://settings/<page>, localtype://setup, localtype://models, localtype://history, localtype://toggle
+    /// localtype://settings/<page>, localtype://setup, localtype://models, localtype://history,
+    /// localtype://toggle, localtype://pause[/minutes], localtype://resume
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls where url.scheme == "localtype" {
             let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -180,7 +273,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case "setup": OnboardingWindow.shared.show()
             case "models": ModelsWindow.shared.show()
             case "history": HistoryWindow.shared.show()
-            case "toggle": Settings.enabled.toggle()
+            case "toggle":
+                if controller.isTemporarilyPaused { controller.resumeGlobalPause() }
+                else { Settings.enabled.toggle() }
+            case "pause":
+                let minutes = min(max(Int(path) ?? 15, 1), 24 * 60)
+                controller.pauseGlobally(for: TimeInterval(minutes * 60))
+            case "resume":
+                controller.resumeGlobalPause()
             default: SettingsWindow.shared.show(page: path.isEmpty ? "General" : path.removingPercentEncoding ?? path)
             }
         }
@@ -236,6 +336,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Status line at the top of the menu: a colored dot (green ready, orange needs attention, gray working) and text.
     /// When something needs fixing, `fix` is what clicking the line does, named after the text in the accent color.
     private func setStatus(_ text: String, ok: Bool?, fix: (title: String, action: Selector)? = nil) {
+        baseStatus = (text, ok, fix)
+        renderStatus(text, ok: ok, fix: fix)
+    }
+
+    private func renderStatus(_ text: String, ok: Bool?, fix: (title: String, action: Selector)? = nil) {
         let color: NSColor = ok == true ? LT.Palette.success : ok == false ? LT.Palette.warning : LT.Palette.inkMuted
         let s = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color, .font: NSFont.menuFont(ofSize: 11)])
         s.append(NSAttributedString(string: text, attributes: [.foregroundColor: LT.Palette.inkMuted,

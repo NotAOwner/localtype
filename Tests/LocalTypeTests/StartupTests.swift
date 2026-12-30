@@ -205,4 +205,58 @@ final class StartupTests: IsolatedSettingsTestCase {
             XCTAssertEqual(stack.customSpacing(after: title), LT.Space.sm)
         }
     }
+
+    @MainActor
+    func testSecureInputTimedPauseAndQuickInstructionsInMenu() throws {
+        _ = NSApplication.shared
+        XCTAssertEqual(SecureInput.ownerPID(in: [["kCGSSessionSecureInputPID": NSNumber(value: 4242)]]), 4242)
+        XCTAssertNil(SecureInput.ownerPID(in: [["kCGSSessionSecureInputPID": NSNumber(value: 0)]]))
+        XCTAssertNil(SecureInput.ownerPID(in: nil))
+
+        var secureOwner: String? = "Terminal"
+        let ctrl = Controller(readContext: { nil }, readSelection: { nil }, isSecureInput: { secureOwner != nil })
+        let delegate = AppDelegate(preload: { _, done in done(nil) }, secureInputOwner: { secureOwner }, controller: ctrl)
+        let menu = delegate.makeMenu()
+        menu.delegate = nil
+        let status = try XCTUnwrap(menu.items.first)
+        func statusText() -> String { status.attributedTitle?.string ?? "" }
+
+        Settings.enabled = true
+        Settings.appRules = ["test.editor": true]
+        Settings.appInstructions = [:]
+        Settings.domainInstructions = [:]
+        delegate.startWhenTrusted(prompt: false) { _ in true }
+        delegate.updateMenu(words: 0, bundleID: "test.editor", name: "Editor", domain: nil)
+        XCTAssertTrue(statusText().contains("Secure Input in Terminal"))
+        XCTAssertNotNil(menu.item(withTitle: "Instructions for Editor…"))
+
+        Settings.appInstructions = ["test.editor": "Keep replies concise."]
+        secureOwner = nil
+        ctrl.pauseGlobally(for: 900)
+        delegate.updateMenu(words: 0, bundleID: "test.editor", name: "Editor", domain: nil)
+        XCTAssertTrue(statusText().contains("Paused until"))
+        XCTAssertTrue(statusText().contains("Resume"))
+        XCTAssertNotNil(menu.item(withTitle: "Edit Instructions for Editor…"))
+        let resume = try XCTUnwrap(menu.item(withTitle: "Resume Suggestions"))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(resume.action), to: resume.target, from: resume))
+        XCTAssertFalse(ctrl.isTemporarilyPaused)
+
+        Settings.domainInstructions = ["mail.example.test": "Formal tone."]
+        delegate.updateMenu(words: 0, bundleID: "test.editor", name: "Editor", domain: "mail.example.test")
+        XCTAssertNotNil(menu.item(withTitle: "Edit Instructions for mail.example.test…"))
+
+        delegate.updateMenu(words: 0, bundleID: "com.apple.Passwords", name: "Passwords", domain: nil)
+        XCTAssertTrue(menu.items.filter { $0.title.contains("Instructions") }.allSatisfy(\.isHidden))
+
+        let app = NSApplication.shared
+        delegate.application(app, open: [try XCTUnwrap(URL(string: "localtype://pause/30"))])
+        XCTAssertTrue(ctrl.isTemporarilyPaused)
+        delegate.application(app, open: [try XCTUnwrap(URL(string: "localtype://resume"))])
+        XCTAssertFalse(ctrl.isTemporarilyPaused)
+        delegate.application(app, open: [try XCTUnwrap(URL(string: "localtype://pause"))])
+        XCTAssertTrue(ctrl.isTemporarilyPaused)
+        delegate.application(app, open: [try XCTUnwrap(URL(string: "localtype://toggle"))])
+        XCTAssertFalse(ctrl.isTemporarilyPaused)
+        XCTAssertTrue(Settings.enabled)
+    }
 }
