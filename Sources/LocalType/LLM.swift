@@ -22,13 +22,18 @@ final class LLM: SuggestionSource {
         }
     }
 
+    private static let listPrefixRegex = try? NSRegularExpression(pattern: #"^(\d{1,2}[.)]|[-*•])\s+"#)
+
     /// One option per line; drops numbering, bullets, quotes, blanks and duplicates.
     static func parseList(_ text: String, count: Int) -> [String] {
         guard count > 0 else { return [] }
         var seen = Set<String>(), out: [String] = []
         for raw in text.split(whereSeparator: \.isNewline) {
             var line = raw.trimmingCharacters(in: .whitespaces)
-            if let r = line.range(of: #"^(\d{1,2}[.)]|[-*•])\s+"#, options: .regularExpression) { line.removeSubrange(r) }
+            if let m = listPrefixRegex?.firstMatch(in: line, range: NSRange(location: 0, length: line.utf16.count)),
+               let r = Range(m.range, in: line) {
+                line.removeSubrange(r)
+            }
             line = line.trimmingCharacters(in: CharacterSet(charactersIn: " \"'“”‘’`‸"))
             guard !line.isEmpty, line.count <= 40, seen.insert(line.lowercased()).inserted else { continue }
             out.append(line)
@@ -46,20 +51,24 @@ final class LLM: SuggestionSource {
                   screen: String? = nil, preview: ((String) -> Void)? = nil,
                   completion: @escaping (String?) -> Void) {
         let generation = CoreAIEngine.shared.advance(.completion)
+        guard !SensitiveText.containsCredential(before: prefix, after: suffix) else { return completion("") }
         let appRule = Settings.instruction(for: bundleID, domain: domain)
         let profile = [appRule, Settings.instructions].compactMap { $0 }.joined(separator: "\n")
         if let known = ChatCompletion.signature(after: prefix, suffix: suffix, profile: profile)
-            ?? ChatCompletion.amount(after: prefix, suffix: suffix) {
+            ?? ChatCompletion.amount(after: prefix, suffix: suffix)
+            ?? ChatCompletion.profileDetail(after: prefix, suffix: suffix, profile: profile) {
             return completion(known)
         }
         guard let url = ModelStore.inferenceURL else { return completion(nil) }
         let maxTokens = Settings.effectiveMaxTokens(bundleID: bundleID, domain: domain)
         // Read the pasteboard and the writer's preferences before leaving the main thread.
         var clipboard = ""
-        if Settings.useClipboard,
-           let clip = Self.safeClipboardText(types: NSPasteboard.general.types,
-                                             text: NSPasteboard.general.string(forType: .string)) {
-            clipboard = "[Clipboard: \(clip)]\n"
+        if Settings.useClipboard {
+            let board = NSPasteboard.general
+            if let clip = Self.safeClipboardText(types: board.types, text: board.string(forType: .string),
+                                                 changeCount: { board.changeCount }) {
+                clipboard = "[Clipboard: \(clip)]\n"
+            }
         }
         var dynamic = ""
         if Settings.recordWriting {
@@ -67,18 +76,19 @@ final class LLM: SuggestionSource {
             let ex = History.shared.relevant(to: prefix, app: bundleID, domain: domain, limit: n)
             if !ex.isEmpty { dynamic += "[The user's own phrasing: " + ex.map { "\"\($0)\"" }.joined(separator: " ") + "]\n" }
         }
-        var extraWords = Settings.knownVocabulary(bundleID: bundleID, domain: domain)
-        if Settings.recordWriting, prefix.last?.isLetter == true {
-            let tail = String(prefix.reversed().prefix { $0.isLetter }.reversed())
-            if tail.count >= 2 { extraWords.append(contentsOf: History.shared.completions(of: tail, limit: 6)) }
+        let vocabulary = Settings.knownVocabulary(bundleID: bundleID, domain: domain)
+        var recorded: [String] = []
+        if Settings.recordWriting, let tail = ChatCompletion.wordTail(in: prefix) {
+            recorded = History.shared.completions(of: tail, limit: 6)
         }
-        dynamic += ChatCompletion.unfinishedWordHint(prefix, extraWords: extraWords) ?? ""
+        dynamic += ChatCompletion.unfinishedWordHint(prefix, extraWords: vocabulary, recordedWords: recorded) ?? ""
+        let extraWords = vocabulary + recorded
         // Snapshot the screen-cache generation before leaving the main thread so an invalidated capture
         // cannot be processed or restored into `ScreenContext`'s cache by a queued background task.
         let screenGen = screen == nil ? nil : ScreenContext.currentMessageCacheGeneration
         // Loading a language tagger for the first screen can take longer than the interval between keystrokes.
         // The reserved generation prevents this work from superseding a newer request.
-        let submit = { [clipboard, dynamic, appRule, profile, extraWords, screenGen] in
+        let submit = { [clipboard, dynamic, appRule, extraWords, screenGen] in
             var stable = appName.map { "[Writing in \($0)]\n" } ?? ""
             if let appRule {
                 stable += "[Instructions for this app: \(appRule)]\n"
@@ -88,8 +98,10 @@ final class LLM: SuggestionSource {
                 stable += "[On screen:\n\(background.text)]\n[Latest message on screen: \(background.latest)]\n"
                 cue = ScreenContext.replyCue(for: prefix, latest: background.latest, screen: background.text)
             }
+            // The active chat may have changed while the language tagger was loading.
+            if let screenGen, screenGen != ScreenContext.currentMessageCacheGeneration { return completion("") }
             stable += clipboard
-            if let known = ChatCompletion.personalDetail(after: prefix, suffix: suffix, profile: profile, context: stable) {
+            if let known = ChatCompletion.timeRestriction(after: prefix, context: stable) {
                 return completion(known)
             }
             let header = stable + dynamic + cue
@@ -104,6 +116,7 @@ final class LLM: SuggestionSource {
     static func complete(url: URL, context: String, stableContext: String? = nil, prefix: String, suffix: String = "",
                          maxTokens: Int, preview: ((String) -> Void)? = nil, completion: @escaping (String?) -> Void) {
         let generation = CoreAIEngine.shared.advance(.completion)
+        guard !SensitiveText.containsCredential(before: prefix, after: suffix) else { return completion("") }
         if let known = ChatCompletion.signature(after: prefix, suffix: suffix, profile: Settings.instructions)
             ?? ChatCompletion.amount(after: prefix, suffix: suffix)
             ?? ChatCompletion.personalDetail(after: prefix, suffix: suffix, profile: Settings.instructions, context: context) {
@@ -122,18 +135,22 @@ final class LLM: SuggestionSource {
     ]
 
     /// Returns clipboard text safe to include as prompt context, skipping password-manager markers and secret tokens.
-    static func safeClipboardText(types: [NSPasteboard.PasteboardType]?, text: String?) -> String? {
-        if let types, types.contains(where: { concealedPasteboardTypes.contains($0.rawValue) }) { return nil }
-        guard let text else { return nil }
+    static func safeClipboardText(types: @autoclosure () -> [NSPasteboard.PasteboardType]?,
+                                  text: @autoclosure () -> String?, changeCount: () -> Int = { 0 }) -> String? {
+        // Check the markers before asking a pasteboard owner for its text. A new copy can arrive at either read.
+        let version = changeCount()
+        guard let types = types(), types.contains(.string),
+              !types.contains(where: { concealedPasteboardTypes.contains($0.rawValue) }),
+              changeCount() == version, let text = text(), changeCount() == version else { return nil }
+        // Screen the whole note for secrets, but skip large documents on the typing thread.
+        guard text.utf8.count <= 64 * 1024 else { return nil }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
         guard !clean.isEmpty, !looksLikeSecret(clean) else { return nil }
         return String(clean.prefix(400))
     }
 
     static func looksLikeSecret(_ text: String) -> Bool {
-        if text.range(of: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"#, options: .regularExpression) != nil { return true }
-        let tokenPatterns = #"(?:^|[\s=:,"'])(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"#
-        if text.range(of: tokenPatterns, options: .regularExpression) != nil { return true }
+        if SensitiveText.containsCredential(text) { return true }
         if !text.contains(where: \.isWhitespace), text.count >= 12, text.count <= 128,
            !text.contains("://"), !text.hasPrefix("/"), !text.hasPrefix("~"),
            !(text.contains("@") && text.contains(".")) {
@@ -238,6 +255,14 @@ final class LLM: SuggestionSource {
         #"estou aqui( para)?"#,
     ].joined(separator: "|") + #")$"#
 
+    private static let previewBlockedOpeningRegex = try? NSRegularExpression(pattern: previewBlockedOpening)
+    private static let previewIncompleteOpeningRegex = try? NSRegularExpression(pattern: previewIncompleteOpening)
+
+    private static func matches(_ regex: NSRegularExpression?, _ text: String) -> Bool {
+        guard let regex else { return false }
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
+    }
+
     private static func stripRTLMarks(_ text: String) -> String {
         String(text.unicodeScalars.filter { s in
             !((0x0591...0x05C7).contains(s.value) || (0x064B...0x065F).contains(s.value) || s.value == 0x0670)
@@ -255,9 +280,9 @@ final class LLM: SuggestionSource {
             .joined(separator: " ")
         guard !clean.isEmpty else { return false }
         let unpunctuated = clean.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?؟،"))
-        return clean.range(of: previewBlockedOpening, options: .regularExpression) != nil
-            || unpunctuated.range(of: previewBlockedOpening, options: .regularExpression) != nil
-            || unpunctuated.range(of: previewIncompleteOpening, options: .regularExpression) != nil
+        return matches(previewBlockedOpeningRegex, clean)
+            || matches(previewBlockedOpeningRegex, unpunctuated)
+            || matches(previewIncompleteOpeningRegex, unpunctuated)
     }
 
     private static func isPartialPrefixEcho(_ partial: String, prefix: String) -> Bool {

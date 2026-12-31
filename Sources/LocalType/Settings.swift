@@ -5,15 +5,36 @@ extension Notification.Name {
     static let settingsChanged = Notification.Name("LocalTypeSettingsChanged")
 }
 
+/// Command-line checks and unit tests can change settings without writing a preferences file.
+final class SessionPreferences: UserDefaults {
+    private let lock = NSLock()
+    private var values: [String: Any]
+    private let fallback: UserDefaults?
+
+    init(_ initial: [String: Any] = [:], fallback: UserDefaults? = nil) {
+        values = initial
+        self.fallback = fallback
+        super.init(suiteName: nil)!
+    }
+
+    override func object(forKey key: String) -> Any? {
+        lock.withLock { values[key] } ?? fallback?.object(forKey: key)
+    }
+    override func set(_ value: Any?, forKey key: String) { lock.withLock { values[key] = value } }
+    override func removeObject(forKey key: String) { set(nil, forKey: key) }
+}
+
 enum Settings {
-    // The full test runner supplies a temporary model directory. Use a separate preference domain as well.
     static var preferences: UserDefaults = {
+        guard CommandLine.arguments.dropFirst().first?.hasPrefix("--selftest") == true else { return .standard }
         let env = ProcessInfo.processInfo.environment
-        guard CommandLine.arguments.dropFirst().first?.hasPrefix("--selftest") == true,
-              env["LOCALTYPE_SUPPORT_DIR"] != nil, let model = env["LOCALTYPE_TEST_MODEL"] else { return .standard }
-        let defaults = UserDefaults(suiteName: "LocalType.tests.\(UUID().uuidString)")!
-        defaults.register(defaults: ["coreAIModel": model, "instructions": "My name is Alex.", "pauseLowPower": false])
-        return defaults
+        guard env["LOCALTYPE_SUPPORT_DIR"] != nil, let model = env["LOCALTYPE_TEST_MODEL"] else {
+            return SessionPreferences(fallback: .standard)
+        }
+        // The automated runner uses only its temporary model, synthetic profile and explicit command-line overrides.
+        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        return SessionPreferences(arguments.merging(["coreAIModel": model, "instructions": "My name is Alex.",
+                                                     "pauseLowPower": false]) { given, _ in given })
     }()
     private static var d: UserDefaults { preferences }
 

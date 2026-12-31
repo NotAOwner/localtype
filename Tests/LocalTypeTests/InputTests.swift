@@ -53,6 +53,48 @@ final class InputTests: IsolatedSettingsTestCase {
         first.performClick(nil)
         window.close()
         XCTAssertFalse(ShortcutRecorder.isRecording)
+
+        first.performClick(nil)
+        XCTAssertTrue(ShortcutRecorder.isRecording)
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        XCTAssertFalse(ShortcutRecorder.isRecording)
+
+        first.performClick(nil)
+        XCTAssertTrue(ShortcutRecorder.isRecording)
+        NotificationCenter.default.post(name: NSWindow.willMiniaturizeNotification, object: window)
+        XCTAssertFalse(ShortcutRecorder.isRecording)
+
+        first.performClick(nil)
+        XCTAssertTrue(ShortcutRecorder.isRecording)
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        XCTAssertFalse(ShortcutRecorder.isRecording)
+        XCTAssertEqual(first.title, "Record Shortcut")
+    }
+
+    @MainActor
+    func testShortcutParsingMasksFlagsLabelsFunctionKeysAndRequiresModifiersWhenConfigured() throws {
+        _ = NSApplication.shared
+        // Stray non-modifier bits in persisted flags must be masked out so matching still works.
+        let parsed = try XCTUnwrap(Shortcut("8|\(NSEvent.ModifierFlags([.control, .option, .numericPad, .capsLock]).rawValue)|C"))
+        XCTAssertEqual(parsed.flags, NSEvent.ModifierFlags([.control, .option]).rawValue)
+        XCTAssertTrue(parsed.matches(code: 8, cgFlags: [.maskControl, .maskAlternate]))
+
+        XCTAssertEqual(Shortcut.label(for: 96, charactersIgnoringModifiers: "\u{F708}"), "F5")
+        XCTAssertEqual(Shortcut.label(for: 117, charactersIgnoringModifiers: "\u{F728}"), "⌦")
+        XCTAssertEqual(Shortcut.label(for: 115, charactersIgnoringModifiers: "\u{F729}"), "↖")
+        XCTAssertEqual(Shortcut.label(for: 14, charactersIgnoringModifiers: ""), "Key 14")
+
+        let recorder = ShortcutRecorder()
+        recorder.requiresModifiers = true
+        var recorded: Shortcut?
+        recorder.onChange = { recorded = $0 }
+        // Bare printable key must be rejected for global shortcuts, while function keys and modifier combos succeed.
+        recorder.acceptRecordedKey(code: 0, flags: [], charactersIgnoringModifiers: "a")
+        XCTAssertNil(recorded)
+        recorder.acceptRecordedKey(code: 96, flags: [], charactersIgnoringModifiers: "\u{F708}")
+        XCTAssertEqual(recorded?.label, "F5")
+        recorder.acceptRecordedKey(code: 0, flags: [.command, .shift], charactersIgnoringModifiers: "a")
+        XCTAssertEqual(recorded?.display, "⇧⌘A")
     }
 
     func testEmojiDetectionIgnoresURLsLabelsAndTimes() {
@@ -115,6 +157,32 @@ final class InputTests: IsolatedSettingsTestCase {
                 XCTAssertEqual(three.word.trimmingCharacters(in: .whitespaces), punctuation == 2 ? "e-mail," : "e-mail")
                 XCTAssertEqual(one.word + two.word + three.word + three.rest, text)
             }
+        }
+    }
+
+    func testMidlineTabNeverLeavesPartOfATokenGluedToAnExistingWord() {
+        for mode in 0...2 {
+            Settings.punctuationMode = mode
+            Settings.includeTrailingSpace = false
+            for (suggestion, expected) in [("report, then review ", "report, "), ("3.14 and ", "3.14 "),
+                                           ("user_name and ", "user_name "), ("hello\u{00a0}to ", "hello\u{00a0}"),
+                                           ("سريع، ثم ", "سريع، ")] {
+                let part = Controller.splitWord(suggestion, suffix: "today")
+                XCTAssertEqual(part.word, expected)
+                XCTAssertEqual(part.word + part.rest, suggestion)
+            }
+        }
+    }
+
+    func testCaretCannotSplitIdentifiersNumbersOrContractions() {
+        for (left, right) in [("Order", "42"), ("€12", "50"), ("1.", "25"), ("3", ".14"),
+                              ("user", "_id"), ("user_", "name"), ("we", "’re"), ("don'", "t"),
+                              ("e", "-mail"), ("cost", "٣"), ("نسخة", "٢")] {
+            XCTAssertTrue(AX.isInsideWord(prefix: left, suffix: right), left + "|" + right)
+        }
+        for (left, right) in [("Hi! ", "Sarah"), ("Report", "."), ("Hi", ", then"), ("'Hello'", " "),
+                              ("Hello", "…"), ("time ", "12:00"), ("It costs ", "€25")] {
+            XCTAssertFalse(AX.isInsideWord(prefix: left, suffix: right), left + "|" + right)
         }
     }
 

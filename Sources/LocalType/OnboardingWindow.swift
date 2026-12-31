@@ -7,6 +7,15 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     private var window: NSWindow?
     private var timer: Timer?
+    private struct StatusSnapshot: Equatable {
+        let trusted: Bool
+        let activeModel: String
+        let hasModel: Bool
+        let useScreen: Bool
+        let screenPermitted: Bool
+        let emojiCompletion: Bool
+    }
+    private var lastSnapshot: StatusSnapshot?
     private let requiredSummary = StatusLabel()
     private let axStatus = StatusLabel()
     private let axButton = ltButton("Grant Access…")
@@ -20,8 +29,25 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     func prepare() -> NSWindow? {
         if window == nil { build() }
+        syncInstructionsIfIdle()
         refresh()
         return window
+    }
+
+    var instructionsText: String { style.string }
+
+    private func syncInstructionsIfIdle() {
+        guard window?.firstResponder !== style else { return }
+        if style.string != Settings.instructions {
+            style.string = Settings.instructions
+        }
+    }
+
+    private func startPolling() {
+        timer?.invalidate()
+        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        t.tolerance = 0.25
+        timer = t
     }
 
     func show() {
@@ -29,11 +55,33 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         NSApp.activate(ignoringOtherApps: true)
         window.center()
         window.makeKeyAndOrderFront(nil)
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        startPolling()
     }
 
     // MARK: Layout
+
+    static func makePracticeScroll(for practice: NSTextView) -> NSScrollView {
+        // "Try it": the one own text box LocalType suggests in (read directly, never recorded).
+        practice.identifier = AX.practiceID
+        practice.isRichText = false
+        practice.font = .systemFont(ofSize: 14)
+        practice.textColor = LT.Palette.ink
+        practice.insertionPointColor = LT.Palette.accent
+        practice.textContainerInset = NSSize(width: 2, height: 6)
+        practice.drawsBackground = false
+        practice.isVerticallyResizable = true
+        practice.autoresizingMask = [.width]
+        practice.textContainer?.widthTracksTextView = true
+        practice.isAutomaticSpellingCorrectionEnabled = false
+        practice.isAutomaticTextCompletionEnabled = false
+        practice.setAccessibilityLabel("Practice field")
+        practice.setAccessibilityHelp("Type a sentence here and pause to see a suggestion. This practice text is never recorded.")
+        let practiceScroll = NSScrollView(frame: practice.frame)
+        practiceScroll.documentView = practice
+        practiceScroll.drawsBackground = false
+        practiceScroll.borderType = .noBorder
+        return practiceScroll
+    }
 
     private func build() {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 760),
@@ -112,25 +160,7 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         styleBox.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 12, right: 16)
         styleScroll.widthAnchor.constraint(equalTo: styleBox.widthAnchor, constant: -32).isActive = true
 
-        // "Try it": the one own text box LocalType suggests in (read directly, never recorded).
-        practice.identifier = AX.practiceID
-        practice.isRichText = false
-        practice.font = .systemFont(ofSize: 14)
-        practice.textColor = LT.Palette.ink
-        practice.insertionPointColor = LT.Palette.accent
-        practice.textContainerInset = NSSize(width: 2, height: 6)
-        practice.drawsBackground = false
-        practice.isVerticallyResizable = true
-        practice.autoresizingMask = [.width]
-        practice.textContainer?.widthTracksTextView = true
-        practice.isAutomaticSpellingCorrectionEnabled = false
-        practice.isAutomaticTextCompletionEnabled = false
-        practice.setAccessibilityLabel("Practice field")
-        practice.setAccessibilityHelp("Type a sentence here and pause to see a suggestion. This practice text is never recorded.")
-        let practiceScroll = NSScrollView()
-        practiceScroll.documentView = practice
-        practiceScroll.drawsBackground = false
-        practiceScroll.borderType = .noBorder
+        let practiceScroll = Self.makePracticeScroll(for: practice)
         practiceScroll.heightAnchor.constraint(equalToConstant: 50).isActive = true
         let tips = ltLabel(
             "Type something, e.g. “Thanks for the update, I'll”, and pause: the suggestion appears in grey. Each ⇥ takes a word, ⌥⇥ all of it, Esc dismisses. :fire gives 🔥. Needs Accessibility access.",
@@ -304,12 +334,21 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
     // MARK: State
 
     private func refresh() {
+        syncInstructionsIfIdle()
         let trusted = AX.trusted(prompt: false)
+        let active = ModelStore.shared.activeName
+        let have = ModelStore.installedURL(for: active) != nil
+        let useScreen = Settings.useScreen
+        let permitted = ScreenContext.permitted
+        let emojiOn = Settings.emojiCompletion
+        let snapshot = StatusSnapshot(trusted: trusted, activeModel: active, hasModel: have,
+                                      useScreen: useScreen, screenPermitted: permitted, emojiCompletion: emojiOn)
+        guard snapshot != lastSnapshot else { return }
+        lastSnapshot = snapshot
+
         axStatus.set(trusted ? "Granted." : "Not granted yet.", kind: trusted ? .ok : .warning)
         axButton.isHidden = trusted
 
-        let active = ModelStore.shared.activeName
-        let have = ModelStore.installedURL(for: active) != nil
         modelStatus.set(have ? "Using \(active)." : "No model selected yet.", kind: have ? .ok : .warning)
         modelButton.title = have ? "Change…" : "Choose a Model…"
 
@@ -320,16 +359,15 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
             requiredSummary.set("\(ready) of 2 required steps are ready.", kind: .warning)
         }
 
-        screenSwitch.state = Settings.useScreen ? .on : .off
-        let permitted = ScreenContext.permitted
-        if !Settings.useScreen {
+        screenSwitch.state = useScreen ? .on : .off
+        if !useScreen {
             screenStatus.set("Off. No screen content is read.", kind: .neutral)
         } else if permitted {
             screenStatus.set("Screen Recording granted.", kind: .ok)
         } else {
             screenStatus.set("Allow LocalType under Screen & System Audio Recording, then reopen LocalType.", kind: .warning)
         }
-        emojiSwitch.state = Settings.emojiCompletion ? .on : .off
+        emojiSwitch.state = emojiOn ? .on : .off
     }
 
     @objc private func grantAX() {
@@ -353,6 +391,15 @@ final class OnboardingWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
     @objc private func finish() {
         Settings.onboardingDone = true
         window?.close()
+    }
+
+    func windowWillMiniaturize(_ n: Notification) {
+        timer?.invalidate(); timer = nil
+    }
+
+    func windowDidDeminiaturize(_ n: Notification) {
+        refresh()
+        startPolling()
     }
 
     func windowWillClose(_ n: Notification) {

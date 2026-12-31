@@ -30,7 +30,8 @@ final class ScreenContext {
     private let now: () -> Date
 
     init(readWindow: @escaping (pid_t, CGPoint?, String?) async -> Snapshot? = ScreenContext.capture,
-         hasPermission: @escaping () -> Bool = { ScreenContext.permitted }, now: @escaping () -> Date = Date.init) {
+         hasPermission: @escaping () -> Bool = { !SecureInput.isEnabled && ScreenContext.permitted },
+         now: @escaping () -> Date = Date.init) {
         self.readWindow = readWindow
         self.hasPermission = hasPermission
         self.now = now
@@ -39,7 +40,7 @@ final class ScreenContext {
     private var cache: Capture?
     private var inFlight = false
     private var changes = 0
-    private var waiting: [() -> Void] = []
+    private var waiting: [(id: UUID, finish: () -> Void)] = []
     /// The last finished capture, usable or not: one that didn't cover the caret (a sheet, a floating panel) isn't
     /// waited for again until something changes.
     private var attempt: (pid: pid_t, title: String?, changes: Int, date: Date, caret: CGPoint?)?
@@ -78,10 +79,16 @@ final class ScreenContext {
         cache = nil
         lastRefreshFailure = nil
         Self.clearMessageCache()
+        CoreAIEngine.shared.clearContextCache()
     }
 
     /// Center of the window in the cache (for the self-test, which has no caret).
     var lastFrameCenter: CGPoint? { cache.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) } }
+
+    /// Distinguish a blocked test capture from an unreadable or empty window without printing its contents.
+    var lastCaptureContainsCredential: Bool {
+        cache?.lines.contains { SensitiveText.containsCredential($0.text) } == true
+    }
 
     /// The cache is from this window (and tab: same `title`) and nothing has changed since it was taken.
     private func usable(pid: pid_t, caret: CGPoint, title: String?) -> Capture? {
@@ -112,19 +119,26 @@ final class ScreenContext {
            a.caret == caret, (0..<Self.maxAge).contains(now().timeIntervalSince(a.date)) { return done() }
         let stamp = changes
         capture(pid: pid, caret: caret, title: title)
-        var called = false
-        let once = { if !called { called = true; done() } }
+        let id = UUID()
+        var completion: (() -> Void)? = done
+        let once = { [weak self] in
+            guard let callback = completion else { return }
+            // Release the captured draft even if recognition stalls or the timeout is still queued.
+            completion = nil
+            self?.waiting.removeAll { $0.id == id }
+            callback()
+        }
         // The first OCR load can outlive the screenshot. Another window may also have been in flight.
         // Request one fresh image in either case, within the original timeout. Never relabel an old image as new.
-        waiting.append { [weak self] in
-            guard !called, let self, self.changes == stamp, let a = self.attempt,
+        waiting.append((id, { [weak self] in
+            guard completion != nil, let self, self.changes == stamp, let a = self.attempt,
                   a.changes != stamp || a.pid != pid || a.title != title
                     || (a.caret != caret && caret.map { self.cache?.frame.contains($0) != true } == true)
                     || !(0..<Self.maxAge).contains(self.now().timeIntervalSince(a.date)),
                   self.hasPermission() else { return once() }
             self.capture(pid: pid, caret: caret, title: title)
-            self.waiting.append(once)
-        }
+            self.waiting.append((id, once))
+        }))
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: once)
     }
 
@@ -138,9 +152,8 @@ final class ScreenContext {
                 self.inFlight = false
                 self.attempt = (pid, title, stamp, start, caret)
                 if !self.hasPermission() {
-                    self.cache = nil
-                    self.lastRefreshFailure = nil
-                    Self.clearMessageCache()
+                    // This attempt cannot satisfy another request after permission returns.
+                    self.screenMayHaveChanged()
                 } else if let result {
                     self.lastRefreshFailure = nil
                     if stamp == self.changes {
@@ -151,7 +164,7 @@ final class ScreenContext {
                 }
                 let w = self.waiting
                 self.waiting = []
-                w.forEach { $0() }
+                w.forEach { $0.finish() }
                 self.onCaptureFinished?()
             }
         }
@@ -177,8 +190,6 @@ final class ScreenContext {
         let typed = normalize(prefix)
         var candidates = lines.filter { line in
             guard !line.rect.isEmpty, window.intersects(line.rect) else { return false }
-            let n = normalize(line.text)
-            guard n.count >= 3, !typed.contains(n) else { return false }
             if let f = field, f.contains(CGPoint(x: line.rect.midX, y: line.rect.midY)),
                line.rect.midY < caret.y + line.rect.height / 2 { return false }
             return true
@@ -191,6 +202,26 @@ final class ScreenContext {
                 // Vision can merge text from two columns into one box. Drop those ambiguous rows.
                 (lo <= window.minX || line.rect.minX >= lo) && (hi >= window.maxX || line.rect.maxX <= hi)
             }
+        }
+        // Check the whole column (including boxes split horizontally on one visual row) before pruning or truncation.
+        var scanRows: [[Line]] = []
+        for l in candidates.sorted(by: { $0.rect.midY < $1.rect.midY }) {
+            if let first = scanRows.last?.first, abs(l.rect.midY - first.rect.midY) < min(l.rect.height, first.rect.height) / 2 {
+                scanRows[scanRows.count - 1].append(l)
+            } else {
+                scanRows.append([l])
+            }
+        }
+        for row in scanRows {
+            if row.contains(where: { SensitiveText.containsCredential($0.text) }) { return nil }
+            if row.count > 1 {
+                let rowText = row.sorted { $0.rect.minX < $1.rect.minX }.map(\.text).joined(separator: " ")
+                if SensitiveText.containsCredential(rowText) { return nil }
+            }
+        }
+        candidates.removeAll {
+            let n = normalize($0.text)
+            return n.count < 3 || typed.contains(n)
         }
         let bottom = max(field?.maxY ?? caret.y, caret.y)
         func distance(_ l: Line) -> CGFloat {
@@ -235,15 +266,31 @@ final class ScreenContext {
                 out.append((text, rect, r.count == 1 ? rect : nil))
             }
         }
-        return String(out.map(\.text).joined(separator: "\n").suffix(limit))
+        let joined = out.map(\.text).joined(separator: "\n")
+        guard !SensitiveText.containsCredential(joined) else { return nil }
+        return String(joined.suffix(limit))
     }
 
-    private static let interfaceText = #"^("# + [
+    private static let interfaceTextRegex = try? NSRegularExpression(pattern: #"^("# + [
         #"message [#@]|reply in thread|add a comment|write a (message|reply)|type a message|send a message$"#,
         #"sent from my |enviado desde mi |thanks in advance|show previous conversations|search in |sign in to "#,
         #"start a conversation|open pull request$|all changes saved$|\d+\s+comments?\b|conversation \d+ commits "#,
         #"(read|seen|delivered|visto|leído|today|yesterday|hoy|ayer) (at |a las )?\d"#,
-    ].joined(separator: "|") + ")"
+    ].joined(separator: "|") + ")")
+    private static let senderHeadingRegex = try? NSRegularExpression(
+        pattern: #"^\p{Lu}\p{L}+(\s+\p{Lu}\p{L}+)?\s+(·\s+)?\d{1,2}:\d\d$"#
+    )
+    private static let agreeingRegex = try? NSRegularExpression(
+        pattern: #"(?i)^\s*(?:yes|yep|yeah|sure|ok(?:ay)?|of course|absolutely)[,!. ]*$"#
+    )
+    private static let requestRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:can|could|will|would) you (?:please )?(?:review|check|send|share|file|open|post|update|forward|bring|upload|confirm|take a look)\b"#
+    )
+
+    private static func matches(_ regex: NSRegularExpression?, _ text: String) -> Bool {
+        guard let regex else { return false }
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
+    }
 
     private static let messageCacheLock = NSLock()
     private static var messageCache: (screen: String, lines: [String])?
@@ -283,6 +330,8 @@ final class ScreenContext {
         }
         let gen = expectedGeneration ?? messageCacheGeneration
         messageCacheLock.unlock()
+        // A label and its value can occupy separate OCR lines. Omit the whole block in that case.
+        guard !SensitiveText.containsCredential(screen) else { return [] }
         var seen = Set<String>(), lines: [String] = []
         for raw in screen.split(whereSeparator: \.isNewline).reversed() {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -292,19 +341,18 @@ final class ScreenContext {
                 // A short sentence can be the latest message. Two bare words are usually a name or label.
                 let count = line.split(whereSeparator: \.isWhitespace).count
                 guard count >= 3 || (count == 2 && (line.hasSuffix(".") || line.hasSuffix("!"))) else { continue }
-                guard lower.range(of: interfaceText, options: .regularExpression) == nil else { continue }
+                guard !matches(interfaceTextRegex, lower) else { continue }
                 // A sender heading such as "Marta Ruiz 10:42" can follow the last actual message.
-                if line.range(of: #"^\p{Lu}\p{L}+(\s+\p{Lu}\p{L}+)?\s+(·\s+)?\d{1,2}:\d\d$"#, options: .regularExpression) != nil { continue }
+                if matches(senderHeadingRegex, line) { continue }
             }
             lines.append(line)
             if lines.count == 6 { break }
         }
         let result = Array(lines.reversed())
         messageCacheLock.lock()
-        if messageCacheGeneration == gen {
-            messageCache = (screen, result)
-        }
-        messageCacheLock.unlock()
+        defer { messageCacheLock.unlock() }
+        guard messageCacheGeneration == gen else { return [] }
+        messageCache = (screen, result)
         return result
     }
 
@@ -327,7 +375,9 @@ final class ScreenContext {
         guard !messages.isEmpty else { return nil }
         let lines = relevantLines(messages, for: prefix)
         guard let last = lines.last else { return nil }
-        return (lines.joined(separator: "\n"), latestSentence(in: last))
+        let latest = latestSentence(in: last)
+        if let expectedGeneration, expectedGeneration != currentMessageCacheGeneration { return nil }
+        return (lines.joined(separator: "\n"), latest)
     }
 
     /// A short acknowledgment, deictic reference, or trailing article can leave the subject implicit.
@@ -359,6 +409,9 @@ final class ScreenContext {
         guard !topics.isEmpty else { return "" }
         if acknowledgment {
             let topic = topics.suffix(3).joined(separator: " or ")
+            if matches(agreeingRegex, prefix), matches(requestRegex, latest) {
+                return "The writer accepts the request. Start with \"I'll\", then the action and its object. Mention \(topic). Use at most five words.\n"
+            }
             return "Write only three or four words. Mention \(topic) immediately. Use an action verb. Do not start with 'I am' or repeat the question.\n"
         }
         let picked = topics.count <= 6 ? topics : Array(topics.prefix(3) + topics.suffix(3))
@@ -479,7 +532,9 @@ final class ScreenContext {
         cfg.height = max(1, Int(window.frame.height * scale))
         cfg.showsCursor = false
         cfg.ignoreShadowsSingleWindow = true
-        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return nil }
+        guard !SecureInput.isEnabled,
+              let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg),
+              !SecureInput.isEnabled else { return nil }
 
         let req = makeRequest()
         do { try VNImageRequestHandler(cgImage: image).perform([req]) } catch { return nil }

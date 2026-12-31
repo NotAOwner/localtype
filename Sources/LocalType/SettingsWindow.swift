@@ -14,11 +14,15 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private let hasSyncKey: () -> Bool
     private let rememberWindow: Bool
 
-    init(rememberWindow: Bool = true, stats: Stats = .shared, hasSyncKey: @escaping () -> Bool = { Vault.syncKey != nil }) {
+    init(rememberWindow: Bool = true, stats: Stats = .shared, hasSyncKey: @escaping () -> Bool = { Vault.hasSyncKey }) {
         self.rememberWindow = rememberWindow
         self.stats = stats
         self.hasSyncKey = hasSyncKey
         super.init()
+    }
+
+    deinit {
+        for observer in liveObservers { NotificationCenter.default.removeObserver(observer) }
     }
 
     private struct Page { let name: String; let symbol: String; let blurb: String }
@@ -42,6 +46,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private let scroll = NSScrollView()
     private var retained: [AnyObject] = []
     private var textBindings: [ObjectIdentifier: (String) -> Void] = [:]
+    private var liveObservers: [NSObjectProtocol] = []
     private let lengths: [(String, Int)] = [("Current word only", 0), ("Short (~1 – 2 words)", 6), ("Medium (~2 – 4 words)", 12),
                                             ("Long (a phrase)", 32), ("Extra long (a sentence)", 64)]
     private let delays: [(String, Int)] = [("Instant (75 ms)", 75), ("Fast (100 ms)", 100), ("Balanced (150 ms)", 150),
@@ -94,7 +99,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     func searchIndex() -> [String] {
-        pageInfo.indices.map(searchableText)
+        let savedRetained = retained
+        let savedTextBindings = textBindings
+        defer {
+            retained = savedRetained
+            textBindings = savedTextBindings
+        }
+        return pageInfo.indices.map(searchableText)
     }
 
     func controlTextDidChange(_ n: Notification) {
@@ -103,13 +114,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         if words.isEmpty {
             visible = Array(pageInfo.indices)
         } else {
-            if pageText == nil { pageText = searchIndex(); select(currentPage) }
+            if pageText == nil { pageText = searchIndex() }
             visible = pageInfo.indices.filter { i in words.allSatisfy { pageText![i].contains($0) } }
         }
         sidebar.reloadData()
         if let row = visible.firstIndex(of: currentPage) {
             sidebar.selectRowIndexes([row], byExtendingSelection: false)
         } else if let first = visible.first {
+            currentPage = first
             sidebar.selectRowIndexes([0], byExtendingSelection: false)
             select(first)
         }
@@ -199,6 +211,29 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         w.center()
         if rememberWindow { w.setFrameAutosaveName("LocalTypeSettings") }
         window = w
+        let nc = NotificationCenter.default
+        liveObservers = [
+            nc.addObserver(forName: .localModelChanged, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.window?.isVisible == true else { return }
+                let page = self.pages[self.currentPage]
+                guard page == "General" || page == "Setup" || page == "Battery",
+                      !(self.window?.firstResponder is NSTextView) else { return }
+                self.reload()
+            },
+            nc.addObserver(forName: .historyChanged, object: nil, queue: .main) { [weak self] _ in
+                self?.reloadHistoryAffectedPage()
+            },
+            nc.addObserver(forName: .historySynced, object: nil, queue: .main) { [weak self] _ in
+                self?.reloadHistoryAffectedPage()
+            },
+        ]
+    }
+
+    private func reloadHistoryAffectedPage() {
+        guard window?.isVisible == true, !(window?.firstResponder is NSTextView) else { return }
+        let page = pages[currentPage]
+        guard page == "Personalization" || page == "App Settings" else { return }
+        reload()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { visible.count }
@@ -419,7 +454,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         p.selectItem(at: max(0, min(selected, items.count - 1)))
         p.setAccessibilityLabel(title)
         if let desc { p.setAccessibilityHelp(desc) }
-        p.target = action { s in set((s as? NSPopUpButton)?.indexOfSelectedItem ?? 0) }
+        p.target = action { s in
+            guard let idx = (s as? NSPopUpButton)?.indexOfSelectedItem, idx >= 0 else { return }
+            set(idx)
+        }
         p.action = #selector(Trampoline.fire(_:))
         return row(title, desc, p)
     }
@@ -432,8 +470,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     private func recorder(_ title: String, _ desc: String, get: @escaping () -> Shortcut?, set: @escaping (Shortcut?) -> Void,
-                          indent: Bool = false) -> NSView {
+                          indent: Bool = false, requiresModifiers: Bool = false) -> NSView {
         let r = ShortcutRecorder()
+        r.requiresModifiers = requiresModifiers
         r.value = get()
         r.onChange = set
         r.setAccessibilityLabel(title)
@@ -659,7 +698,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                       items: ["Off", "Automatically", "Only with the shortcut"],
                       selected: Settings.synonymsMode, set: { Settings.synonymsMode = $0 }),
                 recorder("Show synonyms now", "Looks up synonyms for the current selection.",
-                         get: { Settings.keySynonyms }, set: { Settings.keySynonyms = $0 }, indent: true),
+                         get: { Settings.keySynonyms }, set: { Settings.keySynonyms = $0 }, indent: true, requiresModifiers: true),
             ]),
             section("iCloud Sync", [
                 toggle("Sync your typing history between your Macs",
@@ -774,7 +813,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         modelPopup.addItem(withTitle: "Manage models…")
         modelPopup.target = action { [weak modelPopup] _ in
             guard let p = modelPopup, let title = p.titleOfSelectedItem else { return }
-            if title == "Manage models…" { ModelsWindow.shared.show(); return }
+            if title == "Manage models…" {
+                if let current = names.firstIndex(of: store.activeName) { p.selectItem(at: current) }
+                else { p.select(nil) }
+                ModelsWindow.shared.show()
+                return
+            }
             store.activeName = title
         }
         modelPopup.action = #selector(Trampoline.fire(_:))
@@ -818,12 +862,18 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                       "Controls how long generated completions can be. Medium is recommended: longer completions are slower and more likely to drift from your intent — the next-word shortcut lets you take just part of them. “Current word only” finishes the word you're typing and never suggests the next one: spelling help without writing suggestions.",
                       items: lengths.map { $0.0 },
                       selected: lengths.enumerated().min { abs($0.element.1 - Settings.maxTokens) < abs($1.element.1 - Settings.maxTokens) }?.offset ?? 1,
-                      set: { Settings.maxTokens = self.lengths[$0].1 }),
+                      set: { idx in
+                          guard self.lengths.indices.contains(idx) else { return }
+                          Settings.maxTokens = self.lengths[idx].1
+                      }),
                 popup("Suggestion delay",
                       "How long to wait after your last keystroke before requesting a suggestion.",
                       items: delays.map { $0.0 },
                       selected: delays.enumerated().min { abs($0.element.1 - Settings.debounceMs) < abs($1.element.1 - Settings.debounceMs) }?.offset ?? 1,
-                      set: { Settings.debounceMs = self.delays[$0].1 }),
+                      set: { idx in
+                          guard self.delays.indices.contains(idx) else { return }
+                          Settings.debounceMs = self.delays[idx].1
+                      }),
             ]),
             section("Privacy", [
                 row("Nothing leaves your Mac", "The model processes your text on this Mac. Model downloads and update checks use the network.", nil),
@@ -972,15 +1022,15 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                          "Dismisses the visible suggestion and sends a literal Tab key to the app.",
                          get: { Settings.keyPassTab }, set: { Settings.keyPassTab = $0 }),
                 recorder("Force-activate completions", "Some fields don't report typing; this requests a completion right now.",
-                         get: { Settings.keyForce }, set: { Settings.keyForce = $0 }),
+                         get: { Settings.keyForce }, set: { Settings.keyForce = $0 }, requiresModifiers: true),
                 recorder("Undo last accepted suggestion",
                          "Reverts the most recent accepted completion, typo fix, or emoji when the text has not changed.",
-                         get: { Settings.keyUndo }, set: { Settings.keyUndo = $0 }),
+                         get: { Settings.keyUndo }, set: { Settings.keyUndo = $0 }, requiresModifiers: true),
                 recorder("Temporarily toggle completions in the current app",
                          "Turns completions off for 5 minutes in the frontmost app, or back on if currently disabled.",
-                         get: { Settings.keyToggleApp }, set: { Settings.keyToggleApp = $0 }),
+                         get: { Settings.keyToggleApp }, set: { Settings.keyToggleApp = $0 }, requiresModifiers: true),
                 recorder("Toggle completions globally", "Disables completions everywhere until you press it again.",
-                         get: { Settings.keyToggleGlobal }, set: { Settings.keyToggleGlobal = $0 }),
+                         get: { Settings.keyToggleGlobal }, set: { Settings.keyToggleGlobal = $0 }, requiresModifiers: true),
             ]),
             section(nil, [row("Tip", "Click a shortcut, press the new keys. Esc cancels, ⌫ clears it.", nil)]),
         ]
@@ -1087,6 +1137,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         return (name, NSWorkspace.shared.icon(forFile: url.path))
     }
 
+    static func defaultRuleForAddedApp(_ bundleID: String) -> Bool {
+        !Settings.allowed(bundleID: bundleID)
+    }
+
     private func addApp() {
         let panel = NSOpenPanel()
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
@@ -1097,7 +1151,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         var rules = Settings.appRules
         for url in panel.urls {
             guard let id = Bundle(url: url)?.bundleIdentifier, rules[id] == nil else { continue }
-            rules[id] = !Settings.enabledByDefault   // adding an app is usually to flip it from the default
+            rules[id] = Self.defaultRuleForAddedApp(id)   // adding an app is usually to flip it from its current default
         }
         Settings.appRules = rules
         reload()
@@ -1381,7 +1435,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         return [
             section(nil, [
                 toggle("Enable completions by default", "Apps and websites without their own setting below follow this. Password managers stay off by default.",
-                       get: { Settings.enabledByDefault }, set: { Settings.enabledByDefault = $0 }),
+                       get: { Settings.enabledByDefault }, set: { Settings.enabledByDefault = $0; self.reload() }),
             ]),
             section("Apps", appRows),
             addAppRow,
@@ -1432,14 +1486,24 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             p.addItems(withTitles: items)
             p.selectItem(at: sel)
             p.setAccessibilityLabel(label)
-            p.target = action { s in f((s as? NSPopUpButton)?.indexOfSelectedItem ?? 0); self.reload() }
+            p.target = action { s in
+                guard let idx = (s as? NSPopUpButton)?.indexOfSelectedItem, idx >= 0 else { return }
+                f(idx)
+                self.reload()
+            }
             p.action = #selector(Trampoline.fire(_:))
             return p
         }
         let pickers = NSStackView(views: [
-            picker(spans.map(\.1), spans.firstIndex { $0.0 == statsSpan } ?? 1, label: "Time span") { self.statsSpan = spans[$0].0 },
-            picker(Stats.Grouping.allCases.map(\.title), statsGrouping.rawValue, label: "Group by") { self.statsGrouping = Stats.Grouping(rawValue: $0)! },
-            picker(Stats.Metric.allCases.map(\.title), statsMetric.rawValue, label: "Measure") { self.statsMetric = Stats.Metric(rawValue: $0)! },
+            picker(spans.map(\.1), spans.firstIndex { $0.0 == statsSpan } ?? 1, label: "Time span") { idx in
+                if spans.indices.contains(idx) { self.statsSpan = spans[idx].0 }
+            },
+            picker(Stats.Grouping.allCases.map(\.title), statsGrouping.rawValue, label: "Group by") { idx in
+                if let grouping = Stats.Grouping(rawValue: idx) { self.statsGrouping = grouping }
+            },
+            picker(Stats.Metric.allCases.map(\.title), statsMetric.rawValue, label: "Measure") { idx in
+                if let metric = Stats.Metric(rawValue: idx) { self.statsMetric = metric }
+            },
         ])
         pickers.orientation = .horizontal
         pickers.alignment = .centerY
@@ -1491,6 +1555,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             section("Today", [tiles]),
             section("Completion Statistics", [pickers, chartBox, summary]),
         ]
+        if stats.needsRetry {
+            let retry = button("Daily statistics unavailable",
+                               "Totals may be incomplete. New counts stay in memory until LocalType can save them.", "Retry") {
+                self.stats.flush()
+                self.reload()
+            }
+            sections.insert(section(nil, [retry]), at: 0)
+        }
         if !topAppRows.isEmpty {
             sections.append(section("Top Apps", topAppRows))
         }
@@ -1508,7 +1580,16 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
                     a.messageText = "Reset all statistics?"
                     a.informativeText = "This can't be undone."
                     a.addButton(withTitle: "Reset"); a.addButton(withTitle: "Cancel")
-                    if a.runModal() == .alertFirstButtonReturn { Settings.resetStats(); self.stats.reset(); self.reload() }
+                    guard a.runModal() == .alertFirstButtonReturn else { return }
+                    guard self.stats.reset() else {
+                        let error = NSAlert()
+                        error.messageText = "Could not reset statistics"
+                        error.informativeText = "LocalType could not save the change. Your counts are unchanged."
+                        error.runModal()
+                        return
+                    }
+                    Settings.resetStats()
+                    self.reload()
                 },
             ])
         )

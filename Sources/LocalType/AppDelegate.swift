@@ -85,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             Controller.shared.resetWritingContext()
             ScreenContext.shared.screenMayHaveChanged()
+            CoreAIEngine.shared.clearContextCache()
             Backdrop.invalidate()
             AX.invalidateDomainCache()
             self.refresh()
@@ -125,7 +126,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func applicationWillTerminate(_ n: Notification) { CoreAIEngine.shared.shutdown() }
+    func applicationWillTerminate(_ n: Notification) {
+        Stats.shared.flush()
+        CoreAIEngine.shared.shutdown()
+    }
 
     func startWhenTrusted(prompt: Bool, start: @escaping (Bool) -> Bool = { AX.trusted(prompt: $0) && Controller.shared.start() }) {
         permissionTimer?.invalidate()
@@ -156,14 +160,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return lookup(focused)
     }
 
+    // The website lookup also reads the focused field. Apply the same restrictions before either read.
+    func menuFocusedElement(pid: pid_t?, lookup: (pid_t) -> AXUIElement? = AX.focusedElement(ofApp:)) -> AXUIElement? {
+        guard let pid, Settings.enabled, !controller.isTemporarilyPaused, secureInputOwner() == nil else { return nil }
+        return lookup(pid)
+    }
+
     // Frontmost app is unchanged while our menu is open (we're an accessory app).
     func menuNeedsUpdate(_ menu: NSMenu) {
         let app = NSWorkspace.shared.frontmostApplication.flatMap { $0.processIdentifier == getpid() ? nil : $0 }
-        let focused = app.flatMap { AX.focusedElement(ofApp: $0.processIdentifier) }
+        let focused = menuFocusedElement(pid: app?.processIdentifier)
         let web = Self.resolveMenuWebContext(hasExternalApp: app != nil, focused: focused)
         let diagnostic: AX.FieldDiagnostic?
-        if Settings.enabled, !controller.isTemporarilyPaused, secureInputOwner() == nil, let focused {
-            diagnostic = AX.diagnoseField(element: focused, allowing: { self.controller.isAllowed($0, domain: $1, isWebField: $2) })
+        if let focused, secureInputOwner() == nil {
+            diagnostic = AX.diagnoseField(element: focused, webContext: web,
+                                          allowing: { self.controller.isAllowed($0, domain: $1, isWebField: $2) })
         } else {
             diagnostic = nil
         }

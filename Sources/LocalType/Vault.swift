@@ -8,6 +8,7 @@ enum Vault {
     private static let service = "io.github.ramirobuisan.localtype"
     private static let account = "history-key"
     private static let syncAccount = "sync-key"
+    private static let cacheLock = NSLock()
     private static var cached: SymmetricKey?
 
     // Keep Security framework calls at the boundary. Tests use an in-memory store.
@@ -34,7 +35,7 @@ enum Vault {
             var fields = query(name)
             fields[kSecValueData as String] = data
             fields[kSecAttrLabel as String] = label
-            fields[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            fields[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             return add(fields)
         }
 
@@ -50,12 +51,23 @@ enum Vault {
 
         var syncKey: SymmetricKey? { lookup(syncAccount).1 }
 
+        /// Checks Keychain metadata only, avoiding secret reads and authorization prompts during UI refreshes.
+        var hasSyncKey: Bool {
+            var request = query(syncAccount)
+            request[kSecReturnAttributes as String] = true
+            return read(request).0 == errSecSuccess
+        }
+
         func setSyncKey(_ key: SymmetricKey) -> Bool {
             let data = key.withUnsafeBytes { Data($0) }
             // Update in place. If Keychain refuses the write, the previous key remains available.
             let status = update(query(syncAccount), [kSecValueData as String: data])
             guard status == errSecItemNotFound else { return status == errSecSuccess }
-            return insert(syncAccount, data: data, label: "LocalType sync key") == errSecSuccess
+            let inserted = insert(syncAccount, data: data, label: "LocalType sync key")
+            if inserted == errSecDuplicateItem {
+                return update(query(syncAccount), [kSecValueData as String: data]) == errSecSuccess
+            }
+            return inserted == errSecSuccess
         }
     }
 
@@ -70,10 +82,21 @@ enum Vault {
     )
 
     static func key() -> SymmetricKey? {
-        if cached == nil { cached = keychain.historyKey() }
-        return cached
+        cacheLock.lock()
+        if let cached {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        guard let loaded = keychain.historyKey() else { return nil }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached { return cached }
+        cached = loaded
+        return loaded
     }
 
+    static var hasSyncKey: Bool { keychain.hasSyncKey }
     static var syncKey: SymmetricKey? { keychain.syncKey }
     static func setSyncKey(_ key: SymmetricKey) -> Bool { keychain.setSyncKey(key) }
 

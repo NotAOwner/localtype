@@ -19,13 +19,37 @@ enum SecureInput {
         return ownerName ?? ""
     }
 
-    /// Extracts `kCGSSessionSecureInputPID` from IOKit's `IOConsoleUsers` array.
-    static func ownerPID(in consoleUsers: Any?) -> pid_t? {
+    /// Extracts `kCGSSessionSecureInputPID` from IOKit's `IOConsoleUsers` array, preferring the active console user.
+    static func ownerPID(in consoleUsers: Any?, currentUID: uid_t = getuid()) -> pid_t? {
         guard let users = consoleUsers as? [[String: Any]] else { return nil }
-        for user in users {
-            if let pid = (user["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, pid > 0 {
-                return pid_t(pid)
+        func securePID(_ user: [String: Any]) -> pid_t? {
+            guard let pid = (user["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, pid > 0 else { return nil }
+            return pid_t(pid)
+        }
+        let hasSessionMeta = users.contains { $0["kCGSSessionOnConsoleKey"] != nil || $0["kCGSSessionUserIDKey"] != nil }
+        if hasSessionMeta {
+            if let match = users.first(where: {
+                ($0["kCGSSessionOnConsoleKey"] as? Bool) == true
+                    && ($0["kCGSSessionUserIDKey"] as? NSNumber).map({ uid_t($0.uint32Value) == currentUID }) ?? true
+                    && securePID($0) != nil
+            }) {
+                return securePID(match)
             }
+            if let match = users.first(where: {
+                ($0["kCGSSessionOnConsoleKey"] as? Bool) == true && securePID($0) != nil
+            }) {
+                return securePID(match)
+            }
+            if let match = users.first(where: {
+                ($0["kCGSSessionUserIDKey"] as? NSNumber).map({ uid_t($0.uint32Value) == currentUID }) == true
+                    && securePID($0) != nil
+            }) {
+                return securePID(match)
+            }
+            return nil
+        }
+        for user in users {
+            if let pid = securePID(user) { return pid }
         }
         return nil
     }

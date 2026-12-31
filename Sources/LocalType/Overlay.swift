@@ -5,7 +5,11 @@ import AppKit
 final class Overlay {
     private let panel: NSPanel
     var isVisible: Bool { panel.isVisible }
-    var isPreview: Bool { last?.provisional == true }
+    var isPreview: Bool {
+        if case .suggestion(_, _, _, _, let provisional)? = last { return provisional }
+        return false
+    }
+    var appearanceName: NSAppearance.Name? { panel.appearance?.name }
     private let container = NSView()
     private let bubble = NSVisualEffectView()
     private let label = NSTextField(labelWithString: "")
@@ -24,7 +28,11 @@ final class Overlay {
     var coverUntilX: CGFloat?
     /// Right edge of the focused text field (Cocoa x), so inline ghost text switches to a bubble instead of overflowing.
     var fieldMaxX: CGFloat?
-    private var last: (text: String, caret: NSRect, isFix: Bool, typo: NSRect?, provisional: Bool)?
+    private enum LastContent {
+        case suggestion(text: String, caret: NSRect, isFix: Bool, typo: NSRect?, provisional: Bool)
+        case emoji(items: [Emoji.Item], selected: Int, caret: NSRect)
+    }
+    private var last: LastContent?
 
     init() {
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -104,15 +112,20 @@ final class Overlay {
 
     /// Draw again with what's known now (the background sample usually lands just after the suggestion).
     func refresh() {
-        guard panel.isVisible, let l = last else { return }
-        show(l.text, at: l.caret, isFix: l.isFix, typo: l.typo, provisional: l.provisional)
+        guard panel.isVisible, let last else { return }
+        switch last {
+        case .suggestion(let text, let caret, let isFix, let typo, let provisional):
+            show(text, at: caret, isFix: isFix, typo: typo, provisional: provisional)
+        case .emoji(let items, let selected, let caret):
+            showEmoji(items, selected: selected, at: caret)
+        }
     }
 
     private var acceptHint: String? { (Settings.keyAcceptWord ?? Settings.keyAcceptAll)?.display }
 
     /// The shortcut appears when the complete suggestion is ready, so it only moves into place once.
     func show(_ text: String, at caret: NSRect, isFix: Bool = false, typo: NSRect? = nil, provisional: Bool = false) {
-        last = (text, caret, isFix, typo, provisional)
+        last = .suggestion(text: text, caret: caret, isFix: isFix, typo: typo, provisional: provisional)
         let f = font(caret)
         if isFix {
             let s = inline && typo != nil ? " " + text : "✎ " + text
@@ -125,6 +138,8 @@ final class Overlay {
 
     /// The selected emoji and its name, followed by the other matches; ↓ / ↑ cycle through them.
     func showEmoji(_ items: [Emoji.Item], selected: Int, at caret: NSRect) {
+        guard items.indices.contains(selected) else { return }
+        last = .emoji(items: items, selected: selected, caret: caret)
         let f = font(caret)
         let small = NSFont.systemFont(ofSize: max(10, f.pointSize * 0.8))
         let s = NSMutableAttributedString()
@@ -138,7 +153,6 @@ final class Overlay {
                 .font: small, .foregroundColor: LT.Palette.inkSubtle]))
         }
         // Emoji always get the bubble: they're a picker, not ghost text.
-        last = nil
         let keys = [acceptHint, others.isEmpty ? nil : "↓/→ next"].compactMap { $0 }
         present(s, hint: keys.isEmpty ? nil : keys.joined(separator: "   "), at: caret, forceBubble: true, plainSuggestion: false)
     }
@@ -276,8 +290,10 @@ final class StatusHUD {
     private let label = NSTextField(labelWithString: "")
     private let stack = NSStackView()
     private var hideWork: DispatchWorkItem?
+    private var generation = 0
+    var isVisible: Bool { panel.isVisible }
 
-    private init() {
+    init() {
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.level = .statusBar
         panel.isOpaque = false
@@ -318,8 +334,10 @@ final class StatusHUD {
         panel.contentView = background
     }
 
-    func show(_ message: String, symbol: String, accent: Bool = true) {
+    func show(_ message: String, symbol: String, accent: Bool = true, duration: TimeInterval = 1.35) {
         hideWork?.cancel()
+        generation &+= 1
+        let gen = generation
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
         icon.contentTintColor = accent ? LT.Palette.accentText : LT.Palette.inkMuted
@@ -341,16 +359,17 @@ final class StatusHUD {
             NSAnimationContext.runAnimationGroup { $0.duration = LT.Motion.popoverFade; panel.animator().alphaValue = 1 }
         }
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.generation == gen else { return }
             if LT.Motion.reduceMotion {
                 self.panel.orderOut(nil)
             } else {
                 NSAnimationContext.runAnimationGroup({ $0.duration = 0.18; self.panel.animator().alphaValue = 0 }) {
+                    guard self.generation == gen else { return }
                     self.panel.orderOut(nil)
                 }
             }
         }
         hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.35, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 }

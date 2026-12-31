@@ -7,6 +7,7 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var release: Updates.Release?
     private var updater: Updater?
+    private var isDownloading = false
     private let heading = NSTextField(labelWithString: "")
     private let subheading = NSTextField(wrappingLabelWithString: "")
     private let notes = NSTextView()
@@ -89,6 +90,8 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
         ])
 
         bar.style = .bar
+        bar.minValue = 0
+        bar.maxValue = 1
         bar.isIndeterminate = true
         bar.controlSize = .small
         bar.isHidden = true
@@ -208,14 +211,74 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
             setNotice("", kind: .neutral)
         }
         install.isEnabled = r.installProblem == nil
+        later.title = "Later"
         later.isEnabled = true
         github.isEnabled = true
     }
 
+    /// Exposed for tests verifying progress bar scaling and button state transitions.
+    var progressBarMaxValue: Double { bar.maxValue }
+    var progressBarValue: Double { bar.doubleValue }
+    var isInstallActive: Bool { updater != nil }
+
+    func applyStep(_ step: Updater.Step) {
+        switch step {
+        case .downloading(let f):
+            isDownloading = true
+            later.title = "Cancel"
+            later.isEnabled = true
+            bar.isHidden = false
+            if let f {
+                bar.stopAnimation(nil)
+                bar.isIndeterminate = false
+                bar.doubleValue = f
+                progressLabel.stringValue = "\(Int((f * 100).rounded()))%"
+                setNotice("Downloading update…", kind: .working)
+            } else {
+                bar.isIndeterminate = true
+                bar.startAnimation(nil)
+                progressLabel.stringValue = ""
+                setNotice("Downloading update…", kind: .working)
+            }
+        case .verifying:
+            isDownloading = false
+            later.title = "Later"
+            later.isEnabled = false
+            bar.isIndeterminate = true
+            bar.startAnimation(nil)
+            progressLabel.stringValue = ""
+            setNotice("Verifying the download…", kind: .working)
+        case .installing:
+            isDownloading = false
+            later.title = "Later"
+            later.isEnabled = false
+            setNotice("Installing update…", kind: .working)
+            progressLabel.stringValue = ""
+        case .relaunching:
+            isDownloading = false
+            later.title = "Later"
+            later.isEnabled = false
+            setNotice("Relaunching LocalType…", kind: .working)
+            progressLabel.stringValue = ""
+        case .failed(let why):
+            isDownloading = false
+            updater = nil
+            bar.stopAnimation(nil)
+            bar.isHidden = true
+            progressLabel.stringValue = ""
+            setNotice("Update failed: \(why)", kind: .error)
+            install.isEnabled = release?.installProblem == nil
+            later.title = "Later"
+            later.isEnabled = true
+        }
+    }
+
     @objc private func installNow() {
-        guard let r = release else { return }
+        guard updater == nil, let r = release else { return }
         install.isEnabled = false
-        later.isEnabled = false
+        isDownloading = true
+        later.title = "Cancel"
+        later.isEnabled = true
         bar.isHidden = false
         bar.isIndeterminate = true
         bar.startAnimation(nil)
@@ -223,46 +286,33 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
         let u = Updater()
         updater = u
         u.install(r) { [weak self] step in
-            guard let self else { return }
-            switch step {
-            case .downloading(let f):
-                if let f {
-                    self.bar.stopAnimation(nil)
-                    self.bar.isIndeterminate = false
-                    self.bar.doubleValue = f
-                    self.progressLabel.stringValue = "\(Int((f * 100).rounded()))%"
-                    self.setNotice("Downloading update…", kind: .working)
-                } else {
-                    self.bar.isIndeterminate = true
-                    self.bar.startAnimation(nil)
-                    self.progressLabel.stringValue = ""
-                    self.setNotice("Downloading update…", kind: .working)
-                }
-            case .verifying:
-                self.bar.isIndeterminate = true
-                self.bar.startAnimation(nil)
-                self.progressLabel.stringValue = ""
-                self.setNotice("Verifying the download…", kind: .working)
-            case .installing:
-                self.setNotice("Installing update…", kind: .working)
-                self.progressLabel.stringValue = ""
-            case .relaunching:
-                self.setNotice("Relaunching LocalType…", kind: .working)
-                self.progressLabel.stringValue = ""
-            case .failed(let why):
-                self.updater = nil
-                self.bar.stopAnimation(nil)
-                self.bar.isHidden = true
-                self.progressLabel.stringValue = ""
-                self.setNotice("Update failed: \(why)", kind: .error)
-                self.install.isEnabled = true
-                self.later.isEnabled = true
-            }
+            self?.applyStep(step)
         }
     }
 
     @objc private func openGitHub() { if let r = release { NSWorkspace.shared.open(r.url) } }
-    @objc private func close() { window?.close() }
+    @objc private func close() {
+        if isDownloading, let u = updater {
+            u.cancel()
+            updater = nil
+            isDownloading = false
+            bar.stopAnimation(nil)
+            bar.isHidden = true
+            progressLabel.stringValue = ""
+            setNotice("Update download cancelled.", kind: .neutral)
+            install.isEnabled = release?.installProblem == nil
+            later.title = "Later"
+            later.isEnabled = true
+            return
+        }
+        window?.close()
+    }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool { updater == nil }   // not mid-install
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if isDownloading {
+            close()
+            return true
+        }
+        return updater == nil   // not mid-install
+    }
 }

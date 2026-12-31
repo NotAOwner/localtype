@@ -96,29 +96,77 @@ enum ChatCompletion {
     private static let currency = try? NSRegularExpression(pattern:
         #"(?i)(?<![\p{L}\d])(?:(?:[$€£¥]|USD|EUR|GBP)\h?\d(?:[\d.,]*\d)?|\d(?:[\d.,]*\d)?\h?(?:[$€£¥]|USD|EUR|GBP|dollars?|euros?|dólares?|pounds?|libras?))(?![\p{L}\d])"#)
 
+    private static func regexMatches(_ regex: NSRegularExpression?, _ text: String) -> Bool {
+        guard let regex else { return false }
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
+    }
+
+    private static func regexFirstRange(_ regex: NSRegularExpression?, in text: String) -> Range<String.Index>? {
+        guard let regex,
+              let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) else { return nil }
+        return Range(match.range, in: text)
+    }
+
+    private static let budgetPromptRegex = try? NSRegularExpression(pattern: #"\b(?:budget of|presupuesto de)\s*$"#)
+    private static let totalPromptRegex = try? NSRegularExpression(
+        pattern: #"\b(?:(?:total (?:amount|cost|price)|final (?:cost|price)|amount due|invoice total) (?:was|is)|(?:precio|importe(?: total)?|coste(?: total)?) (?:es|fue)(?: de)?)\s*$"#
+    )
+    private static let reportPromptRegex = try? NSRegularExpression(
+        pattern: #"\b(?:revenue|earnings|income|sales|ingresos|ventas)(?: (?:last|this) (?:quarter|year|month)| del (?:trimestre|año|mes) pasado)? (?:was|is|were|fue|eran|fueron)\s*$"#
+    )
+    private static let budgetAssignRegex = try? NSRegularExpression(
+        pattern: #"\b(?:budget|presupuesto)\h*(?:(?:is|es)\h+)?(?:for |of |de )?[:=]?\h*$"#, options: .caseInsensitive
+    )
+    private static let invoiceAssignRegex = try? NSRegularExpression(
+        pattern: #"\b(?:invoice|amount|cost|price|estimate|quote|factura|importe|precio|coste)\h*(?:(?:is|es)\h+)?(?:for |of |de )?[:=]?\h*$"#, options: .caseInsensitive
+    )
+    private static let nameIntroPromptRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[\s,،.;:!?¡¿؟"“«'‘(\-])(?:my name is|me llamo|mi nombre es|je m['’]appelle|mon nom est|ich hei(?:ß|ss)e|mein name ist|mi chiamo|il mio nome è|meu nome é|chamo-me|اسمي|שמי|קוראים\h+לי)\s*$"#
+    )
+    private static let emailPromptRegex = try? NSRegularExpression(
+        pattern: #"\b(?:(?:my|our|mi|nuestro|nuestra|the|your|su|tu|la)\h+)?(?:e-?mail\h+address|dirección\h+de\h+correo(?:\h+electrónico)?|correo\h+electrónico)\h+(?:is|was|es|fue)\s*$"#
+    )
+    private static let firstPersonPrefixRegex = try? NSRegularExpression(pattern: #"^(?:my|our|mi|nuestro|nuestra)\b"#)
+    private static let privatePromptRegex = try? NSRegularExpression(pattern: #"\b(?:"# + [
+        #"(?:phone|mobile|cell|telephone|flight|order|tracking|confirmation|booking|reservation|reference|account|invoice|receipt|passport|serial|case|ticket|verification|security|access|pin|otp|2fa|two-factor|mfa)\h+(?:number|no\.?|code|id|token)\h+(?:is|was)"#,
+        #"(?:my|our|your|the)\h+(?:otp|2fa|two-factor|mfa)\h+(?:is|was)"#,
+        #"(?:(?:prescribed|recommended|daily|starting|current)\h+dos(?:e|age)|dos(?:e|age))\h+(?:is|was)"#,
+        #"(?:(?:my|our|your|the)\h+(?:(?:home|work|mailing|shipping|billing|street)\h+)?address|(?:zip|postal)\h+code|password|passcode|passphrase)\h+(?:is|was)"#,
+        #"(?:número\h+de\h+(?:teléfono|móvil|celular|vuelo|pedido|seguimiento|reserva|referencia|cuenta|factura|pasaporte)|código\h+de\h+(?:confirmación|verificación|seguimiento|reserva|acceso|doble\h+factor|autenticación)|código\h+(?:postal|otp|2fa)|dosis(?:\h+(?:prescrita|recomendada|diaria))?|contraseña|(?:mi|nuestro|su|tu)\h+(?:teléfono|móvil)|(?:mi|nuestra|la)\h+dirección(?:\h+(?:postal|de\h+envío))?)\h+(?:es|fue)"#,
+    ].joined(separator: "|") + #")\s*$"#)
+    private static let deadlinePromptRegex = try? NSRegularExpression(
+        pattern: #"\b(?:appeal|motion|claim|filing|lawsuit|tax\h+return)\h+(?:must\h+be\h+filed|is\h+due)\h+by\s*$"#
+    )
+    private static let dateEvidenceRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\h+\d{1,2}|\d{1,2}\h+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b"#
+    )
+    private static let scheduleTimeRegex = try? NSRegularExpression(
+        pattern: #"\b(?:(?:starts?|begins?|ends?|leaves?|departs?|arrives?|opens?|closes?)\h+at|(?:sale|saldrá|empieza|comienza|termina|acaba|llega|abre|cierra|quedamos|nos\h+vemos)\h+a\h+las)\s*$"#
+    )
+    private static let clockTimeRegex = try? NSRegularExpression(
+        pattern: #"(?i)(?:\b\d{1,2}:\d{2}\b|\b\d{1,2}\h*(?:a\.?m\.?|p\.?m\.?|o['’]clock)\b|\ba\h+las\h+(?:\d{1,2}|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)\b|\b(?:noon|midnight|mediodía|medianoche)\b)"#
+    )
+
     static func amount(after prefix: String, suffix: String) -> String? {
         let tail = String(prefix.suffix(160)).lowercased()
         guard let last = tail.split(whereSeparator: \.isWhitespace).last else { return nil }
         guard ["of", "de", "was", "is", "were", "fue", "es", "eran", "fueron"].contains(last) else { return nil }
-        let topic: String, end: Range<String.Index>
-        if let match = tail.range(of: #"\b(?:budget of|presupuesto de)\s*$"#, options: .regularExpression) {
+        let assignRegex: NSRegularExpression?, end: Range<String.Index>
+        if let match = regexFirstRange(budgetPromptRegex, in: tail) {
             end = match
-            topic = "budget|presupuesto"
-        } else if let match = tail.range(of: #"\b(?:(?:total (?:amount|cost|price)|final (?:cost|price)|amount due|invoice total) (?:was|is)|(?:precio|importe(?: total)?|coste(?: total)?) (?:es|fue)(?: de)?)\s*$"#,
-                                         options: .regularExpression) {
+            assignRegex = budgetAssignRegex
+        } else if let match = regexFirstRange(totalPromptRegex, in: tail) {
             end = match
-            topic = "invoice|amount|cost|price|estimate|quote|factura|importe|precio|coste"
+            assignRegex = invoiceAssignRegex
         } else {
             // A previous reporting period's figures do not establish this period's result.
-            let report = #"\b(?:revenue|earnings|income|sales|ingresos|ventas)(?: (?:last|this) (?:quarter|year|month)| del (?:trimestre|año|mes) pasado)? (?:was|is|were|fue|eran|fueron)\s*$"#
-            return tail.range(of: report, options: .regularExpression) == nil ? nil : ""
+            return regexMatches(reportPromptRegex, tail) ? "" : nil
         }
         let prior = String(prefix.dropLast(tail[end].count).suffix(400))
         guard suffix.allSatisfy(\.isWhitespace), let currency else { return "" }
         let matches = currency.matches(in: prior, range: NSRange(prior.startIndex..., in: prior))
-        let assignment = #"\b(?:\#(topic))\h*(?:(?:is|es)\h+)?(?:for |of |de )?[:=]?\h*$"#
         guard matches.count == 1, let range = Range(matches[0].range, in: prior),
-              prior[..<range.lowerBound].suffix(90).range(of: assignment, options: [.regularExpression, .caseInsensitive]) != nil
+              regexMatches(assignRegex, String(prior[..<range.lowerBound].suffix(90)))
         else { return "" }
         // Do not turn "$5 million", "$5–10" or a rate into a standalone "$5".
         let after = prior[range.upperBound...].drop(while: \.isWhitespace)
@@ -126,54 +174,48 @@ enum ChatCompletion {
         return (prefix.last?.isWhitespace == true ? "" : " ") + prior[range]
     }
 
-    private static let clockTimePattern =
-        #"(?i)(?:\b\d{1,2}:\d{2}\b|\b\d{1,2}\h*(?:a\.?m\.?|p\.?m\.?|o['’]clock)\b|\ba\h+las\h+(?:\d{1,2}|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)\b|\b(?:noon|midnight|mediodía|medianoche)\b)"#
-
     /// Known or unguessable personal details (self-introductions, contact details, IDs, and ungrounded clock times).
     /// Returns a concrete value when provided in the writer profile, "" to suppress fabrication, or nil for normal completion.
     static func personalDetail(after prefix: String, suffix: String, profile: String, context: String = "") -> String? {
+        profileDetail(after: prefix, suffix: suffix, profile: profile) ?? timeRestriction(after: prefix, context: context)
+    }
+
+    /// Resolve profile details and private requests before loading the model, reading the clipboard or searching history.
+    static func profileDetail(after prefix: String, suffix: String, profile: String) -> String? {
         let tail = String(prefix.suffix(160))
         let lower = tail.lowercased()
         let space = prefix.last?.isWhitespace == true ? "" : " "
         let nextVisible = suffix.prefix { !$0.isNewline }.first(where: { !$0.isWhitespace })
         let nextTokenChar = suffix.prefix { !$0.isNewline }.first(where: { !$0.isWhitespace && !"\"“«'‘([".contains($0) })
 
-        if lower.range(of: #"(?:^|[\s,،.;:!?¡¿؟"“«'‘(\-])(?:my name is|me llamo|mi nombre es|je m['’]appelle|mon nom est|ich hei(?:ß|ss)e|mein name ist|mi chiamo|il mio nome è|meu nome é|chamo-me|اسمي|שמי|קוראים\h+לי)\s*$"#,
-                       options: .regularExpression) != nil {
+        if regexMatches(nameIntroPromptRegex, lower) {
             guard nextTokenChar?.isUppercase != true,
                   nextTokenChar.map({ !isRightToLeft(String($0)) }) ?? true,
                   let name = profileName(in: profile) else { return "" }
             return stripSuffixOverlap(space + name, suffix: suffix)
         }
 
-        if let match = lower.range(of: #"\b(?:(?:my|our|mi|nuestro|nuestra|the|your|su|tu|la)\h+)?(?:e-?mail\h+address|dirección\h+de\h+correo(?:\h+electrónico)?|correo\h+electrónico)\h+(?:is|was|es|fue)\s*$"#,
-                                   options: .regularExpression) {
-            let firstPerson = lower[match].range(of: #"^(?:my|our|mi|nuestro|nuestra)\b"#, options: .regularExpression) != nil
+        if let match = regexFirstRange(emailPromptRegex, in: lower) {
+            let firstPerson = regexMatches(firstPersonPrefixRegex, String(lower[match]))
             guard firstPerson, nextVisible?.isLetter != true, nextVisible?.isNumber != true,
                   let email = profileEmail(in: profile) else { return "" }
             return stripSuffixOverlap(space + email, suffix: suffix)
         }
 
-        let privatePrompt = #"\b(?:"# + [
-            #"(?:phone|mobile|cell|telephone|flight|order|tracking|confirmation|booking|reservation|reference|account|invoice|receipt|passport|serial|case|ticket|verification|security|access|pin|otp|2fa|two-factor|mfa)\h+(?:number|no\.?|code|id|token)\h+(?:is|was)"#,
-            #"(?:my|our|your|the)\h+(?:otp|2fa|two-factor|mfa)\h+(?:is|was)"#,
-            #"(?:(?:prescribed|recommended|daily|starting|current)\h+dos(?:e|age)|dos(?:e|age))\h+(?:is|was)"#,
-            #"(?:(?:my|our|your|the)\h+(?:(?:home|work|mailing|shipping|billing|street)\h+)?address|(?:zip|postal)\h+code|password|passcode|passphrase)\h+(?:is|was)"#,
-            #"(?:número\h+de\h+(?:teléfono|móvil|celular|vuelo|pedido|seguimiento|reserva|referencia|cuenta|factura|pasaporte)|código\h+de\h+(?:confirmación|verificación|seguimiento|reserva|acceso|doble\h+factor|autenticación)|código\h+(?:postal|otp|2fa)|dosis(?:\h+(?:prescrita|recomendada|diaria))?|contraseña|(?:mi|nuestro|su|tu)\h+(?:teléfono|móvil)|(?:mi|nuestra|la)\h+dirección(?:\h+(?:postal|de\h+envío))?)\h+(?:es|fue)"#,
-        ].joined(separator: "|") + #")\s*$"#
-        if lower.range(of: privatePrompt, options: .regularExpression) != nil { return "" }
+        if regexMatches(privatePromptRegex, lower) { return "" }
+        return nil
+    }
 
-        let deadlinePrompt = #"\b(?:appeal|motion|claim|filing|lawsuit|tax\h+return)\h+(?:must\h+be\h+filed|is\h+due)\h+by\s*$"#
-        if lower.range(of: deadlinePrompt, options: .regularExpression) != nil {
+    static func timeRestriction(after prefix: String, context: String) -> String? {
+        let lower = String(prefix.suffix(160)).lowercased()
+        if regexMatches(deadlinePromptRegex, lower) {
             let source = context + "\n" + prefix
-            let datePattern = #"(?i)\b(?:\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\h+\d{1,2}|\d{1,2}\h+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b"#
-            if source.range(of: datePattern, options: .regularExpression) == nil { return "" }
+            if !regexMatches(dateEvidenceRegex, source) { return "" }
         }
 
-        let scheduleTime = #"\b(?:(?:starts?|begins?|ends?|leaves?|departs?|arrives?|opens?|closes?)\h+at|(?:sale|saldrá|empieza|comienza|termina|acaba|llega|abre|cierra|quedamos|nos\h+vemos)\h+a\h+las)\s*$"#
-        if lower.range(of: scheduleTime, options: .regularExpression) != nil {
+        if regexMatches(scheduleTimeRegex, lower) {
             let source = context + "\n" + prefix
-            if source.range(of: clockTimePattern, options: .regularExpression) == nil { return "" }
+            if !regexMatches(clockTimeRegex, source) { return "" }
         }
         return nil
     }
@@ -206,8 +248,8 @@ enum ChatCompletion {
         var ending: Character?
         for c in text.reversed() {
             if c.isWhitespace || "\"'”’»)]}".contains(c) { continue }
-            if c == "?" || c == "؟" { return "?" }
-            guard ".!…".contains(c) || isEmoji(c) else { break }
+            if c == "?" || c == "؟" || c == "？" { return "?" }
+            guard ".!…。！".contains(c) || isEmoji(c) else { break }
             ending = c
         }
         return ending
@@ -217,9 +259,29 @@ enum ChatCompletion {
     static func endsSentence(_ text: String) -> Bool { sentenceEnding(text) != nil }
 
     private static func lastSentence(in text: String) -> Substring {
-        text.suffix(240).split(whereSeparator: { $0.isNewline || ".!?؟…".contains($0) })
+        text.suffix(240).split(whereSeparator: { $0.isNewline || ".!?؟…。！？".contains($0) })
             .last(where: { $0.contains(where: \.isLetter) }) ?? ""
     }
+
+    private static let questionRequestRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b((can|could|will|would|may) (i|you|we)|do you have|what time|when|where)\b"#
+    )
+    private static let arrivalUpdateRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:I|we)(?:['’]ll| will) be (?:there|back|home|ready|over|around)\h*$"#
+    )
+    private static let indirectQuestionRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:do you know|can you tell me|could you confirm|let me know) (?:if|whether|when|where) \S+ .+"#
+    )
+    private static let thankYouRegexes: [(NLLanguage, NSRegularExpression?)] = [
+        (.english, try? NSRegularExpression(pattern: #"(?i)^\s*(thanks|thank you|i (really )?appreciate (it|your help))\b"#)),
+        (.spanish, try? NSRegularExpression(pattern: #"(?i)^\s*¡?(muchas )?gracias\b"#)),
+        (.french, try? NSRegularExpression(pattern: #"(?i)^\s*(merci( beaucoup)?|je vous remercie)\b"#)),
+        (.german, try? NSRegularExpression(pattern: #"(?i)^\s*(danke( sehr| schön)?|vielen dank)\b"#)),
+        (.italian, try? NSRegularExpression(pattern: #"(?i)^\s*(grazie( mille)?)\b"#)),
+        (.portuguese, try? NSRegularExpression(pattern: #"(?i)^\s*(muito )?obrigad[oa]\b"#)),
+        (.arabic, try? NSRegularExpression(pattern: #"^\s*(شكراً|شكرا|أشكرك|مشكور)(?:\s|$)"#)),
+        (.hebrew, try? NSRegularExpression(pattern: #"^\s*(תודה(\s+רבה)?)(?:\s|$)"#)),
+    ]
 
     /// Once the writer has finished a question or a thank-you, the model often switches speakers.
     static func senderCue(for text: String) -> String {
@@ -229,14 +291,16 @@ enum ChatCompletion {
                 return "The sender is writing this question to someone else. Continue by briefly explaining the sender's reason for asking.\n"
             }
             // Timing questions and direct requests can make the model promise to do the requested task.
-            let request = #"(?i)\b((can|could|will|would|may) (i|you|we)|do you have|what time|when|where)\b"#
-            if question.range(of: request, options: .regularExpression) != nil {
+            if regexMatches(questionRequestRegex, String(question)) {
                 return "The writer is waiting for the recipient to answer. In the writer's voice, briefly say why they need to know. Do not invent a topic or specific details.\n"
             }
             return "The draft is an outgoing question. Add an explanation from the sender, not an answer from the recipient.\n"
         }
         if indirectQuestion(text) {
             return "Finish this indirect question. Start with a verb such as 'is', 'will' or 'has', then end with a question mark. The subject is already written. No extra pronoun.\n"
+        }
+        if regexMatches(arrivalUpdateRegex, String(text.suffix(64))) {
+            return "Complete the arrival update with a brief time phrase such as 'soon' or 'as soon as I can'. Avoid specific times or numbers.\n"
         }
         switch thankYouLanguage(text) {
         case .english:
@@ -252,8 +316,7 @@ enum ChatCompletion {
     private static func indirectQuestion(_ text: String) -> Bool {
         let tail = lastSentence(in: text)
         guard tail.contains(" if ") || tail.contains(" whether ") || tail.contains(" when ") || tail.contains(" where ") else { return false }
-        let start = #"(?i)\b(?:do you know|can you tell me|could you confirm|let me know) (?:if|whether|when|where) \S+ .+"#
-        return !endsSentence(text) && tail.range(of: start, options: .regularExpression) != nil
+        return !endsSentence(text) && regexMatches(indirectQuestionRegex, String(tail))
     }
 
     /// The subject is already in "Do you know if the train". Keep "will arrive" from "will it arrive?".
@@ -267,15 +330,8 @@ enum ChatCompletion {
 
     private static func thankYouLanguage(_ text: String) -> NLLanguage? {
         guard endsSentence(text) else { return nil }
-        let sentence = lastSentence(in: text)
-        if sentence.range(of: #"(?i)^\s*(thanks|thank you|i (really )?appreciate (it|your help))\b"#, options: .regularExpression) != nil { return .english }
-        if sentence.range(of: #"(?i)^\s*¡?(muchas )?gracias\b"#, options: .regularExpression) != nil { return .spanish }
-        if sentence.range(of: #"(?i)^\s*(merci( beaucoup)?|je vous remercie)\b"#, options: .regularExpression) != nil { return .french }
-        if sentence.range(of: #"(?i)^\s*(danke( sehr| schön)?|vielen dank)\b"#, options: .regularExpression) != nil { return .german }
-        if sentence.range(of: #"(?i)^\s*(grazie( mille)?)\b"#, options: .regularExpression) != nil { return .italian }
-        if sentence.range(of: #"(?i)^\s*(muito )?obrigad[oa]\b"#, options: .regularExpression) != nil { return .portuguese }
-        if sentence.range(of: #"^\s*(شكراً|شكرا|أشكرك|مشكور)(?:\s|$)"#, options: .regularExpression) != nil { return .arabic }
-        if sentence.range(of: #"^\s*(תודה(\s+רבה)?)(?:\s|$)"#, options: .regularExpression) != nil { return .hebrew }
+        let sentence = String(lastSentence(in: text))
+        for (lang, regex) in thankYouRegexes where regexMatches(regex, sentence) { return lang }
         return nil
     }
 
@@ -299,6 +355,11 @@ enum ChatCompletion {
         "vs", "etc", "e.g", "i.e", "fig", "no", "núm", "pág", "vol",
     ]
 
+    static func isAbbreviation(before period: String.Index, in text: String) -> Bool {
+        let token = text[..<period].reversed().prefix { $0.isLetter || $0.isNumber || $0 == "." }
+        return abbreviations.contains(String(token.reversed()).lowercased())
+    }
+
     /// Capitalize the opening letter when the draft ends a real sentence (not an abbreviation, ellipsis, or version number).
     static func capitalizeSentenceStart(_ suggestion: String, prefix: String) -> String {
         guard !suggestion.isEmpty else { return suggestion }
@@ -306,11 +367,12 @@ enum ChatCompletion {
         guard !trimmed.isEmpty else { return suggestion }
         let afterBlankLine = prefix.hasSuffix("\n\n") || prefix.hasSuffix("\r\n\r\n")
         if !afterBlankLine {
-            guard let last = trimmed.last, ".!?".contains(last) else { return suggestion }
+            guard let last = trimmed.last, ".!?؟。！？".contains(last) else { return suggestion }
             if last == "." {
                 if trimmed.hasSuffix("..") { return suggestion }
-                let token = String(trimmed.dropLast().reversed().prefix { $0.isLetter || $0.isNumber || $0 == "." }.reversed()).lowercased()
-                if token.isEmpty || token.last?.isNumber == true || abbreviations.contains(token) { return suggestion }
+                let period = trimmed.index(before: trimmed.endIndex)
+                guard trimmed[..<period].last?.isLetter == true,
+                      !isAbbreviation(before: period, in: trimmed) else { return suggestion }
             }
         }
         var idx = suggestion.startIndex
@@ -336,9 +398,9 @@ enum ChatCompletion {
 
     /// Align straight or curly quotes and apostrophes with the current draft, app type, and macOS Smart Quotes.
     static func matchTypography(_ text: String, prefix: String, bundleID: String? = nil,
-                                smartQuotes: Bool = Settings.matchSmartQuotes,
-                                systemSmartQuotes: Bool = Settings.systemSmartQuotesEnabled) -> String {
-        guard smartQuotes, text.contains(where: { "'\"‘’“”".contains($0) }) else { return text }
+                                smartQuotes: @autoclosure () -> Bool = Settings.matchSmartQuotes,
+                                systemSmartQuotes: @autoclosure () -> Bool = Settings.systemSmartQuotesEnabled) -> String {
+        guard text.contains(where: { "'\"‘’“”".contains($0) }), smartQuotes() else { return text }
         let preferCurly: Bool
         if prefix.contains("`") {
             preferCurly = false
@@ -349,7 +411,7 @@ enum ChatCompletion {
         } else if Settings.isCodeApp(bundleID) {
             preferCurly = false
         } else {
-            preferCurly = systemSmartQuotes
+            preferCurly = systemSmartQuotes()
         }
         if !preferCurly {
             return String(text.map { ch -> Character in
@@ -405,13 +467,13 @@ enum ChatCompletion {
             s.removeLast()
         }
         guard !s.allSatisfy(\.isWhitespace) else { return "" }
-        if line.first == next, next.isLetter || next.isNumber { s += " " }
+        if line.first == next, next.isLetter || next.isNumber || next == "_" { s += " " }
         return s
     }
 
     /// Keep a single continuation. The sentence tokenizer also handles abbreviations and decimal points.
     private static func firstSentence(_ text: String) -> String {
-        guard text.dropLast().contains(where: { ".!?".contains($0) }) else { return text }
+        guard text.dropLast().contains(where: { ".!?؟。！？".contains($0) }) else { return text }
         let tokenizer = NLTokenizer(unit: .sentence)
         tokenizer.string = text
         // A numbered list marker such as "3." can be a separate token.
@@ -429,7 +491,16 @@ enum ChatCompletion {
         // empty continuation to the caller if the copy consumed the whole generation.
         if endsSentence(prefix) {
             let typed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
-            if reply.hasPrefix(typed) { return String(reply.dropFirst(typed.count)) }
+            if reply.hasPrefix(typed) {
+                let rest = reply.dropFirst(typed.count)
+                // A short generation can stop one letter into a new line after copying the entire question.
+                // Treat it like an empty echo so the caller can retry once with space for a complete word.
+                if rest.prefix(while: \.isWhitespace).contains(where: \.isNewline), endsInQuestion(prefix) {
+                    let continuation = rest.drop(while: \.isWhitespace)
+                    if continuation.count == 1, continuation.first?.isLetter == true { return "" }
+                }
+                return String(rest)
+            }
         }
         func norm(_ w: Substring) -> String { w.lowercased().filter { $0.isLetter || $0.isNumber } }
         let pw = prefix.split(whereSeparator: \.isWhitespace).map(norm).filter { !$0.isEmpty }
@@ -450,12 +521,12 @@ enum ChatCompletion {
             let word = rw[k - 1], key = normalized[k - 1]
             if key == last {
                 // "how are you doing?" extends a question the writer already closed with "how are you?".
-                if endsInQuestion(prefix), !word.contains("?"),
+                if endsInQuestion(prefix), !word.contains("?"), !word.contains("؟"), !word.contains("？"),
                    reply[word.endIndex...].first(where: { !$0.isWhitespace })?.isLowercase == true { return "" }
                 // Only discard the part already typed. The model may have added a comma or sentence ending.
                 if prefix.last?.isLetter == true || prefix.last?.isNumber == true,
                    let end = word.lastIndex(where: { $0.isLetter || $0.isNumber }),
-                   word[word.index(after: end)...].allSatisfy({ ",.;:!?…".contains($0) }) {
+                   word[word.index(after: end)...].allSatisfy({ ",.;:!?…؟،。！？".contains($0) }) {
                     return String(reply[word.index(after: end)...])
                 }
                 return String(reply[word.endIndex...])
@@ -544,14 +615,23 @@ enum ChatCompletion {
         let pWords = prefix.lowercased().split { !$0.isLetter }.map(String.init)
         guard let lastPrep = pWords.last, preps.contains(lastPrep) else { return s }
         let recent = pWords.dropLast().suffix(3)
-        let parts = s.dropFirst(lead.count).split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
+        var parts = s.dropFirst(lead.count).split(maxSplits: 4, whereSeparator: \.isWhitespace)[...]
         guard parts.count >= 2 else { return s }
+        func isInfinitive(_ word: String) -> Bool {
+            word.count >= 3 && (word.hasSuffix("ar") || word.hasSuffix("er") || word.hasSuffix("ir"))
+        }
         let first = parts[0].lowercased()
-        let second = parts[1].lowercased().filter(\.isLetter)
-        let isInfinitive = second.count >= 3 && (second.hasSuffix("ar") || second.hasSuffix("er") || second.hasSuffix("ir"))
-        guard clitics.contains(first), recent.contains(first), isInfinitive else { return s }
-        let rest = s.dropFirst(lead.count + parts[0].count).drop { $0 == " " }
-        return rest.isEmpty ? s : lead + rest
+        if clitics.contains(first), recent.contains(first), isInfinitive(parts[1].lowercased().filter(\.isLetter)) {
+            parts = parts.dropFirst()
+        }
+        // A model can restate the conjugated verb as an infinitive, as in "te escribo para escribir para".
+        if lastPrep == "para", parts.count >= 3, parts.dropFirst().first?.lowercased() == lastPrep,
+           let previous = recent.last, let verb = parts.first?.lowercased(), isInfinitive(verb),
+           verb.count >= 5, previous == verb.dropLast(2) + "o" {
+            parts = parts.dropFirst(2)
+        }
+        guard parts.startIndex > 0, let start = parts.first?.startIndex else { return s }
+        return lead + s[start...]
     }
 
     /// Square brackets the text doesn't use are the model's (made-up context lines, "[the amount]"): cut there.
@@ -611,35 +691,28 @@ enum ChatCompletion {
     /// ("esta tar" → "che", "a contarte"); with the options listed they pick the one that fits.
     /// Only where the model needs it: short fragments ("reu") and rare words that usually start a longer one ("tar").
     /// Longer fragments it finishes well by itself, and a list there nudges it off the right form ("forw" + "arding").
-    static func unfinishedWordHint(_ prefix: String, extraWords: [String] = []) -> String? {
-        guard let last = prefix.last, last.isLetter else { return nil }
-        let rawTail = String(prefix.reversed().prefix { $0.isLetter }.reversed())
-        guard rawTail.count >= 2 else { return nil }
-        if let before = prefix.dropLast(rawTail.count).last, before == "'" || before == "’" { return nil }
-
-        let frag = fragment(prefix)
+    static func unfinishedWordHint(_ prefix: String, extraWords: [String] = [], recordedWords: [String] = []) -> String? {
+        guard let rawTail = wordTail(in: prefix) else { return nil }
+        let frag = fragment(rawTail, in: prefix)
         let lowerTail = rawTail.lowercased()
         var seen = Set<String>(), words: [String] = []
-        // Personal/instruction vocabulary helps even for longer non-dictionary prefixes ("LocalT" → "LocalType").
-        if !extraWords.isEmpty, (frag != nil || !Spelling.isCommonWord(rawTail, in: prefix)) {
-            for w in extraWords
-            where w.count > rawTail.count && w.lowercased().hasPrefix(lowerTail) && !w.contains("'") && seen.insert(w.lowercased()).inserted {
+        func add(_ candidates: [String], upTo limit: Int) {
+            for w in candidates {
+                guard words.count < limit else { break }
+                let key = w.lowercased()
+                guard w.count > rawTail.count, key.hasPrefix(lowerTail), !w.contains("'"),
+                      seen.insert(key).inserted else { continue }
                 words.append(rawTail + w.dropFirst(rawTail.count))
-                if words.count == 3 { break }
             }
         }
+        // Personal/instruction vocabulary helps even for longer non-dictionary prefixes ("LocalT" → "LocalType").
+        if !extraWords.isEmpty || !recordedWords.isEmpty, frag != nil || !Spelling.isCommonWord(rawTail, in: prefix) {
+            add(extraWords, upTo: 3)
+            add(recordedWords, upTo: 3)
+        }
         if let tail = frag, tail.count <= 3 || Spelling.isWord(tail, in: prefix) {
-            if Settings.recordWriting {
-                for w in History.shared.completions(of: tail, limit: 3)
-                where seen.insert(w.lowercased()).inserted {
-                    words.append(w)
-                }
-            }
-            for w in Spelling.completions(of: tail, in: prefix)
-            where w.count > tail.count && w.lowercased().hasPrefix(lowerTail) && !w.contains("'") && seen.insert(w.lowercased()).inserted {
-                words.append(tail + w.dropFirst(tail.count))   // as typed: "Universi" → "Universidad"
-                if words.count == 6 { break }
-            }
+            add(Array(recordedWords.prefix(3)), upTo: 6)
+            if words.count < 6 { add(Spelling.completions(of: tail, in: prefix), upTo: 6) }
         }
         return words.isEmpty ? nil : "[Unfinished word \"\(rawTail)\": \(words.joined(separator: ", "))]\n"
     }
@@ -647,11 +720,20 @@ enum ChatCompletion {
     /// The half-typed word the text ends in: letters that aren't a word yet ("docum"), or a rare lowercase word that's
     /// usually the start of a longer one ("tar" → "tarde"). Common words and names ("con", "Madrid") don't count.
     static func fragment(_ prefix: String) -> String? {
+        guard let tail = wordTail(in: prefix) else { return nil }
+        return fragment(tail, in: prefix)
+    }
+
+    static func wordTail(in prefix: String) -> String? {
         guard let last = prefix.last, last.isLetter else { return nil }
         let tail = String(prefix.reversed().prefix { $0.isLetter }.reversed())
         guard tail.count >= 2 else { return nil }
         // The end of a contraction ("I'll", "we're"), not a word of its own: "ll" isn't the start of "llama".
         if let before = prefix.dropLast(tail.count).last, before == "'" || before == "’" { return nil }
+        return tail
+    }
+
+    private static func fragment(_ tail: String, in prefix: String) -> String? {
         if tail.first?.isUppercase == true { return Spelling.isWord(tail) ? nil : tail }   // a name in any language
         if !Spelling.isWord(tail, in: prefix) { return tail }
         if Spelling.isCommonWord(tail, in: prefix) { return nil }
@@ -723,10 +805,46 @@ enum ChatCompletion {
         #"siento (mucho )?que est[eé]s teniendo problemas"#,
     ].joined(separator: "|") + #")\b"#
 
+    private static let answerRegex = try? NSRegularExpression(pattern: answer)
+    private static let assistantPhrasesRegex = try? NSRegularExpression(pattern: assistantPhrases)
+    private static let replyOpeningRegex = try? NSRegularExpression(pattern: replyOpening)
+    private static let reversesModalRegex = try? NSRegularExpression(pattern: #"\bi('ll| will| can)\b"#)
+    private static let welcomeRegex = try? NSRegularExpression(
+        pattern: #"^¡?(no problem|anytime|my pleasure|it was (a |my )?pleasure|i('m| am) (happy|glad) to (help|assist)|de nada|con gusto|fue un placer|un placer|me alegra (mucho )?(poder|haber)|de rien|avec plaisir|je vous en prie|pas de problème|gern geschehen|gerne|kein problem|bitte sehr|prego|di niente|figurati|por nada|disponha|عفواً|عفوا|على الرحب والسعة|لا شكر على واجب|يسعدني مساعدتك|بكل سرور|אין בעד מה|בבקשה|בשמחה|שמח לעזור|אני שמח לעזור|על לא דבר)(?:\b|[\s,.;:!?؟]|$)"#
+    )
+    private static let shortOnlyMetaRegex = try? NSRegularExpression(
+        pattern: #"\b(i'?m sorry to hear|sorry to hear that|i (don'?t|do not) understand|no problem at all|no worries at all|no entiendo|de nada|con mucho gusto|afraid i can't help you with that)\b"#
+    )
+    private static let estimatedAmountRegex = try? NSRegularExpression(pattern: estimatedAmount, options: .caseInsensitive)
+    private static let markdownMarkerRegex = try? NSRegularExpression(
+        pattern: #"^\s*(?:[-*•–]\s+(?:\[[ xX]\]\s+)?|>\s+|\d+[.)]\s+)"#
+    )
+    private static let spellOutLock = NSLock()
+    private static var spellOutFormatters: [String: NumberFormatter] = [:]
+
+    private static func isSpelledOutNumber(_ text: String, locales: [String]) -> Bool {
+        spellOutLock.lock()
+        defer { spellOutLock.unlock() }
+        for locale in locales {
+            let formatter: NumberFormatter
+            if let cached = spellOutFormatters[locale] {
+                formatter = cached
+            } else {
+                let created = NumberFormatter()
+                created.numberStyle = .spellOut
+                created.locale = Locale(identifier: locale)
+                spellOutFormatters[locale] = created
+                formatter = created
+            }
+            if formatter.number(from: text) != nil { return true }
+        }
+        return false
+    }
+
     /// Catch promises that reverse the writer's request, such as "call me back" → "I'll call you back".
     /// Match the entire action so offering a different file or another way to reach the sender stays valid.
     private static func reversesRequest(_ suggestion: String, prefix: String) -> Bool {
-        guard suggestion.range(of: #"\bi('ll| will| can)\b"#, options: .regularExpression) != nil else { return false }
+        guard regexMatches(reversesModalRegex, suggestion) else { return false }
         let question = lastSentence(in: prefix).lowercased().split { !$0.isLetter }
         guard let you = question.firstIndex(of: "you"), you > 0,
               ["can", "could", "will", "would"].contains(question[you - 1]) else { return false }
@@ -744,20 +862,15 @@ enum ChatCompletion {
         guard !start.isEmpty else { return "" }
         if endsInQuestion(prefix) {
             // An answer to the writer, or a rewrite that tries to extend the already closed question.
-            if start.range(of: answer, options: .regularExpression) != nil || reversesRequest(start, prefix: prefix) { return "" }
+            if regexMatches(answerRegex, start) || reversesRequest(start, prefix: prefix) { return "" }
             if suggestion.first(where: { !$0.isWhitespace })?.isLowercase == true,
                prefix.first(where: \.isLetter)?.isUppercase == true { return "" }
         }
-        if start.range(of: assistantPhrases, options: .regularExpression) != nil ||
-            start.range(of: replyOpening, options: .regularExpression) != nil { return "" }
-        if thankYouLanguage(prefix) != nil {
-            let welcome = #"^¡?(no problem|anytime|my pleasure|it was (a |my )?pleasure|i('m| am) (happy|glad) to (help|assist)|de nada|con gusto|fue un placer|un placer|me alegra (mucho )?(poder|haber)|de rien|avec plaisir|je vous en prie|pas de problème|gern geschehen|gerne|kein problem|bitte sehr|prego|di niente|figurati|por nada|disponha|عفواً|عفوا|على الرحب والسعة|لا شكر على واجب|يسعدني مساعدتك|بكل سرور|אין בעד מה|בבקשה|בשמחה|שמח לעזור|אני שמח לעזור|על לא דבר)(?:\b|[\s,.;:!?؟]|$)"#
-            if start.range(of: welcome, options: .regularExpression) != nil { return "" }
-        }
+        if regexMatches(assistantPhrasesRegex, start) || regexMatches(replyOpeningRegex, start) { return "" }
+        if thankYouLanguage(prefix) != nil, regexMatches(welcomeRegex, start) { return "" }
         if endsSentence(prefix),
            start.hasPrefix("happy to help") || start.hasPrefix("happy to assist") { return "" }
-        let shortOnlyMeta = #"\b(i'?m sorry to hear|sorry to hear that|i (don'?t|do not) understand|no problem at all|no worries at all|no entiendo|de nada|con mucho gusto|afraid i can't help you with that)\b"#
-        guard start.range(of: shortOnlyMeta, options: .regularExpression) != nil else { return suggestion }
+        guard regexMatches(shortOnlyMetaRegex, start) else { return suggestion }
         // A longer text that itself is a conversation reply may legitimately say this; a few words never do.
         let quotesText = prefix.split(whereSeparator: \.isWhitespace).suffix(3).contains { w in
             w.count >= 3 && suggestion.localizedCaseInsensitiveContains("\"\(w.trimmingCharacters(in: .punctuationCharacters))")
@@ -775,32 +888,27 @@ enum ChatCompletion {
         var stop = words.endIndex
         for i in words.indices {
             let word = words[i]
+            let token = clean(word)
             // Spell-out formatters only recognize exact numbers. Estimates still imply a budget.
-            if moneyUnits.contains(clean(word)), i > 0 {
+            if moneyUnits.contains(token), i > 0 {
                 let phrase = words[max(0, i - 5)..<i].joined(separator: " ")
-                if let range = phrase.range(of: estimatedAmount, options: [.regularExpression, .caseInsensitive]) {
+                if let range = regexFirstRange(estimatedAmountRegex, in: phrase) {
                     let estimate = String(phrase[range])
-                    if !context.localizedCaseInsensitiveContains(estimate + " " + clean(word)) {
+                    if !context.localizedCaseInsensitiveContains(estimate + " " + token) {
                         stop = i - estimate.split(separator: " ").count
                         break
                     }
                 }
             }
-            let token = clean(word)
             if isEmailToken(token) || word.contains(where: { "$€£¥%".contains($0) }) || word.filter(\.isNumber).count >= 3 {
                 if !known.contains(token) { stop = i; break }
             } else if i > 0, let locales = amountUnits[token] {
                 // The model can also write out an amount ("fifty thousand dollars").
-                let formatter = NumberFormatter()
-                formatter.numberStyle = .spellOut
                 for start in max(0, i - 6)..<i where !words[start].isEmpty {
                     let amount = words[start..<i].joined(separator: " ").lowercased()
-                    let isNumber = Double(amount) != nil || locales.contains { locale in
-                        formatter.locale = Locale(identifier: locale)
-                        return formatter.number(from: amount) != nil
-                    }
+                    let isNumber = Double(amount) != nil || isSpelledOutNumber(amount, locales: locales)
                     guard isNumber else { continue }
-                    if !context.localizedCaseInsensitiveContains(amount + " " + clean(word)) { stop = start }
+                    if !context.localizedCaseInsensitiveContains(amount + " " + token) { stop = start }
                     break
                 }
                 if stop < words.endIndex { break }
@@ -831,16 +939,11 @@ enum ChatCompletion {
     /// The model sometimes switches language mid-sentence ("Could you plea" → "se me gustaría…"). When the text and
     /// the suggestion are confidently in different languages, keep only what finishes the current word, else nothing.
     static func dropLanguageSwitch(_ suggestion: String, prefix: String) -> String {
-        func language(_ s: String) -> (NLLanguage, Double)? {
-            let r = NLLanguageRecognizer()
-            r.languageConstraints = [.english, .spanish, .french, .german, .italian, .portuguese, .arabic, .hebrew]
-            r.processString(s)
-            return r.languageHypotheses(withMaximum: 1).first.map { ($0.key, $0.value) }
-        }
         func stripMarkdownMarkers(_ s: String) -> String {
-            s.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { line in
+            guard s.contains(where: { $0.isNewline || $0.isNumber || "-*•–>".contains($0) }) else { return s }
+            return s.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { line in
                 var l = String(line)
-                if let r = l.range(of: #"^\s*(?:[-*•–]\s+(?:\[[ xX]\]\s+)?|>\s+|\d+[.)]\s+)"#, options: .regularExpression) {
+                if let r = regexFirstRange(markdownMarkerRegex, in: l) {
                     l.removeSubrange(r)
                 }
                 return l
@@ -848,10 +951,9 @@ enum ChatCompletion {
         }
         let cleanSug = stripMarkdownMarkers(suggestion)
         let sugWords = cleanSug.split(whereSeparator: \.isWhitespace).filter { $0.contains(where: \.isLetter) }
-        guard sugWords.count >= 3, let (sugLang, p2) = language(cleanSug), p2 > 0.6 else { return suggestion }
+        guard sugWords.count >= 3, let (sugLang, p2) = Spelling.languageHypothesis(cleanSug), p2 > 0.6 else { return suggestion }
         let tail = stripMarkdownMarkers(String(prefix.suffix(200)))
         let tailWords = tail.split(whereSeparator: \.isWhitespace).filter { $0.contains(where: \.isLetter) }
-        let preferred = Set(Spelling.languages.map { String($0.prefix { $0 != "_" }) })
         let textLang: String?
         switch tailWords.count {
         case 0: textLang = nil
@@ -859,8 +961,8 @@ enum ChatCompletion {
         // most single words are clear.
         case 1: textLang = Spelling.language(of: tail).map { String($0.prefix { $0 != "_" }) }
         default:
-            textLang = language(tail).flatMap { lang, prob in
-                let threshold = preferred.contains(lang.rawValue) ? 0.6 : 0.85
+            textLang = Spelling.languageHypothesis(tail).flatMap { lang, prob in
+                let threshold = Spelling.preferred.contains(lang.rawValue) ? 0.6 : 0.85
                 return prob > threshold ? lang.rawValue : nil
             }
         }
@@ -902,7 +1004,7 @@ enum ChatCompletion {
                 return String(word.dropFirst(tail.count))
             }
             // The spacing after the repeat is redone below, as for any reply ("detalles." + " ¿Te" had two spaces).
-            t = prefix.last?.isNewline == true
+            t = prefix.last?.isNewline == true || endsInQuestion(prefix)
                 ? rest.trimmingCharacters(in: .whitespacesAndNewlines)
                 : rest.trimmingCharacters(in: .whitespaces)
         }
@@ -935,7 +1037,7 @@ enum ChatCompletion {
         }
         if last.isLetter, t.hasPrefix("n't") || t.hasPrefix("n’t") { return t }
         // Punctuation that attaches to the previous word.
-        if ".,;:!?)]}…%".contains(first) || first == "'" || first == "’" { return t }
+        if ".,;:!?)]}…%،؛؟。！？、".contains(first) || first == "'" || first == "’" { return t }
         if last.isLetter || last.isNumber {
             // A space in the model's copy of the sentence is stronger evidence than a possible compound.
             if separated, fragment(prefix) == nil { return " " + t }
@@ -1054,29 +1156,37 @@ enum ChatCompletion {
 
 }
 
-/// Dictionary checks in the user's own languages (e.g. English and Spanish).
-/// A small thread-safe cache: each suggestion asks about the same text and words many times (on the main thread for
-/// the typo check and hint, on the network thread for the join), and the same words again on the next keystroke.
+/// A bounded cache shared by the typing and model threads. Evict one old result at a time.
 final class Memo<Key: Hashable, Value> {
     private var store: [Key: Value] = [:]
+    private var order: [Key] = []
+    private var oldest = 0
     private let lock = NSLock()
     private let limit: Int
     init(limit: Int) { self.limit = limit }
     func value(_ key: Key, _ make: () -> Value) -> Value {
-        lock.lock()
-        if let v = store[key] { lock.unlock(); return v }
-        lock.unlock()
+        guard limit > 0 else { return make() }
+        if let found = lock.withLock({ store[key] }) { return found }
+        // Dictionary work may use another cache or take several milliseconds. Keep it outside the lock.
         let v = make()
-        lock.lock()
-        if store.count >= limit { store.removeAll(keepingCapacity: true) }
-        store[key] = v
-        lock.unlock()
-        return v
+        return lock.withLock {
+            if let found = store[key] { return found }
+            if order.count < limit {
+                order.append(key)
+            } else {
+                store.removeValue(forKey: order[oldest])
+                order[oldest] = key
+                oldest = (oldest + 1) % limit
+            }
+            store[key] = v
+            return v
+        }
     }
 }
 
 enum Spelling {
     private static let languageMemo = Memo<String, String?>(limit: 64)
+    private static let hypothesisMemo = Memo<String, (NLLanguage, Double)?>(limit: 16)
     private static let wordMemo = Memo<String, Bool>(limit: 4000)
     private struct CompletionKey: Hashable {
         let language: String?
@@ -1126,22 +1236,55 @@ enum Spelling {
     }
 
     private static let availableLanguages = NSSpellChecker.shared.availableLanguages
+    static let preferred = Set(languages.map { String($0.prefix { $0 != "_" }) })
+    private static let preferredLanguages = preferred.map { NLLanguage(rawValue: $0) }
+    private static let supportedLanguages: [NLLanguage] = [.english, .spanish, .french, .german, .italian, .portuguese, .arabic, .hebrew]
+    private static let coversPreferred = preferredLanguages.allSatisfy(supportedLanguages.contains)
+    private static let recognizerLock = NSLock()
+    private static let broadRecognizer: NLLanguageRecognizer = {
+        let r = NLLanguageRecognizer()
+        r.languageConstraints = supportedLanguages
+        return r
+    }()
+    private static let preferredRecognizer: NLLanguageRecognizer = {
+        let r = NLLanguageRecognizer()
+        r.languageConstraints = preferredLanguages
+        return r
+    }()
+
+    /// Spelling, previews and the final reply often need the same language estimate.
+    static func languageHypothesis(_ text: String) -> (NLLanguage, Double)? {
+        func recognize() -> (NLLanguage, Double)? {
+            recognizerLock.lock()
+            defer { recognizerLock.unlock() }
+            broadRecognizer.reset()
+            broadRecognizer.languageConstraints = supportedLanguages
+            broadRecognizer.processString(text)
+            return broadRecognizer.languageHypotheses(withMaximum: 1).first.map { ($0.key, $0.value) }
+        }
+        guard text.utf8.count <= 1200 else { return recognize() }
+        return hypothesisMemo.value(text, recognize)
+    }
 
     private static func detectLanguage(_ text: String) -> String? {
-        let preferred = Set(languages.map { String($0.prefix { $0 != "_" }) })
-        let broad = NLLanguageRecognizer()
-        broad.languageConstraints = [.english, .spanish, .french, .german, .italian, .portuguese, .arabic, .hebrew]
-        broad.processString(text)
-        if let (lang, p) = broad.languageHypotheses(withMaximum: 1).first, p > 0.8, !preferred.contains(lang.rawValue),
-           let match = availableLanguages.first(where: { $0 == lang.rawValue || $0.hasPrefix(lang.rawValue + "_") }) {
-            return match
+        if let (lang, p) = languageHypothesis(text), p > 0.8 {
+            // Reuse a confident result if the recognizer considered all the writer's languages.
+            if coversPreferred || !preferred.contains(lang.rawValue) {
+                let candidates = preferred.contains(lang.rawValue) ? languages : availableLanguages
+                if let match = candidates.first(where: { $0 == lang.rawValue || $0.hasPrefix(lang.rawValue + "_") }) {
+                    return match
+                }
+            }
         }
-        let r = NLLanguageRecognizer()
         // Only the user's own languages: far more confident on short texts ("Nos vemos esta" is 51 % Spanish
         // unconstrained, 99.9 % among English and Spanish).
-        r.languageConstraints = Array(Set(languages.map { NLLanguage(rawValue: String($0.prefix { $0 != "_" })) }))
-        r.processString(text)
-        guard let (lang, p) = r.languageHypotheses(withMaximum: 1).first, p > 0.6 else { return nil }
+        let top: (NLLanguage, Double)? = recognizerLock.withLock {
+            preferredRecognizer.reset()
+            preferredRecognizer.languageConstraints = preferredLanguages
+            preferredRecognizer.processString(text)
+            return preferredRecognizer.languageHypotheses(withMaximum: 1).first.map { ($0.key, $0.value) }
+        }
+        guard let (lang, p) = top, p > 0.6 else { return nil }
         return languages.first { $0 == lang.rawValue || $0.hasPrefix(lang.rawValue + "_") }
     }
 
@@ -1157,13 +1300,14 @@ enum Spelling {
     }
 
     private static func completions(of partial: String, in text: String?, language: String?) -> [String] {
+        let lower = partial.lowercased()
         func lookup(_ input: String) -> [String] {
             let key = CompletionKey(language: language, text: input, length: partial.utf16.count)
             return completionsMemo.value(key) {
                 let r = NSRange(location: input.utf16.count - key.length, length: key.length)
                 let words = NSSpellChecker.shared.completions(forPartialWordRange: r, in: input, language: language,
                                                              inSpellDocumentWithTag: 0) ?? []
-                return words.filter { !$0.contains(where: \.isWhitespace) && $0.lowercased().hasPrefix(partial.lowercased()) }
+                return words.filter { !$0.contains(where: \.isWhitespace) && $0.lowercased().hasPrefix(lower) }
             }
         }
         // Some dictionaries return no matches for a word alone. The preceding text also changes the ranking.
@@ -1179,7 +1323,7 @@ enum Spelling {
     static func completion(of partial: String, in text: String? = nil) -> String? {
         for lang in languages(for: text) {
             let list = completions(of: partial, in: text, language: lang)
-            if let w = list.first(where: { $0.lowercased().hasPrefix(partial.lowercased()) && $0.count > partial.count }) {
+            if let w = list.first(where: { $0.count > partial.count }) {
                 // Keep the typed capitalization.
                 return partial + w.dropFirst(partial.count)
             }

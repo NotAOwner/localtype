@@ -51,11 +51,46 @@ struct SystemSessionCache<Session> {
 
 /// Owns the LiteRT-LM engine on a serial queue. Only the text executor is enabled.
 final class CoreAIEngine {
+    /// Serializes a request's C cancellation callback against session teardown without blocking `CoreAIEngine.lock`.
+    private final class CancelGate {
+        private let lock = NSLock()
+        private var cancelFn: (() -> Void)?
+        private var cancelled = false
+
+        func arm(_ cancel: @escaping () -> Void) -> Bool {
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                cancel()
+                return false
+            }
+            cancelFn = cancel
+            lock.unlock()
+            return true
+        }
+
+        func trigger() {
+            lock.lock()
+            cancelled = true
+            let fn = cancelFn
+            cancelFn = nil
+            fn?()
+            lock.unlock()
+        }
+
+        func disarm() {
+            lock.lock()
+            cancelFn = nil
+            lock.unlock()
+        }
+    }
+
     static let shared = CoreAIEngine()
     private let queue = DispatchQueue(label: "localtype.coreai", qos: .userInitiated)
+    private let cancelQueue = DispatchQueue(label: "localtype.coreai.cancel", qos: .userInitiated)
     private let lock = NSLock()
     private var generations: [Request: UInt64] = [:]
-    private var active: (request: Request, generation: UInt64, cancel: () -> Void)?
+    private var active: (request: Request, generation: UInt64, gate: CancelGate)?
     private var runtime: Runtime?
     private var engine: OpaquePointer?
     private var loadedURL: URL?
@@ -70,15 +105,33 @@ final class CoreAIEngine {
 
     /// Reserve one generation for the original request and any retry. A retry must never cancel newer typing.
     func advance(_ request: Request) -> UInt64 {
+        let gateToCancel: CancelGate?
+        let next: UInt64
         lock.lock()
-        defer { lock.unlock() }
-        let next = generations[request, default: 0] + 1
+        next = generations[request, default: 0] + 1
         generations[request] = next
         if let active, active.request == request {
             self.active = nil
-            active.cancel()
+            gateToCancel = active.gate
+        } else {
+            gateToCancel = nil
+        }
+        lock.unlock()
+        if let gateToCancel {
+            cancelQueue.async { gateToCancel.trigger() }
         }
         return next
+    }
+
+    /// Drops cached screen/clipboard KV context immediately on focus, privacy, or settings changes.
+    func clearContextCache() {
+        queue.async { self.dropContextSession() }
+    }
+
+    private func dropContextSession() {
+        lastStableContext = nil
+        if let cachedContextSession { runtime?.deleteSession(cachedContextSession.session) }
+        cachedContextSession = nil
     }
 
     private func isCurrent(_ generation: UInt64, for request: Request) -> Bool {
@@ -104,9 +157,7 @@ final class CoreAIEngine {
     private func close() {
         idleWork?.cancel()
         idleWork = nil
-        lastStableContext = nil
-        if let cachedContextSession { runtime?.deleteSession(cachedContextSession.session) }
-        cachedContextSession = nil
+        dropContextSession()
         sessionCache.clear { self.runtime?.deleteSession($0.session) }
         if let engine { runtime?.deleteEngine(engine) }
         engine = nil
@@ -126,6 +177,30 @@ final class CoreAIEngine {
         queue.asyncAfter(deadline: .now() + Self.idleTimeout, execute: work)
     }
 
+    private func makeLifecycle(request: Request, expectedGeneration: UInt64?)
+        -> (begin: (() throws -> Void, @escaping () -> Void) throws -> Bool, finished: () -> Void) {
+        let gate = CancelGate()
+        let activeGen = expectedGeneration ?? 0
+        let begin: (() throws -> Void, @escaping () -> Void) throws -> Bool = { start, cancel in
+            self.lock.lock()
+            guard self.generations[request] == expectedGeneration else {
+                self.lock.unlock()
+                return false
+            }
+            self.active = (request, activeGen, gate)
+            self.lock.unlock()
+            try start()
+            return gate.arm(cancel)
+        }
+        let finished: () -> Void = {
+            self.lock.lock()
+            if self.active?.request == request, self.active?.gate === gate { self.active = nil }
+            self.lock.unlock()
+            gate.disarm()
+        }
+        return (begin, finished)
+    }
+
     func preload(_ url: URL, completion: @escaping (Error?) -> Void) {
         lock.lock()
         let previous = generations[.completion]
@@ -138,21 +213,17 @@ final class CoreAIEngine {
                 let idle = self.generations[.completion] == previous
                 self.lock.unlock()
                 if !alreadyLoaded && idle {
-                    // Warm the completion system-prompt KV cache and decoder while the app starts.
+                    // Warm the completion system-prompt KV cache and decoder while remaining immediately cancellable.
                     let system = ChatCompletion.systemPrompt()
                     let maxTokens = Settings.effectiveMaxTokens
+                    let lifecycle = self.makeLifecycle(request: .completion, expectedGeneration: previous)
                     if let cached = try? self.systemSession(runtime: runtime, engine: engine, system: system, maxTokens: maxTokens) {
                         _ = try? runtime.generateCached(cached, userText: "Continue the writer's text at ‸:\nThank you for‸",
-                                                        preview: nil) { start, _ in
-                            try start()
-                            return true
-                        } finished: {}
+                                                        preview: nil, start: lifecycle.begin, finished: lifecycle.finished)
                     } else {
                         let messages = [["role": "user", "content": "Finish this sentence in a few words: Thank you for"]]
-                        _ = try? runtime.generate(engine, messages: messages, maxTokens: 1, preview: nil) { start, _ in
-                            try start()
-                            return true
-                        } finished: {}
+                        _ = try? runtime.generate(engine, messages: messages, maxTokens: 1, preview: nil,
+                                                  start: lifecycle.begin, finished: lifecycle.finished)
                     }
                 }
                 self.scheduleIdleUnload()
@@ -208,19 +279,7 @@ final class CoreAIEngine {
             let result = Result {
                 let (runtime, engine) = try self.load(url)
                 guard self.isCurrent(generation, for: request) else { return "" }
-                let begin: (() throws -> Void, @escaping () -> Void) throws -> Bool = { start, cancel in
-                    self.lock.lock()
-                    defer { self.lock.unlock() }
-                    guard self.generations[request] == generation else { return false }
-                    try start()
-                    self.active = (request, generation, cancel)
-                    return true
-                }
-                let end: () -> Void = {
-                    self.lock.lock()
-                    if self.active?.request == request, self.active?.generation == generation { self.active = nil }
-                    self.lock.unlock()
-                }
+                let (begin, end) = self.makeLifecycle(request: request, expectedGeneration: generation)
                 // Reuse the prefilled system-prompt KV cache (and stable screen/app context when present) via session cloning.
                 if request == .completion, messages.count == 2,
                    messages[0]["role"] == "system", messages[1]["role"] == "user",
@@ -231,6 +290,10 @@ final class CoreAIEngine {
                     // requests and tiny headers never pay for a second NPU prefill chunk.
                     if let stableContext, stableContext.count >= Self.minCachedContextChars, stableContext.count <= 1500,
                        userText.hasPrefix(stableContext) {
+                        if let existing = self.cachedContextSession, existing.stableContext != stableContext {
+                            runtime.deleteSession(existing.session)
+                            self.cachedContextSession = nil
+                        }
                         let repeated = self.lastStableContext == stableContext
                         self.lastStableContext = stableContext
                         if repeated,
@@ -241,10 +304,11 @@ final class CoreAIEngine {
                                                                    start: begin, finished: end)
                         }
                     } else {
-                        self.lastStableContext = nil
+                        self.dropContextSession()
                     }
                     return try runtime.generateCached(base, userText: userText, preview: preview, start: begin, finished: end)
                 }
+                if request == .completion { self.dropContextSession() }
                 return try runtime.generate(engine, messages: messages, maxTokens: maxTokens, preview: preview,
                                             start: begin, finished: end)
             }
@@ -456,7 +520,7 @@ final class CoreAIEngine {
             let model = try make("Read model metadata") { openModel(url.path, $0) }
             defer { closeModel(model) }
             // LiteRT-LM C API enums: text modality = 0, NPU backend = 3.
-            var backends = [Int32](repeating: 0, count: 3)
+            var backends = [Int32](repeating: 0, count: 8)
             var count = 0
             let status = backends.withUnsafeMutableBufferPointer { textBackends(model, 0, $0.baseAddress, $0.count, &count) }
             try check(status, "Read text backends")
@@ -563,13 +627,15 @@ final class CoreAIEngine {
             let session = try make("Clone context session") { cloneSession(cached.session, $0) }
             let stream = Stream(runtime: self, preview: preview, parseJSON: false)
             let context = Unmanaged.passRetained(stream)
+            var started = false
             defer {
                 finished()
+                if started && !stream.sawFinalChunk { _ = cancelSession(session) }
                 deleteSession(session)
                 context.release()
             }
             try prefillText(session, tailText + cached.userSuffix)
-            let started = try start({
+            started = try start({
                 let status = runDecodeAsync(session, { context, chunk in
                     guard let context else { return }
                     Unmanaged<Stream>.fromOpaque(context).takeUnretainedValue().receive(chunk)
@@ -585,13 +651,15 @@ final class CoreAIEngine {
             let session = try make("Clone cached session") { cloneSession(cached.session, $0) }
             let stream = Stream(runtime: self, preview: preview, parseJSON: false)
             let context = Unmanaged.passRetained(stream)
+            var started = false
             defer {
                 finished()
+                if started && !stream.sawFinalChunk { _ = cancelSession(session) }
                 deleteSession(session)
                 context.release()
             }
             try prefillText(session, cached.userPrefix + userText + cached.userSuffix)
-            let started = try start({
+            started = try start({
                 let status = runDecodeAsync(session, { context, chunk in
                     guard let context else { return }
                     Unmanaged<Stream>.fromOpaque(context).takeUnretainedValue().receive(chunk)
@@ -639,8 +707,10 @@ final class CoreAIEngine {
             let conversation = try make("Create conversation") { makeConversation(engine, config, $0) }
             let stream = Stream(runtime: self, preview: preview)
             let context = Unmanaged.passRetained(stream)
+            var started = false
             defer {
                 finished()
+                if started && !stream.sawFinalChunk { _ = cancelStream(conversation) }
                 deleteConversation(conversation)
                 context.release()
             }
@@ -648,7 +718,7 @@ final class CoreAIEngine {
             defer { deleteOptions(options) }
             try check(setOutputLimit(options, Int32(maxTokens)), "Set output length")
             let input = try json(user)
-            let started = try start({
+            started = try start({
                 let status = sendStream(conversation, input, nil, options, { context, chunk in
                     guard let context else { return }
                     Unmanaged<Stream>.fromOpaque(context).takeUnretainedValue().receive(chunk)
@@ -679,6 +749,8 @@ final class CoreAIEngine {
                               isFinal: last)
             }
 
+            var sawFinalChunk: Bool { buffer.sawFinalChunk }
+
             func wait() throws -> String {
                 try buffer.wait()
             }
@@ -692,7 +764,14 @@ final class CoreAIEngine {
         private var preview: ((String) -> Void)?
         private var text = ""
         private var final = false
+        private var sawFinal = false
         private var error: Failure?
+
+        var sawFinalChunk: Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            return sawFinal
+        }
 
         init(preview: ((String) -> Void)?, parseJSON: Bool = true) {
             self.preview = preview
@@ -702,7 +781,7 @@ final class CoreAIEngine {
         func append(text raw: String?, error errorMessage: String? = nil, isFinal: Bool = false) {
             condition.lock()
             defer { condition.unlock() }
-            if let errorMessage { error = Failure(errorMessage) }
+            if let errorMessage, error == nil { error = Failure(errorMessage) }
             if let raw {
                 if parseJSON {
                     let data = Data(raw.utf8)
@@ -714,6 +793,7 @@ final class CoreAIEngine {
                     text += raw
                 }
             }
+            if isFinal { sawFinal = true }
             if isFinal || error != nil { final = true }
             condition.signal()
         }

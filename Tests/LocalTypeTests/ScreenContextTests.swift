@@ -94,6 +94,32 @@ final class ScreenContextTests: XCTestCase {
     }
 
     @MainActor
+    func testTimeoutReleasesDraftBeforeSlowCaptureFinishes() async {
+        final class Draft {}
+        let gate = AsyncStream<Void>.makeStream()
+        let screen = ScreenContext(readWindow: { _, _, _ in
+            for await _ in gate.stream {}
+            return nil
+        }, hasPermission: { true })
+        weak var held: Draft?
+        var completions = 0
+        await withCheckedContinuation { resumed in
+            let draft = Draft()
+            held = draft
+            screen.prepare(pid: 7, caret: .zero, title: "Chat", timeout: 0.01) { [draft] in
+                withExtendedLifetime(draft) { completions += 1 }
+                if completions == 1 { resumed.resume() }
+            }
+        }
+        XCTAssertNil(held, "A timed-out request should release the draft while recognition is still busy")
+        await withCheckedContinuation { finished in
+            screen.onCaptureFinished = { finished.resume() }
+            gate.continuation.finish()
+        }
+        XCTAssertEqual(completions, 1)
+    }
+
+    @MainActor
     func testNoScreenReadWithoutPermission() {
         let screen = ScreenContext(readWindow: { _, _, _ in
             XCTFail("Read a window without permission")
@@ -208,6 +234,28 @@ final class ScreenContextTests: XCTestCase {
         XCTAssertEqual(ScreenContext.background(screen, for: "Of course, ")?.latest, screen)
     }
 
+    func testScreenLengthLimitCannotSeparateCredentialLabelsFromTheirValues() {
+        let label = ScreenContext.Line(text: "Password:", rect: CGRect(x: 270, y: 80, width: 100, height: 14))
+        let value = ScreenContext.Line(text: "a synthetic sample value", rect: CGRect(x: 270, y: 110, width: 190, height: 14))
+        XCTAssertNil(ScreenContext.select([label, value], window: CGRect(x: 0, y: 0, width: 900, height: 500),
+                                          caret: CGPoint(x: 295, y: 470), field: nil, typed: "", limit: value.text.count))
+        XCTAssertNil(selection([label, value]))
+        let sidebarLabel = ScreenContext.Line(text: "Password:", rect: sidebar.rect)
+        XCTAssertEqual(selection([sidebarLabel, message]), "Coffee later?")
+    }
+
+    func testCredentialScreensAreNotUsedOrRetainedAsModelMessages() {
+        ScreenContext.clearMessageCache()
+        defer { ScreenContext.clearMessageCache() }
+        for example in ["Your verification code is 123456.", "Account login\nPassword:\nexampleword one two three",
+                        "Authorization: Bearer synthetic-value", "Código de verificación: 123456"] {
+            let screen = "We should review the schedule.\n" + example
+            XCTAssertNil(ScreenContext.background(screen, for: "Yes, "))
+            XCTAssertFalse(ScreenContext.hasCachedMessageLines)
+        }
+        XCTAssertEqual(ScreenContext.latestMessage(in: "Can you reset my password?"), "Can you reset my password?")
+    }
+
     func testShortReplyCueUsesTheIncomingQuestionOnly() {
         let question = "Are you still coming to the concert on Friday?"
         XCTAssertTrue(ScreenContext.replyCue(for: "Yes! ", latest: question).contains("concert"))
@@ -219,6 +267,18 @@ final class ScreenContextTests: XCTestCase {
         XCTAssertTrue(ScreenContext.replyCue(for: "I had a look at the", latest: "I'll look at them after lunch", screen: slack).contains("mockups"))
         let reddit = "I use Docker and light ML. Is 16 GB enough or should I get 24?"
         XCTAssertTrue(ScreenContext.replyCue(for: "honestly for that workload", latest: "Is 16 GB enough or should I get 24?", screen: reddit).contains("Docker"))
+    }
+
+    func testAgreeingToAnIncomingRequestKeepsTheWriterAsTheActor() {
+        for (prefix, question) in [("Yep, ", "Can you review the attached proposal?"),
+                                   ("Sure!", "Could you send the invoice?"),
+                                   ("Yes, ", "Would you file a ticket for the crash?")] {
+            let cue = ScreenContext.replyCue(for: prefix, latest: question)
+            XCTAssertTrue(cue.contains("I'll"), cue)
+        }
+        XCTAssertFalse(ScreenContext.replyCue(for: "No, ", latest: "Can you send the invoice?").contains("I'll"))
+        XCTAssertFalse(ScreenContext.replyCue(for: "Yes, ", latest: "Did you receive the invoice?").contains("I'll"))
+        XCTAssertFalse(ScreenContext.replyCue(for: "Sure!", latest: "Can you see the screen?").contains("I'll"))
     }
 
     func testLatestMessageUsesOnlyTheDraftTopicInAMixedChat() {
@@ -339,6 +399,11 @@ final class ScreenContextTests: XCTestCase {
         XCTAssertFalse(ScreenContext.hasCachedMessageLines)
         permitted = true
         XCTAssertNil(screen.text(pid: 7, caret: caret, title: "Slack", field: nil, excluding: ""))
+        await withCheckedContinuation { done in
+            screen.prepare(pid: 7, caret: caret, title: "Slack", timeout: 1) { done.resume() }
+        }
+        XCTAssertEqual(reads, 3, "Restored access must allow a fresh capture immediately")
+        XCTAssertEqual(screen.text(pid: 7, caret: caret, title: "Slack", field: nil, excluding: ""), "Newer confidential message.")
     }
 
     @MainActor
@@ -449,5 +514,15 @@ final class ScreenContextTests: XCTestCase {
         let stale = ScreenContext.background("Can you review the private budget tomorrow?", for: "Sure, ", expectedGeneration: oldGen)
         XCTAssertNil(stale)
         XCTAssertFalse(ScreenContext.hasCachedMessageLines)
+    }
+
+    func testSplitRowAndWrappedCredentialLinesAreBlockedInScreenSelection() {
+        let leftLabel = ScreenContext.Line(text: "Password", rect: CGRect(x: 270, y: 120, width: 70, height: 14))
+        let rightValue = ScreenContext.Line(text: ": sample-secret", rect: CGRect(x: 345, y: 120, width: 110, height: 14))
+        XCTAssertNil(selection([leftLabel, rightValue]))
+
+        let wrappedTop = ScreenContext.Line(text: "Your verification code", rect: CGRect(x: 270, y: 140, width: 180, height: 14))
+        let wrappedBottom = ScreenContext.Line(text: "is 123456.", rect: CGRect(x: 270, y: 156, width: 90, height: 14))
+        XCTAssertNil(selection([wrappedTop, wrappedBottom]))
     }
 }

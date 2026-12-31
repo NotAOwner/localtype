@@ -36,7 +36,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private let delAll = ltButton("Delete all…", destructive: true)
     private var rows: [History.Entry] = []
     private var appNames: [String: String] = [:]
-    private var historyObserver: NSObjectProtocol?
+    private var historyObservers: [NSObjectProtocol] = []
     private let dateFormat: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .short
@@ -50,7 +50,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     }
 
     deinit {
-        if let historyObserver { NotificationCenter.default.removeObserver(historyObserver) }
+        for observer in historyObservers { NotificationCenter.default.removeObserver(observer) }
     }
 
     func prepare() -> NSWindow? {
@@ -189,10 +189,18 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         ])
         w.contentView = content
         window = w
-        historyObserver = NotificationCenter.default.addObserver(forName: .historyChanged, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.window?.isVisible == true else { return }
-            self.reloadRows()
+        let handleHistoryUpdate: (Notification) -> Void = { [weak self] note in
+            let refresh = {
+                guard let self, self.window?.isVisible == true else { return }
+                if let sender = note.object as? History, sender !== self.history { return }
+                self.reloadRows()
+            }
+            if Thread.isMainThread { refresh() } else { DispatchQueue.main.async(execute: refresh) }
         }
+        historyObservers = [
+            NotificationCenter.default.addObserver(forName: .historyChanged, object: nil, queue: nil, using: handleHistoryUpdate),
+            NotificationCenter.default.addObserver(forName: .historySynced, object: nil, queue: nil, using: handleHistoryUpdate),
+        ]
     }
 
     private func appName(_ id: String?) -> String {
@@ -221,10 +229,16 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             updateActions()
             return
         }
+        let selectedEntries = Set(table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0] : nil })
         let q = search.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
         rows = history.entries.reversed().filter { q.isEmpty || $0.text.lowercased().contains(q) || appName($0.app).lowercased().contains(q) }
-        table.deselectAll(nil)
         table.reloadData()
+        let preserved = IndexSet(rows.indices.filter { selectedEntries.contains(rows[$0]) })
+        if preserved.isEmpty {
+            table.deselectAll(nil)
+        } else {
+            table.selectRowIndexes(preserved, byExtendingSelection: false)
+        }
         let total = history.count
         countLabel.stringValue = q.isEmpty
             ? "\(rows.count) \(rows.count == 1 ? "text" : "texts")"

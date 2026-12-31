@@ -136,7 +136,7 @@ final class ProtectedSecureTextField: NSSecureTextField {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let window = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 580, height: 340),
+let window = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 580, height: 530),
                       styleMask: [.titled], backing: .buffered, defer: false)
 window.title = "LocalType test document"
 let label = NSTextField(labelWithString: "Please review the document before Friday.")
@@ -160,6 +160,12 @@ func textArea(_ id: String, y: CGFloat, prefix: String, selection: String = "", 
     return editor
 }
 let editor = textArea("draft", y: 225, prefix: "Thanks for the update, I'll")
+textArea("identifier", y: 475, prefix: "Open project", suffix: "_report")
+textArea("decimal", y: 425, prefix: "The version is 3.", suffix: "14 today.")
+textArea("contraction", y: 375, prefix: "They don’", suffix: "t need it.")
+if CommandLine.arguments.last == "private" {
+    textArea("privateNote", y: 325, prefix: "Password: example only")
+}
 textArea("middle", y: 175, prefix: "Please 🌊 check", suffix: " today.")
 textArea("selection", y: 125, prefix: "It was", selection: " great ", suffix: "today.")
 textArea("readOnly", y: 75, prefix: "Read only text", protected: true).isEditable = false

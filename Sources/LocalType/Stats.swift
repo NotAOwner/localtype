@@ -4,7 +4,32 @@ import AppKit
 final class Stats {
     static let shared = Stats()
 
-    struct Day: Codable { var completions = 0, words = 0, chars = 0, apps: [String: Int] = [:] }
+    struct Day: Codable {
+        var completions = 0, words = 0, chars = 0, apps: [String: Int] = [:]
+
+        @discardableResult
+        mutating func record(_ text: String, app: String?, startingCompletion: Bool = true) -> Int {
+            guard !text.isEmpty else { return 0 }
+            let count = Stats.wordCount(text)
+            if startingCompletion { completions += 1 }
+            words += count
+            chars += text.count
+            if let app { apps[app, default: 0] += count }
+            return count
+        }
+
+        mutating func merge(_ other: Day) {
+            completions = Stats.add(completions, other.completions)
+            words = Stats.add(words, other.words)
+            chars = Stats.add(chars, other.chars)
+            apps.merge(other.apps, uniquingKeysWith: Stats.add)
+        }
+    }
+
+    private static func add(_ a: Int, _ b: Int) -> Int {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? Int.max : sum
+    }
     enum Metric: Int, CaseIterable { case words, completions, characters
         var title: String { ["Words", "Completions", "Characters"][rawValue] }
         func value(_ d: Day) -> Int { [d.words, d.completions, d.chars][rawValue] }
@@ -14,6 +39,9 @@ final class Stats {
     }
 
     private(set) var days: [String: Day] = [:]
+    private var loaded = false
+    private var dirty = false
+    var needsRetry: Bool { !loaded || dirty }
     private let url: URL
     private static let keyFormat: DateFormatter = {
         let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian); f.locale = Locale(identifier: "en_US_POSIX")
@@ -22,12 +50,34 @@ final class Stats {
 
     init(directory: URL = AppPaths.support) {
         url = directory.appendingPathComponent("stats.json")
-        if let d = try? Data(contentsOf: url), let v = try? JSONDecoder().decode([String: Day].self, from: d) { days = v }
+        loadIfNeeded()
     }
 
-    private func save() {
-        guard let d = try? JSONEncoder().encode(days) else { return }
-        try? d.write(to: url, options: .atomic)
+    /// Until the existing file is readable, retain only new counts in memory and leave the file alone.
+    private func loadIfNeeded() {
+        guard !loaded else { return }
+        do {
+            let stored = try JSONDecoder().decode([String: Day].self, from: Data(contentsOf: url))
+            guard stored.values.allSatisfy({ day in
+                day.words >= 0 && day.completions >= 0 && day.chars >= 0 && day.apps.values.allSatisfy { $0 >= 0 }
+            }) else { return }
+            for (key, day) in stored { days[key, default: Day()].merge(day) }
+        } catch CocoaError.fileReadNoSuchFile {
+            // Only a missing file means there is no previous history to preserve.
+        } catch { return }
+        loaded = true
+    }
+
+    private func save(_ values: [String: Day]) -> Bool {
+        do {
+            let data = try JSONEncoder().encode(values)
+            let directory = url.deletingLastPathComponent()
+            if !FileManager.default.fileExists(atPath: directory.path) {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch { return false }
     }
 
     static func key(_ date: Date) -> String { keyFormat.string(from: date) }
@@ -38,19 +88,35 @@ final class Stats {
 
     /// Count all inserted text, but only one completion per chain of Tab presses.
     func record(_ text: String, app: String?, startingCompletion: Bool = true, at date: Date = Date()) {
-        guard !text.isEmpty else { return }
-        let k = Stats.key(date)
-        var d = days[k] ?? Day()
-        let words = Stats.wordCount(text)
-        if startingCompletion { d.completions += 1 }
-        d.words += words
-        d.chars += text.count
-        if let app { d.apps[app, default: 0] += words }
-        days[k] = d
-        save()
+        var counts = Day()
+        counts.record(text, app: app, startingCompletion: startingCompletion)
+        record(counts, at: date)
     }
 
-    func reset() { days = [:]; save() }
+    /// All insertions confirmed in the same editor read require only one disk write.
+    func record(_ counts: Day, at date: Date = Date()) {
+        guard counts.chars > 0 else { return }
+        days[Stats.key(date), default: Day()].merge(counts)
+        dirty = true
+        flush()
+    }
+
+    @discardableResult
+    func flush() -> Bool {
+        loadIfNeeded()
+        guard loaded else { return false }
+        if dirty { dirty = !save(days) }
+        return !dirty
+    }
+
+    @discardableResult
+    func reset() -> Bool {
+        guard save([:]) else { return false }
+        days = [:]
+        loaded = true
+        dirty = false
+        return true
+    }
 
     var today: Day { days[Stats.key(Date())] ?? Day() }
 
@@ -70,7 +136,9 @@ final class Stats {
             case .month: bucketStart = cal.dateInterval(of: .month, for: cursor)?.start ?? cursor
             }
             let v = days[Stats.key(cursor)].map(metric.value) ?? 0
-            if let last = buckets.last, last.0 == bucketStart { buckets[buckets.count - 1].1 += v } else { buckets.append((bucketStart, v)) }
+            if let last = buckets.last, last.0 == bucketStart {
+                buckets[buckets.count - 1].1 = Self.add(last.1, v)
+            } else { buckets.append((bucketStart, v)) }
             cursor = cal.date(byAdding: .day, value: 1, to: cursor)!
         }
         return buckets
@@ -79,8 +147,8 @@ final class Stats {
     /// Total and average per active day over the last `span` days.
     func summary(span: Int, metric: Metric) -> (total: Int, perActiveDay: Int, words: Int) {
         let s = series(span: span, grouping: .day, metric: metric)
-        let words = series(span: span, grouping: .day, metric: .words).reduce(0) { $0 + $1.1 }
-        let total = s.reduce(0) { $0 + $1.1 }
+        let total = s.reduce(0) { Self.add($0, $1.1) }
+        let words = metric == .words ? total : series(span: span, grouping: .day, metric: .words).reduce(0) { Self.add($0, $1.1) }
         let active = s.filter { $0.1 > 0 }.count
         return (total, active > 0 ? total / active : 0, words)
     }
@@ -96,7 +164,7 @@ final class Stats {
         while cursor <= end {
             if let day = days[Stats.key(cursor)] {
                 for (app, words) in day.apps where words > 0 {
-                    totals[app, default: 0] += words
+                    totals[app] = Self.add(totals[app] ?? 0, words)
                 }
             }
             cursor = cal.date(byAdding: .day, value: 1, to: cursor)!

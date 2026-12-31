@@ -4,6 +4,69 @@ import XCTest
 @testable import LocalType
 
 final class AppFeatureTests: IsolatedSettingsTestCase {
+    func testSessionPreferencesKeepTypedOverridesOutOfTheOriginalSettings() {
+        let stored = SessionPreferences(["instructions": "Original", "batteryShorter": true, "maxTokens": 12])
+        let session = SessionPreferences(fallback: stored)
+        XCTAssertEqual(session.string(forKey: "instructions"), "Original")
+        session.set("Example", forKey: "instructions")
+        session.set(false, forKey: "batteryShorter")
+        session.set(32, forKey: "maxTokens")
+        XCTAssertFalse(session.bool(forKey: "batteryShorter"))
+        XCTAssertEqual(session.integer(forKey: "maxTokens"), 32)
+        XCTAssertEqual(session.string(forKey: "instructions"), "Example")
+        session.removeObject(forKey: "instructions")
+        XCTAssertEqual(session.string(forKey: "instructions"), "Original")
+        XCTAssertEqual(stored.string(forKey: "instructions"), "Original")
+        XCTAssertTrue(stored.bool(forKey: "batteryShorter"))
+        XCTAssertEqual(stored.integer(forKey: "maxTokens"), 12)
+        XCTAssertNil(SessionPreferences().object(forKey: "maxTokens"))
+    }
+
+    func testCaretWindowUsesBoundedUTF16ReadsAndValidatesBothSides() throws {
+        let before = String(repeating: "🌊", count: 1000)
+        let after = String(repeating: "abc", count: 200)
+        let all = before + after
+        let caret = before.utf16.count, count = all.utf16.count
+        var requests: [NSRange] = []
+        func read(_ start: Int, _ length: Int) -> String? {
+            let range = NSRange(location: start, length: length)
+            requests.append(range)
+            return (all as NSString).substring(with: range)
+        }
+        let window = try XCTUnwrap(AX.textWindow(caret: caret, total: count, read: read) {
+            XCTFail("The full document was unnecessary")
+            return nil
+        })
+        XCTAssertEqual(window.rawPrefix, String(before.suffix(750)))
+        XCTAssertEqual(window.after, String(after.prefix(256)))
+        XCTAssertEqual(window.trailingLength, after.utf16.count)
+        XCTAssertEqual(requests, [NSRange(location: 500, length: 1500), NSRange(location: 2000, length: 256)])
+        for failAt in [500, 2000] {
+            let fallback = try XCTUnwrap(AX.textWindow(caret: caret, total: count, read: { start, length in
+                start == failAt ? "partial" : read(start, length)
+            }, fullText: { all }))
+            XCTAssertEqual(fallback.rawPrefix, window.rawPrefix)
+            XCTAssertEqual(fallback.after, window.after)
+            XCTAssertNil(AX.textWindow(caret: caret, total: count, read: { start, length in
+                start == failAt ? nil : read(start, length)
+            }, fullText: { nil }))
+        }
+        requests.removeAll()
+        let end = try XCTUnwrap(AX.textWindow(caret: count, total: count, read: read, fullText: { nil }))
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(end.after, "")
+        XCTAssertEqual(end.trailingLength, 0)
+    }
+
+    func testCaretWindowRejectsInvalidOffsetsBeforeReadingTheField() {
+        for bad in [Int.min, -1, 0, NSNotFound, Int.max - 1] {
+            XCTAssertNil(AX.textWindow(caret: bad, total: Int.max, read: { _, _ in
+                XCTFail("Unexpected range request"); return nil
+            }, fullText: { XCTFail("Unexpected full read"); return nil }))
+        }
+        XCTAssertNil(AX.textWindow(caret: 12, total: nil, read: { _, _ in nil }, fullText: { "short" }))
+    }
+
     func testInvalidLengthsDelaysAndPersonalizationUseDefaults() {
         for value in [Int.min, -1, Int.max] {
             Settings.maxTokens = value
@@ -77,6 +140,121 @@ final class AppFeatureTests: IsolatedSettingsTestCase {
         reopened.reset()
         XCTAssertTrue(Stats(directory: directory).days.isEmpty)
         XCTAssertEqual(reopened.summary(span: 7, metric: .words).perActiveDay, 0)
+    }
+
+    func testStatisticsKeepUnreadableFileAndRecoverUnwrittenCounts() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("stats.json")
+        let original = Stats(directory: directory)
+        original.record("earlier work", app: "Mail")
+        let valid = try Data(contentsOf: url)
+        let unavailable = Data("{incomplete".utf8)
+        try unavailable.write(to: url)
+
+        let stats = Stats(directory: directory)
+        stats.record("new draft", app: "Chat")
+        XCTAssertTrue(stats.needsRetry)
+        XCTAssertFalse(stats.flush())
+        XCTAssertEqual(try Data(contentsOf: url), unavailable)
+        XCTAssertEqual(stats.today.words, 2)
+        try valid.write(to: url)
+        stats.record(" completed", app: "Chat", startingCompletion: false)
+        let restored = Stats(directory: directory).today
+        XCTAssertEqual(restored.words, 5)
+        XCTAssertEqual(restored.completions, 2)
+        XCTAssertEqual(restored.apps, ["Mail": 2, "Chat": 3])
+        XCTAssertEqual(stats.today.words, restored.words)
+        XCTAssertFalse(stats.needsRetry)
+    }
+
+    func testStatisticsCreateMissingDirectoryAndRetryAfterWriteFailure() throws {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: directory) }
+        let stats = Stats(directory: directory)
+        stats.record("first two", app: "Notes")
+        XCTAssertEqual(Stats(directory: directory).today.words, 2)
+        let url = directory.appendingPathComponent("stats.json")
+        try fm.removeItem(at: url)
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        stats.record(" three", app: "Notes", startingCompletion: false)
+        XCTAssertTrue(stats.needsRetry)
+        XCTAssertEqual(stats.today.words, 3)
+        XCTAssertFalse(stats.reset())
+        XCTAssertEqual(stats.today.words, 3)
+        try fm.removeItem(at: url)
+        XCTAssertTrue(stats.flush())
+        XCTAssertTrue(stats.flush())
+        XCTAssertFalse(stats.needsRetry)
+        XCTAssertEqual(Stats(directory: directory).today.words, 3)
+        stats.record(" four", app: "Notes", startingCompletion: false)
+        XCTAssertEqual(Stats(directory: directory).today.words, 4)
+        XCTAssertTrue(stats.reset())
+        XCTAssertTrue(Stats(directory: directory).days.isEmpty)
+    }
+
+    @MainActor
+    func testStatisticsRetryRestoresCountsAndClearsWarningInSettings() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let url = directory.appendingPathComponent("stats.json")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stats = Stats(directory: directory)
+        stats.record("new words", app: "Notes")
+        let settings = SettingsWindow(rememberWindow: false, stats: stats, hasSyncKey: { false })
+        let window = try XCTUnwrap(settings.prepare(page: 9))
+        func retry(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == "Retry" { return button }
+            return view.subviews.lazy.compactMap(retry).first
+        }
+        let content = try XCTUnwrap(window.contentView)
+        let button = try XCTUnwrap(retry(in: content))
+        try FileManager.default.removeItem(at: url)
+        button.performClick(nil)
+        XCTAssertNil(retry(in: content))
+        XCTAssertFalse(stats.needsRetry)
+        XCTAssertEqual(Stats(directory: directory).today.words, 2)
+    }
+
+    func testStatisticsRejectNegativeCountsAndHandleLargeSavedCounts() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("stats.json")
+        let today = Date()
+        let yesterday = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -1, to: today))
+        let invalid = try JSONEncoder().encode([Stats.key(today): Stats.Day(words: -1)])
+        try invalid.write(to: url)
+        let stats = Stats(directory: directory)
+        XCTAssertTrue(stats.needsRetry)
+        stats.record("new draft", app: "Chat")
+        XCTAssertEqual(try Data(contentsOf: url), invalid)
+        let full = Stats.Day(completions: .max, words: .max, chars: .max, apps: ["Chat": .max])
+        try JSONEncoder().encode([Stats.key(today): full, Stats.key(yesterday): full]).write(to: url)
+        XCTAssertTrue(stats.flush())
+        XCTAssertEqual(stats.today.words, Int.max)
+        XCTAssertEqual(stats.summary(span: 7, metric: .characters).total, Int.max)
+        XCTAssertEqual(stats.topApps(span: 7).first?.words, Int.max)
+    }
+
+    func testStatisticsBatchesRetainAppCountsAcrossRestarts() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stats = Stats(directory: directory)
+        var batch = Stats.Day()
+        XCTAssertEqual(batch.record(" check", app: "Mail"), 1)
+        XCTAssertEqual(batch.record(" the report", app: "Mail", startingCompletion: false), 2)
+        XCTAssertEqual(batch.record("📬", app: "Mail"), 0)
+        XCTAssertEqual(batch.record(" mañana", app: "Chat"), 1)
+        stats.record(batch)
+        let saved = Stats(directory: directory).today
+        XCTAssertEqual(saved.completions, 3)
+        XCTAssertEqual(saved.chars, " check the report📬 mañana".count)
+        XCTAssertEqual(saved.words, 4)
+        XCTAssertEqual(saved.apps, ["Mail": 3, "Chat": 1])
     }
 
     func testSeveralTabPressesCountTheFullTextAndOneCompletion() throws {
@@ -294,6 +472,40 @@ final class AppFeatureTests: IsolatedSettingsTestCase {
         XCTAssertEqual(history.entries.map(\.text), ["First recorded sentence for testing."])
     }
 
+    @MainActor
+    func testVisibleHistoryFollowsRemoteChangesWithoutSchedulingAnotherSync() throws {
+        _ = NSApplication.shared
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256)
+        let history = History(directory: dir) { key }
+        history.add("Keep this sentence selected.", app: "A")
+        let original = try XCTUnwrap(history.entries.first)
+        let controller = HistoryWindow(history: history)
+        let window = try XCTUnwrap(controller.prepare())
+        window.setFrameOrigin(NSPoint(x: -16000, y: -16000))
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        controller.selectRows([0])
+        let schedule = Sync.Schedule(enabled: { true }, sync: {})
+        schedule.update()
+        let newer = History.Entry(text: "A new sentence from the other Mac.", date: original.date.addingTimeInterval(1), app: "B")
+        XCTAssertEqual(history.merge([.init(entries: [newer], deleted: [:])]), 1)
+        XCTAssertEqual(controller.selectedTextForCopy(), original.text)
+        controller.selectRows([0])
+        XCTAssertEqual(controller.selectedTextForCopy(), newer.text)
+        XCTAssertEqual(history.merge([.init(entries: [], deleted: [History.fingerprint(newer.text): newer.date])]), 1)
+        XCTAssertNil(controller.selectedTextForCopy())
+        XCTAssertNil(schedule.pending)
+        controller.selectRows([0])
+        XCTAssertEqual(controller.selectedTextForCopy(), original.text)
+        history.add("An unrelated local sentence.", app: "A")
+        XCTAssertEqual(controller.selectedTextForCopy(), original.text)
+        XCTAssertNotNil(schedule.pending)
+        controller.deleteSelected()
+        XCTAssertEqual(history.entries.map(\.text), ["An unrelated local sentence."])
+    }
+
     func testResolveCaretRectPrefersInsertionPointAndFallsBackByDirection() {
         let prev = CGRect(x: 100, y: 200, width: 12, height: 18)
         let validRTL = CGRect(x: 100, y: 200, width: 0, height: 18)
@@ -416,5 +628,55 @@ final class AppFeatureTests: IsolatedSettingsTestCase {
         let topCountField = try XCTUnwrap(labels.first { $0.stringValue == "26 words (26%)" })
         XCTAssertGreaterThan(longTitleField.frame.width, 40)
         XCTAssertGreaterThanOrEqual(topCountField.frame.width + 1, topCountField.intrinsicContentSize.width)
+    }
+
+    @MainActor
+    func testEmojiOverlayRefreshesBackdropAndChoicesPanelPreservesAdjacentHover() {
+        _ = NSApplication.shared
+        let overlay = Overlay()
+        let item = Emoji.Item(char: "🔥", name: "fire", words: ["fire"])
+        let caret = NSRect(x: 200, y: 200, width: 0, height: 18)
+        overlay.backdrop = nil
+        overlay.showEmoji([item], selected: 0, at: caret)
+        XCTAssertTrue(overlay.isVisible)
+        XCTAssertFalse(overlay.isPreview)
+        XCTAssertNil(overlay.appearanceName)
+        overlay.backdrop = .black
+        overlay.refresh()
+        XCTAssertEqual(overlay.appearanceName, .darkAqua)
+        overlay.backdrop = .white
+        overlay.refresh()
+        XCTAssertEqual(overlay.appearanceName, .aqua)
+        overlay.hide()
+
+        let choices = ChoicesPanel()
+        choices.show(["first", "second", "third"], heading: "Other words", below: NSRect(x: 200, y: 9000, width: 10, height: 18))
+        XCTAssertTrue(choices.isVisible)
+        XCTAssertTrue(choices.hasRenderedRows)
+        if let screen = NSScreen.main {
+            XCTAssertLessThanOrEqual(choices.frame.maxY, screen.visibleFrame.maxY)
+        }
+        choices.simulateHoverEnter(row: 0)
+        choices.simulateHoverEnter(row: 1)
+        choices.simulateHoverExit(row: 0)
+        XCTAssertEqual(choices.selectedIndex, 1)
+        choices.moveSelection(delta: 1)
+        choices.simulateHoverExit(row: 1)
+        XCTAssertEqual(choices.selectedIndex, 2)
+        choices.hide()
+        XCTAssertFalse(choices.isVisible)
+        XCTAssertFalse(choices.hasRenderedRows)
+    }
+
+    @MainActor
+    func testStatusHUDSecondShowDuringFadeOutStaysVisible() async {
+        _ = NSApplication.shared
+        let hud = StatusHUD()
+        hud.show("First", symbol: "pause.circle", duration: 0.05)
+        XCTAssertTrue(hud.isVisible)
+        try? await Task.sleep(for: .milliseconds(90))
+        hud.show("Second", symbol: "text.cursor", duration: 0.6)
+        try? await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(hud.isVisible)
     }
 }

@@ -251,6 +251,34 @@ final class StartupTests: IsolatedSettingsTestCase {
     }
 
     @MainActor
+    func testMenuSkipsFieldLookupWhenInputIsRestricted() {
+        _ = NSApplication.shared
+        var owner: String? = ""
+        let ctrl = Controller(readContext: { nil }, isSecureInput: { owner != nil })
+        let delegate = AppDelegate(secureInputOwner: { owner }, controller: ctrl)
+        var reads = 0
+        func focused(_ pid: pid_t) -> AXUIElement? {
+            reads += 1
+            return AXUIElementCreateApplication(pid)
+        }
+        Settings.enabled = true
+        XCTAssertNil(delegate.menuFocusedElement(pid: getpid(), lookup: focused))
+        owner = "Terminal"
+        XCTAssertNil(delegate.menuFocusedElement(pid: getpid(), lookup: focused))
+        owner = nil
+        ctrl.pauseGlobally(for: 60)
+        XCTAssertNil(delegate.menuFocusedElement(pid: getpid(), lookup: focused))
+        ctrl.resumeGlobalPause()
+        Settings.enabled = false
+        XCTAssertNil(delegate.menuFocusedElement(pid: getpid(), lookup: focused))
+        Settings.enabled = true
+        XCTAssertNil(delegate.menuFocusedElement(pid: nil, lookup: focused))
+        XCTAssertEqual(reads, 0)
+        XCTAssertNotNil(delegate.menuFocusedElement(pid: getpid(), lookup: focused))
+        XCTAssertEqual(reads, 1)
+    }
+
+    @MainActor
     func testSecureInputTimedPauseAndQuickInstructionsInMenu() throws {
         _ = NSApplication.shared
         XCTAssertEqual(SecureInput.ownerPID(in: [["kCGSSessionSecureInputPID": NSNumber(value: 4242)]]), 4242)
@@ -438,5 +466,38 @@ final class StartupTests: IsolatedSettingsTestCase {
                             domain: "mail.example.test", webContext: .web(domain: "mail.example.test"))
         XCTAssertEqual(appLengthItem.title, "Completion Length for example.test")
         XCTAssertEqual(appLengthItem.submenu?.items.first?.title, "Use Default (Medium)")
+    }
+
+    @MainActor
+    func testSecureInputOwnerPIDPrefersActiveConsoleSession() {
+        let users: [[String: Any]] = [
+            ["kCGSSessionOnConsoleKey": false, "kCGSSessionUserIDKey": NSNumber(value: 502), "kCGSSessionSecureInputPID": NSNumber(value: 100)],
+            ["kCGSSessionOnConsoleKey": true, "kCGSSessionUserIDKey": NSNumber(value: 501), "kCGSSessionSecureInputPID": NSNumber(value: 200)],
+        ]
+        XCTAssertEqual(SecureInput.ownerPID(in: users, currentUID: 501), 200)
+        let otherUserOnly: [[String: Any]] = [
+            ["kCGSSessionOnConsoleKey": false, "kCGSSessionUserIDKey": NSNumber(value: 502), "kCGSSessionSecureInputPID": NSNumber(value: 100)],
+        ]
+        XCTAssertNil(SecureInput.ownerPID(in: otherUserOnly, currentUID: 501))
+    }
+
+    @MainActor
+    func testOnboardingReloadsInstructionsAndSettingsAppRuleEnablesSensitiveApps() {
+        _ = NSApplication.shared
+        Settings.instructions = "Original writing profile."
+        let onboarding = OnboardingWindow()
+        _ = onboarding.prepare()
+        XCTAssertEqual(onboarding.instructionsText, "Original writing profile.")
+        Settings.instructions = "Updated in Settings."
+        _ = onboarding.prepare()
+        XCTAssertEqual(onboarding.instructionsText, "Updated in Settings.")
+
+        Settings.enabledByDefault = true
+        Settings.appRules = [:]
+        XCTAssertTrue(SettingsWindow.defaultRuleForAddedApp("com.1password.1password"))
+        XCTAssertTrue(SettingsWindow.defaultRuleForAddedApp("com.apple.Passwords"))
+        XCTAssertFalse(SettingsWindow.defaultRuleForAddedApp("com.apple.TextEdit"))
+        Settings.enabledByDefault = false
+        XCTAssertTrue(SettingsWindow.defaultRuleForAddedApp("com.apple.TextEdit"))
     }
 }

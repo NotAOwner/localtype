@@ -24,6 +24,11 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
     private var models: [InstalledModel] = []
     private var importing = false
     private let store = ModelStore.shared
+    private var modelObserver: NSObjectProtocol?
+
+    deinit {
+        if let modelObserver { NotificationCenter.default.removeObserver(modelObserver) }
+    }
 
     /// Called whenever the model list or active model may have changed.
     var onChange: (() -> Void)?
@@ -208,7 +213,21 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         ])
         w.contentView = content
         window = w
+        modelObserver = NotificationCenter.default.addObserver(forName: .localModelChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.window != nil else { return }
+            self.reloadInstalledList()
+        }
         refresh()
+    }
+
+    private func reloadInstalledList() {
+        models = store.list()
+        table.reloadData()
+        let isEmpty = models.isEmpty
+        table.enclosingScrollView?.isHidden = isEmpty
+        emptyState.isHidden = !isEmpty
+        updateActions()
+        refreshPrimary()
     }
 
     private func setStatus(_ text: String, kind: StatusKind) {
@@ -377,6 +396,7 @@ final class ModelsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         store.download(entry) { [weak self] message, fraction in
             guard let self else { return }
             if let fraction {
+                self.bar.stopAnimation(nil)
                 self.bar.isIndeterminate = false
                 self.bar.doubleValue = fraction
                 self.progressLabel.stringValue = "\(Int((fraction * 100).rounded()))%"

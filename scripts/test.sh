@@ -30,11 +30,15 @@ cd "$(dirname "$0")/.."
 mkdir -p .build
 scratch=$(mktemp -d "$PWD/.build/LocalType-Tests.XXXXXXXX")
 fixturePID=""
-cleanup() {
+stopFixture() {
     if [[ -n "$fixturePID" ]]; then
         kill "$fixturePID" 2>/dev/null || true
         wait "$fixturePID" 2>/dev/null || true
+        fixturePID=""
     fi
+}
+cleanup() {
+    stopFixture
     rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -128,15 +132,22 @@ if (( full )); then
     plutil -insert CFBundlePackageType -string APPL "$host/Info.plist"
     swiftc scripts/TestWindow.swift -o "$host/MacOS/TestWindow"
     codesign --force --sign - "$scratch/TestWindow.app"
-    "$host/MacOS/TestWindow" "$scratch/ready" &
-    fixturePID=$!
-    for ((i=0; i<100; i++)); do
-        [[ ! -e "$scratch/ready" ]] || break
-        kill -0 "$fixturePID"
-        sleep 0.1
-    done
-    [[ -e "$scratch/ready" ]] || { echo "Test window did not start." >&2; exit 1; }
+    startFixture() {
+        local ready="$scratch/$1.ready" i
+        "$host/MacOS/TestWindow" "$ready" "$1" &
+        fixturePID=$!
+        for ((i=0; i<100; i++)); do
+            [[ ! -e "$ready" ]] || break
+            kill -0 "$fixturePID"
+            sleep 0.1
+        done
+        [[ -e "$ready" ]] || { echo "Test window did not start." >&2; exit 1; }
+    }
+    startFixture private
     check --selftest-fields "$bundle"
+    check --selftest-screen-private "$fixturePID"
+    stopFixture
+    startFixture clean
     if [[ -n "$model" ]]; then check --selftest-field "$bundle"; else skipped=$((skipped + 1)); fi
     check --selftest-screen "$fixturePID"
 fi

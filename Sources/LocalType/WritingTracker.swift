@@ -35,16 +35,16 @@ struct WritingTracker {
         }
         let text = current.rawPrefix
         var finished: [Sentence] = []
-        for i in text[start...].indices {
+        var consumed = start
+        for i in text[start...].indices where i >= consumed {
             if text[i].isNewline {
                 acceptedInSentence = false
                 continue
             }
             if accepted && !text[i].isWhitespace { acceptedInSentence = true }
-            guard ".!?".contains(text[i]) else { continue }
-            let next = text.index(after: i)
-            guard next == text.endIndex || text[next].isWhitespace else { continue }
-            if let sentence = History.lastSentence(String(text[...i]), completed: true) {
+            guard let end = History.sentenceEnd(in: text, at: i) else { continue }
+            consumed = end
+            if let sentence = History.sentence(in: text, before: i, through: end) {
                 finished.append(Sentence(text: sentence, accepted: acceptedInSentence))
             }
             acceptedInSentence = false

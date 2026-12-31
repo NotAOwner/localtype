@@ -65,6 +65,19 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
     func testMediumLimitAvoidsCuttingAWordGroupInHalf() {
         let cases = [
             ("I'm looking forw", "ard to hearing from you.", "ard to hearing from you."),
+            ("I'll be there", " as soon as I can.", " as soon as I can."),
+            ("We'll reply", " as soon as we can today.", " as soon as we can"),
+            ("I'll", " look into that right away.", " look into that right away."),
+            ("I'll", " look into that right before lunch.", " look into that right"),
+            ("The files", " are on the right side of the screen.", " are on the right"),
+            ("Notes\n", "4. Add a new shortcut", "4. Add a new shortcut"),
+            ("I reviewed the", " mockups and they look promising.", " mockups and they look promising."),
+            ("- ", "The export function must handle multiple files.", "The export function must handle"),
+            ("We", " can check if it works properly.", " can check if it"),
+            ("About the refund, ", "we expect it to be processed today.", "we expect it"),
+            ("Sí, ya hice el", " cambio y todo está funcionando correctamente.", " cambio y todo está funcionando"),
+            ("¿Cómo te sientes?", " Me siento un poco mejor.", " Me siento un poco mejor."),
+            ("אפשר לשלוח לי את הקובץ?", " אני צריך אותו כדי להשלים את העבודה.", " אני צריך אותו כדי להשלים"),
             ("Thanks!", " I really appreciate your help with this.", " I really appreciate your help"),
             ("I'll", " proceed with the next steps.", " proceed with the next steps."),
             ("Are you coming?", " I just wanted to confirm before leaving.", " I just wanted to confirm"),
@@ -157,6 +170,24 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         XCTAssertEqual(ChatCompletion.dropDoubledClitic(" preguntarte sobre el proyecto.",
                                                         prefix: "Buenos días Marta,\n\nTe escribo para"),
                        " preguntarte sobre el proyecto.")
+        XCTAssertEqual(ChatCompletion.finish("Te escribir para informarte sobre el proyecto.", cut: true, context: "",
+                                             prefix: "Buenos días Marta,\n\nTe escribo para"), " informarte sobre el proyecto.")
+        XCTAssertEqual(ChatCompletion.dropDoubledClitic(" llamar para confirmar la cita.", prefix: "Le llamo para"),
+                       " confirmar la cita.")
+        XCTAssertEqual(ChatCompletion.dropDoubledClitic(" llamar para pedir ayuda.", prefix: "Tengo tiempo para"),
+                       " llamar para pedir ayuda.")
+        XCTAssertEqual(ChatCompletion.dropDoubledClitic(" escribir para niños.", prefix: "Estoy aprendiendo a"),
+                       " escribir para niños.")
+    }
+
+    func testArabicQuestionMarksAndCommasAttachToTheLastWord() {
+        XCTAssertEqual(ChatCompletion.join("؟", after: "هل وصل الملف"), "؟")
+        XCTAssertEqual(ChatCompletion.join("، ثم نبدأ", after: "نراجع الملف"), "، ثم نبدأ")
+        XCTAssertEqual(ChatCompletion.join("؛ سأرسلها غداً", after: "النسخة جاهزة"), "؛ سأرسلها غداً")
+        XCTAssertEqual(ChatCompletion.join("。", after: "会議を開きます"), "。")
+        XCTAssertTrue(ChatCompletion.endsInQuestion("明日ですか？"))
+        XCTAssertEqual(ChatCompletion.finish("الملف؟ سأتصل بك لاحقاً.", cut: false, context: "", prefix: "هل وصل"),
+                       " الملف؟")
     }
 
     func testAdvanceSuggestionMatchesTypedPrefix() {
@@ -207,6 +238,37 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         XCTAssertEqual(Controller.restOfWord("ent shortly.", after: "I'll send the docum"), "ent")
         XCTAssertEqual(Controller.restOfWord(" the draft", after: "I'll send"), "")
         XCTAssertEqual(Controller.restOfWord("it", after: "I'll send "), "")
+    }
+
+    func testDisplayRulesStayConsistentWhenLengthChanges() {
+        Settings.matchSmartQuotes = true
+        let phrase = " proceed with the revisions immediately."
+        let draft = "Thanks for the update, I will"
+        let lengths = [0, 6, 12, 32, 6, 64, 12, 0]
+        let expected = ["", " proceed with", " proceed with the revisions", phrase, " proceed with", phrase,
+                        " proceed with the revisions", ""]
+        XCTAssertEqual(lengths.map { Controller.displayText(phrase, prefix: draft, maxTokens: $0) }, expected)
+        XCTAssertEqual(Controller.displayText("ent shortly.", prefix: "I'll send the docum", suffix: "today.", maxTokens: 0), "ent ")
+        XCTAssertEqual(Controller.displayText("Type later", prefix: "Use Local", maxTokens: 0,
+                                              knownWord: { $0 == "LocalType" }), "Type")
+        XCTAssertEqual(Controller.displayText(" don’t worry.", prefix: "Please", bundleID: "com.apple.dt.Xcode",
+                                              maxTokens: 12), " don't worry.")
+        XCTAssertEqual(Controller.displayText(" don't worry.", prefix: "I’ll help,", maxTokens: 12), " don’t worry.")
+    }
+
+    func testTypographySkipsUnusedSystemPreferenceReads() {
+        var reads = 0
+        func read() -> Bool { reads += 1; return true }
+        XCTAssertEqual(ChatCompletion.matchTypography(" hello", prefix: "Say", smartQuotes: read(),
+                                                      systemSmartQuotes: read()), " hello")
+        XCTAssertEqual(ChatCompletion.matchTypography(" won't", prefix: "I’ll", smartQuotes: true,
+                                                      systemSmartQuotes: read()), " won’t")
+        XCTAssertEqual(ChatCompletion.matchTypography(" won’t", prefix: "I", smartQuotes: false,
+                                                      systemSmartQuotes: read()), " won’t")
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(ChatCompletion.matchTypography(" won't", prefix: "I", smartQuotes: true,
+                                                      systemSmartQuotes: read()), " won’t")
+        XCTAssertEqual(reads, 1)
     }
 
     func testExtraGenerationRoomDoesNotOverrideTheDisplayLength() {
@@ -419,6 +481,24 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         XCTAssertEqual(ChatCompletion.finish("I'm sorry, I can't understand what you mean.", cut: true, context: "", prefix: "I"), "")
         XCTAssertEqual(ChatCompletion.finish("You are very welcome!", cut: true, context: "", prefix: "Thanks!"), "")
         XCTAssertEqual(ChatCompletion.finish("I'm sorry for the delay.", cut: true, context: "", prefix: "I"), "'m sorry for the delay.")
+    }
+
+    func testInterruptedQuestionEchoRetriesAndKeepsOnlyTheWritersNextLine() {
+        for (prefix, letter, continuation) in [
+            ("אפשר לשלוח לי את הקובץ?", "א", "אני צריך אותו לבדיקה."),
+            ("هل يمكنك إرسال الملف؟", "أ", "أحتاجه للمراجعة."),
+            ("Could you send the file?", "I", "I want to check it."),
+        ] {
+            for newline in ["\r", "\n", "\r\n"] {
+                let echo = prefix + " " + newline
+                XCTAssertEqual(ChatCompletion.stripEcho(echo + letter, prefix: prefix), "")
+                XCTAssertEqual(ChatCompletion.finish(echo + letter, cut: true, context: "", prefix: prefix), "")
+                XCTAssertEqual(ChatCompletion.finish(echo + continuation + newline + "Other text",
+                                                     cut: true, context: "", prefix: prefix), " " + continuation)
+            }
+        }
+        XCTAssertEqual(ChatCompletion.finish("Can you send it?\nSure, I'll send it now.", cut: true,
+                                             context: "", prefix: "Can you send it?"), "")
     }
 
     func testFollowingSentenceMayStartWithThePreviousLastWord() {
@@ -736,6 +816,19 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         XCTAssertNil(ChatCompletion.unfinishedWordHint("I opened the", extraWords: ["There", "LocalType"]))
     }
 
+    func testWordHintsCapCombinedPersonalAndDictionaryMatches() throws {
+        // Use an unknown fragment. macOS recognizes many common prefixes as abbreviations.
+        let personal = ["ZxqBoard", "ZxqDesk", "ZxqForm"]
+        let recorded = ["ZxqProject", "ZxqProgram", "ZxqPromise", "ZxqPrototype"]
+        let hint = ChatCompletion.unfinishedWordHint("We use Zxq", extraWords: personal, recordedWords: recorded)
+        XCTAssertEqual(hint, "[Unfinished word \"Zxq\": ZxqBoard, ZxqDesk, ZxqForm, ZxqProject, ZxqProgram, ZxqPromise]\n")
+        let unique = try XCTUnwrap(ChatCompletion.unfinishedWordHint("We use Zxq", extraWords: ["ZxqOne", "ZXQONE"],
+                                                                    recordedWords: ["zxqone", "zxqTwo"]))
+        XCTAssertTrue(unique.hasPrefix("[Unfinished word \"Zxq\": ZxqOne, ZxqTwo"))
+        XCTAssertNil(ChatCompletion.wordTail(in: "Tomorrow I'll"))
+        XCTAssertNil(ChatCompletion.wordTail(in: "We’re"))
+    }
+
     func testCustomVocabularyDeduplicatesAndFeedsKnownVocabulary() {
         let savedVocab = Settings.customVocabulary
         let savedInstr = Settings.instructions
@@ -761,6 +854,41 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         XCTAssertEqual(ChatCompletion.capitalizeSentenceStart(" ¿te viene bien?", prefix: "Hola Elena,\n\nEl jueves"), " ¿te viene bien?")
     }
 
+    func testCredentialLabelsAcrossSelectionAndCaretBoundaries() {
+        XCTAssertTrue(SensitiveText.containsCredential(before: "My pass", selected: "wo", after: "rd: example"))
+        XCTAssertTrue(SensitiveText.containsCredential(before: "Paste API_", after: "KEY=example"))
+        XCTAssertTrue(SensitiveText.containsCredential(before: "My note", selected: "PIN: 1234", after: ""))
+        XCTAssertFalse(SensitiveText.containsCredential(before: "Can we change the ", selected: "password", after: " tomorrow?"))
+    }
+
+    func testClipboardTypeAndChangeChecksRunBeforeReadingText() {
+        var reads = 0
+        var version = 0
+        func read() -> String {
+            reads += 1
+            return "A public note"
+        }
+        for types: [NSPasteboard.PasteboardType]? in [nil, [], [.png], [.string, .init("org.nspasteboard.ConcealedType")],
+                                                       [.init("org.nspasteboard.TransientType"), .string]] {
+            XCTAssertNil(LLM.safeClipboardText(types: types, text: read()))
+        }
+        XCTAssertEqual(reads, 0)
+        func switchDuringTypeCheck() -> [NSPasteboard.PasteboardType] {
+            version += 1
+            return [.string]
+        }
+        XCTAssertNil(LLM.safeClipboardText(types: switchDuringTypeCheck(), text: read(), changeCount: { version }))
+        XCTAssertEqual(reads, 0)
+        func switchDuringRead() -> String {
+            version += 1
+            return read()
+        }
+        XCTAssertNil(LLM.safeClipboardText(types: [.string], text: switchDuringRead(), changeCount: { version }))
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(LLM.safeClipboardText(types: [.string], text: read(), changeCount: { version }), "A public note")
+        XCTAssertEqual(reads, 2)
+    }
+
     func testSafeClipboardTextSkipsConcealedTypesAndSecretTokens() {
         for concealed in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
                           "org.nspasteboard.AutoGeneratedType", "com.agilebits.onepassword"] {
@@ -775,6 +903,23 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
             "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef",
             "Tr0ub4dor&3!xQ",
             "aB9kL2mP7qR4xZ8wN3vC",
+            "Authorization: Bearer synthetic-example-value",
+            "The verification code is 123456.",
+            "Código de verificación: 123 456",
+            "https://example.test/confirm?access_token=example-value",
+            #"{"api_key": "temporary example value"}"#,
+            "contraseña = sólo para las pruebas",
+            "SERVICE_API_KEY=temporary sample only",
+            "DB_PASSWORD=synthetic value",
+            "Bearer abcdef0123456789test0000",
+            "El co\u{301}digo de verificacio\u{301}n es 123456.",
+            "Mi contraseña\u{00a0}es ejemplo.",
+            "Le mot de passe est un exemple.",
+            "Das Passwort ist nur ein Beispiel.",
+            "A senha é um exemplo.",
+            "La password è un esempio.",
+            "كلمة المرور هي مثال فقط",
+            "הסיסמה היא דוגמה בלבד",
         ] {
             XCTAssertNil(LLM.safeClipboardText(types: [.string], text: secret), secret)
         }
@@ -784,11 +929,21 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
             "/Applications/LocalType.app",
             "alex@acme.com",
             "LocalType-0.5.1",
+            "Please reset your password before Friday.",
+            "We can update the API key tomorrow.",
+            "Hola, necesito cambiar la contraseña de mi cuenta.",
+            "The ticket number is 123456.",
+            "I reset my password yesterday.",
+            "The bearer of this letter can collect the parcel.",
+            "Pour changer le mot de passe, ouvre les réglages.",
+            "Der Passwortmanager ist auf dem neuesten Stand.",
         ] {
             XCTAssertEqual(LLM.safeClipboardText(types: [.string], text: safe), safe, safe)
         }
         let long = String(repeating: "hello ", count: 100)
         XCTAssertEqual(LLM.safeClipboardText(types: [.string], text: long)?.count, 400)
+        XCTAssertNil(LLM.safeClipboardText(types: [.string], text: long + "\nghp_1234567890abcdefghij1234567890ab"))
+        XCTAssertNil(LLM.safeClipboardText(types: [.string], text: String(repeating: "note ", count: 100_000)))
     }
 
     func testPerAppAndWebsiteCompletionLengthRulesAndFallbacks() {
@@ -1077,5 +1232,18 @@ final class ChatCompletionTests: IsolatedSettingsTestCase {
         XCTAssertEqual(ChatCompletion.dropLanguageSwitch("Send the updated summary before tomorrow morning",
                                                          prefix: "- [ ] Please review the attached project report\n- [ ] "),
                        "Send the updated summary before tomorrow morning")
+    }
+
+    func testReusedLanguageRecognizerKeepsConstraintsAcrossRepeatedLookups() {
+        // Run several distinct queries first so any reused NLLanguageRecognizer must reset and reapply constraints.
+        _ = Spelling.language(of: "Please review the attached project summary before noon.")
+        _ = Spelling.language(of: "Bonjour, merci beaucoup pour votre réponse rapide.")
+        _ = Spelling.language(of: "Hallo, vielen Dank für die schnelle Rückmeldung.")
+        if Spelling.preferred.contains("es") {
+            XCTAssertTrue(Spelling.language(of: "Nos vemos esta tar")?.hasPrefix("es") == true)
+            XCTAssertEqual(ChatCompletion.dropLanguageSwitch("I'll bring the dessert tomorrow.", prefix: "Claro, "), "")
+        }
+        let eng = Spelling.languageHypothesis("Please review the attached slides before noon.")
+        XCTAssertEqual(eng?.0, .english)
     }
 }

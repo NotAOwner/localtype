@@ -24,6 +24,45 @@ final class WritingTrackerTests: XCTestCase {
         XCTAssertEqual(finished, [.init(text: "Thanks for helping.", accepted: true)])
     }
 
+    func testSentenceHistoryPreservesDecimalsMailAddressesAndTitles() {
+        let drafts = [
+            "The fix for version 3.14.2 is ready.",
+            "Please email dev.team@example.com before Friday!",
+            "I spoke with Dr. Patel about the result.",
+            "The docs at https://example.org/help?page=2 are ready.",
+        ]
+        for draft in drafts {
+            tracker.reset()
+            let initial = field("Earlier text. " + draft.prefix(1))
+            _ = tracker.observe(initial)
+            let finished = tracker.observe(initial.inserting(String(draft.dropFirst())), accepted: true)
+            XCTAssertEqual(finished, [.init(text: draft, accepted: true)])
+            XCTAssertEqual(History.lastCompletedSentence(draft + " Working on version 2.1"), draft)
+        }
+    }
+
+    func testMultipleMarksQuotesAndRightToLeftSentencesStaySeparate() {
+        let initial = field("He")
+        _ = tracker.observe(initial)
+        XCTAssertEqual(tracker.observe(initial.inserting(" asked “Can we go?!” هل يمكننا الذهاب الآن؟ 今日はどうですか？いいですね。")), [
+            .init(text: "He asked “Can we go?!”", accepted: false),
+            .init(text: "هل يمكننا الذهاب الآن؟", accepted: false),
+            .init(text: "今日はどうですか？", accepted: false),
+            .init(text: "いいですね。", accepted: false),
+        ])
+    }
+
+    func testAnArabicQuestionEndsTheAcceptedSentence() {
+        let first = field("هل")
+        _ = tracker.observe(first)
+        let accepted = first.inserting(" يمكن إرسال الملف")
+        XCTAssertTrue(tracker.observe(accepted, accepted: true).isEmpty)
+        XCTAssertEqual(tracker.observe(accepted.inserting("؟ سأراجعه في الصباح.")), [
+            .init(text: "هل يمكن إرسال الملف؟", accepted: true),
+            .init(text: "سأراجعه في الصباح.", accepted: false),
+        ])
+    }
+
     func testOnlyTheSentenceWithAnAcceptanceIsMarked() {
         let initial = field("I")
         _ = tracker.observe(initial)

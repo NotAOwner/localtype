@@ -118,7 +118,9 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
         let source = source.resolvingSymlinksInPath()
         var src = stat(), dest = stat()
         guard stat(source.path, &src) == 0, src.st_mode & S_IFMT == S_IFREG else { return "Couldn’t read the model file." }
-        if stat(destination.path, &dest) == 0, src.st_dev == dest.st_dev, src.st_ino == dest.st_ino { return nil }
+        if stat(destination.path, &dest) == 0, src.st_dev == dest.st_dev, src.st_ino == dest.st_ino {
+            return validate(source)
+        }
 
         let directory = destination.deletingLastPathComponent()
         let staged = directory.appendingPathComponent(".\(UUID().uuidString).staging")

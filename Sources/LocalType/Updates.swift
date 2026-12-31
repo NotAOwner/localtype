@@ -88,17 +88,25 @@ enum Updates {
         return (release, checksumURL)
     }
 
-    static func check(recordDate: Bool = true, _ done: @escaping (Outcome) -> Void) {
+    static func check(recordDate: Bool = true, session: URLSession = .shared, _ done: @escaping (Outcome) -> Void) {
         var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("LocalType/\(current)", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 15
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        session.dataTask(with: req) { data, resp, err in
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let finish = { (o: Outcome) in
                 DispatchQueue.main.async {
-                    if recordDate { Settings.lastUpdateCheck = Date() }
-                    if case .available(let r) = o { available = r } else if case .upToDate = o { available = nil }
+                    switch o {
+                    case .available(let r):
+                        if recordDate { Settings.lastUpdateCheck = Date() }
+                        available = r
+                    case .upToDate:
+                        if recordDate { Settings.lastUpdateCheck = Date() }
+                        available = nil
+                    case .failed:
+                        break
+                    }
                     done(o)
                 }
             }
@@ -109,12 +117,19 @@ enum Updates {
             }
             guard isNewer(manifest.release.version, than: current) else { return finish(.upToDate) }
             if let shaURL = manifest.checksumURL {
-                URLSession.shared.dataTask(with: shaURL) { data, response, _ in
-                    var release = manifest.release
-                    if (response as? HTTPURLResponse)?.statusCode == 200,
-                       let data, let file = String(data: data, encoding: .utf8) {
-                        release.applyChecksumFile(file)
+                var shaReq = URLRequest(url: shaURL)
+                shaReq.setValue("LocalType/\(current)", forHTTPHeaderField: "User-Agent")
+                shaReq.timeoutInterval = 15
+                session.dataTask(with: shaReq) { data, response, error in
+                    if let error {
+                        return finish(.failed("Couldn't download the update checksum: \(error.localizedDescription)"))
                     }
+                    let shaStatus = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    guard shaStatus == 200, let data, let file = String(data: data, encoding: .utf8) else {
+                        return finish(.failed("Couldn't read the update checksum (status \(shaStatus))."))
+                    }
+                    var release = manifest.release
+                    release.applyChecksumFile(file)
                     finish(.available(release))
                 }.resume()
             } else {
@@ -149,23 +164,53 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
     private var onStep: ((Step) -> Void)?
     private var release: Updates.Release?
     private var task: URLSessionDownloadTask?
-    private let cancelLock = NSLock()
+    private let stateLock = NSLock()
+    private var activeAttempt: UInt64 = 0
     private var _cancelled = false
-    private var isCancelled: Bool {
-        get { cancelLock.lock(); defer { cancelLock.unlock() }; return _cancelled }
-        set { cancelLock.lock(); _cancelled = newValue; cancelLock.unlock() }
+
+    private func beginAttempt() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        activeAttempt &+= 1
+        _cancelled = false
+        return activeAttempt
     }
 
-    func install(_ release: Updates.Release, onStep: @escaping (Step) -> Void) {
+    private func invalidateAttempt() {
+        stateLock.lock()
+        activeAttempt &+= 1
+        _cancelled = true
+        stateLock.unlock()
+    }
+
+    private func isActive(_ attempt: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return !_cancelled && activeAttempt == attempt
+    }
+
+    private var currentAttempt: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeAttempt
+    }
+
+    private var isCancelled: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _cancelled
+    }
+
+    func install(_ release: Updates.Release, configuration: URLSessionConfiguration = .ephemeral, onStep: @escaping (Step) -> Void) {
         session?.invalidateAndCancel()
         session = nil
         task = nil
-        isCancelled = false
+        let attempt = beginAttempt()
         self.release = release
         self.onStep = onStep
-        if let problem = release.installProblem { return fail(problem) }
+        if let problem = release.installProblem { return fail(problem, attempt: attempt) }
         guard let zip = release.zip else { return }
-        let s = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+        let s = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
         session = s
         task = s.downloadTask(with: zip)
         task?.resume()
@@ -173,23 +218,24 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
     }
 
     func cancel() {
-        isCancelled = true
+        invalidateAttempt()
         task?.cancel()
         task = nil
+        release = nil
         onStep = nil
         session?.invalidateAndCancel()
         session = nil
     }
 
-    private func fail(_ why: String) {
+    private func fail(_ why: String, attempt: UInt64) {
         DispatchQueue.main.async {
-            guard !self.isCancelled else { return }
+            guard self.isActive(attempt) else { return }
             self.onStep?(.failed(why))
         }
     }
-    private func step(_ s: Step) {
+    private func step(_ s: Step, attempt: UInt64) {
         DispatchQueue.main.async {
-            guard !self.isCancelled else { return }
+            guard self.isActive(attempt) else { return }
             self.onStep?(s)
         }
     }
@@ -203,15 +249,24 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         session.finishTasksAndInvalidate()
         guard task === self.task, !isCancelled else { return }
+        let attempt = currentAttempt
         self.task = nil
-        if let error, (error as NSError).code != NSURLErrorCancelled { fail("Download failed: \(error.localizedDescription)") }
+        if let error {
+            fail("Download failed: \(error.localizedDescription)", attempt: attempt)
+        } else {
+            fail("The server did not return an app archive.", attempt: attempt)
+        }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         guard downloadTask === task, !isCancelled else { return }
+        let attempt = currentAttempt
         self.task = nil
         guard let response = downloadTask.response as? HTTPURLResponse, response.statusCode == 200 else {
-            return fail("The server did not return an app archive.")
+            return fail("The server did not return an app archive.", attempt: attempt)
+        }
+        guard let checksum = release?.sha256, let version = release?.version else {
+            return fail("Missing update information.", attempt: attempt)
         }
         // The temporary file is deleted when this returns: move it somewhere of our own first.
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("LocalType-update-\(UUID().uuidString)")
@@ -221,10 +276,12 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
             try FileManager.default.moveItem(at: location, to: zip)
         } catch {
             try? FileManager.default.removeItem(at: work)
-            return fail("Couldn't save the download: \(error.localizedDescription)")
+            return fail("Couldn't save the download: \(error.localizedDescription)", attempt: attempt)
         }
         onStep?(.verifying)
-        DispatchQueue.global(qos: .userInitiated).async { self.finish(zip: zip, work: work) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.finish(zip: zip, work: work, checksum: checksum, version: version, attempt: attempt)
+        }
     }
 
     // MARK: Verify and install (background queue)
@@ -259,29 +316,32 @@ final class Updater: NSObject, URLSessionDownloadDelegate {
         return app
     }
 
-    private func finish(zip: URL, work: URL) {
+    private func finish(zip: URL, work: URL, checksum: String, version: String, attempt: UInt64) {
         defer { try? FileManager.default.removeItem(at: work) }
-        guard let release, let checksum = release.sha256 else { return fail("Missing update information.") }
+        guard isActive(attempt) else { return }
         let target = Bundle.main.bundleURL
         let app: URL
         do {
             app = try Self.verifiedApp(zip: zip, unpacked: work.appendingPathComponent("unpacked"),
-                                       checksum: checksum, version: release.version)
+                                       checksum: checksum, version: version)
             try Self.prepareSigningIdentity(of: app, replacing: target)
         } catch {
-            return fail(error.localizedDescription)
+            return fail(error.localizedDescription, attempt: attempt)
         }
 
-        guard !isCancelled else { return }
-        step(.installing)
+        guard isActive(attempt) else { return }
+        step(.installing, attempt: attempt)
         do {
             _ = try FileManager.default.replaceItemAt(target, withItemAt: app, backupItemName: nil, options: [])
         } catch {
-            return fail("Couldn't replace \(target.path): \(error.localizedDescription)")
+            return fail("Couldn't replace \(target.path): \(error.localizedDescription)", attempt: attempt)
         }
-        guard !isCancelled else { return }
-        step(.relaunching)
-        DispatchQueue.main.async { Updater.relaunch(target) }
+        guard isActive(attempt) else { return }
+        step(.relaunching, attempt: attempt)
+        DispatchQueue.main.async {
+            guard self.isActive(attempt) else { return }
+            Updater.relaunch(target)
+        }
     }
 
     private struct SigningFailure: LocalizedError {

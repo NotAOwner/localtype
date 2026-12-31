@@ -11,6 +11,7 @@ final class AccessoryButton {
 
     private let panel: NSPanel
     private var timer: Timer?
+    private var repositionWork: DispatchWorkItem?
     private static let size: CGFloat = 24
 
     private init() {
@@ -44,11 +45,14 @@ final class AccessoryButton {
     func update() {
         if Settings.showAccessoryButton && Settings.enabled && !Controller.shared.isTemporarilyPaused {
             if timer == nil {
-                timer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in self?.follow() }
+                let t = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.follow() }
+                t.tolerance = 0.25
+                timer = t
             }
             follow()
         } else {
             timer?.invalidate(); timer = nil
+            repositionWork?.cancel(); repositionWork = nil
             panel.orderOut(nil)
         }
     }
@@ -70,27 +74,45 @@ final class AccessoryButton {
         return NSPoint(x: visible.maxX - size - 4, y: min(screen.maxY - size, max(screen.minY, y)))
     }
 
-    /// Repositions the accessory button immediately after a window move, resize, or focus change.
+    /// Coalesces rapid window-move/resize events so live drags do not stall the main event tap.
     func repositionIfNeeded() {
         guard Settings.showAccessoryButton && Settings.enabled && !Controller.shared.isTemporarilyPaused else { return }
-        follow()
+        repositionWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.repositionWork = nil
+            self?.follow()
+        }
+        repositionWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50), execute: work)
     }
 
     private func follow() {
-        guard !SecureInput.isEnabled, !Controller.shared.isTemporarilyPaused,
+        guard !SecureInput.isEnabled, Settings.enabled, !Controller.shared.isTemporarilyPaused,
+              AX.trusted(prompt: false),
+              !(Settings.pauseLowPower && ProcessInfo.processInfo.isLowPowerModeEnabled),
+              !(Settings.pauseOnBattery && Controller.onBattery),
               let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              let el = AX.focusedElement(ofApp: app.processIdentifier),
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            panel.orderOut(nil); return
+        }
+        let bundleID = app.bundleIdentifier
+        // Never send Accessibility queries to password managers unless explicitly allowed by the user.
+        if let bundleID, Settings.isSensitive(bundleID), Settings.appRules[bundleID] != true {
+            panel.orderOut(nil); return
+        }
+        guard let el = AX.focusedElement(ofApp: app.processIdentifier),
               let frame = AX.editableTextFrame(el) else {
             panel.orderOut(nil); return
         }
         let web = AX.webInfo(of: el)
-        guard Controller.shared.isAllowed(app.bundleIdentifier, domain: web.domain, isWebField: web.isWebOrUnknown),
+        guard Controller.shared.isAllowed(bundleID, domain: web.domain, isWebField: web.isWebOrUnknown),
               let height = NSScreen.screens.first?.frame.height,
               let origin = Self.position(field: frame, primaryHeight: height, screens: NSScreen.screens.map(\.visibleFrame)) else {
             panel.orderOut(nil); return
         }
-        panel.setFrameOrigin(origin)
-        panel.orderFrontRegardless()
+        if !panel.isVisible || panel.frame.origin != origin {
+            panel.setFrameOrigin(origin)
+            panel.orderFrontRegardless()
+        }
     }
 }

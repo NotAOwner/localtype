@@ -95,4 +95,47 @@ final class KeyStoreTests: XCTestCase {
         }
         try Sync.setPassphrase("sample text") { $0.bitCount == 256 }
     }
+
+    func testHasSyncKeyUsesMetadataOnlyAndNewItemsStayOnThisDevice() {
+        var sawReturnData = false
+        var sawReturnAttributes = false
+        var accessibilityValues: [String] = []
+        var stored: Data?
+        var duplicateOnce = true
+        let store = Vault.KeyStore(
+            read: { query in
+                if (query[kSecReturnData as String] as? Bool) == true { sawReturnData = true }
+                if (query[kSecReturnAttributes as String] as? Bool) == true { sawReturnAttributes = true }
+                return (stored == nil ? errSecItemNotFound : errSecSuccess, stored)
+            },
+            add: { fields in
+                if let acc = fields[kSecAttrAccessible as String] as? String {
+                    accessibilityValues.append(acc)
+                }
+                if duplicateOnce {
+                    duplicateOnce = false
+                    stored = Data(repeating: 1, count: 32)
+                    return errSecDuplicateItem
+                }
+                stored = fields[kSecValueData as String] as? Data
+                return errSecSuccess
+            },
+            update: { _, fields in
+                guard stored != nil else { return errSecItemNotFound }
+                stored = fields[kSecValueData as String] as? Data
+                return errSecSuccess
+            }
+        )
+        XCTAssertFalse(store.hasSyncKey)
+        XCTAssertTrue(sawReturnAttributes)
+        XCTAssertFalse(sawReturnData)
+
+        let replacement = SymmetricKey(size: .bits256)
+        XCTAssertTrue(store.setSyncKey(replacement))
+        XCTAssertTrue(store.hasSyncKey)
+        XCTAssertFalse(sawReturnData)
+        XCTAssertEqual(accessibilityValues, [kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String])
+        XCTAssertEqual(store.syncKey, replacement)
+        XCTAssertTrue(sawReturnData)
+    }
 }

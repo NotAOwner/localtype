@@ -59,6 +59,33 @@ enum Sync {
         return result
     }
 
+    private static func isPlaceholder(_ name: String) -> Bool {
+        (name.hasPrefix(".history-") || name.hasPrefix("history-")) && name.hasSuffix(".lthist.icloud")
+    }
+
+    private static func isOtherDevicePlaceholder(_ name: String, ownFile: String) -> Bool {
+        guard isPlaceholder(name) else { return false }
+        let stripped = name.hasPrefix(".") ? String(name.dropFirst()) : name
+        return String(stripped.dropLast(".icloud".count)) != ownFile
+    }
+
+    private static func finishResult(writeError: Error?, unreadable: Int, pendingDownloads: Int, added: Int, macs: Int) -> Result {
+        if let writeError {
+            return .failed("Couldn't write to iCloud Drive: \(writeError.localizedDescription)")
+        }
+        if pendingDownloads > 0 && unreadable > 0 {
+            return .failed("Waiting for \(pendingDownloads) Mac(s) to download from iCloud Drive; \(unreadable) Mac(s) use a different sync passphrase.")
+        }
+        if pendingDownloads > 0 {
+            let macsText = pendingDownloads == 1 ? "1 Mac's" : "\(pendingDownloads) Macs'"
+            return .failed("Waiting for \(macsText) history to download from iCloud Drive. Try again shortly.")
+        }
+        if unreadable > 0 {
+            return .failed("\(unreadable) Mac(s) use a different sync passphrase; their history was skipped.")
+        }
+        return .ok(added: added, macs: macs)
+    }
+
     static func run(key: SymmetricKey, history: History, folder: URL, deviceID: String) -> Result {
         // Never merge into or write from a history that couldn't be read: its saved entries would be lost.
         guard history.ensureLoaded() else {
@@ -66,7 +93,7 @@ enum Sync {
         }
         let fm = FileManager.default
         // Merge first, so this Mac's file also carries what it just learned.
-        var others: [History.Store] = [], unreadable = 0
+        var others: [History.Store] = [], unreadable = 0, pendingDownloads = 0
         let files: [URL]
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -75,8 +102,9 @@ enum Sync {
         let ownFile = "history-\(deviceID).lthist"
         for f in files {
             let name = f.lastPathComponent
-            if (name.hasPrefix(".history-") || name.hasPrefix("history-")) && name.hasSuffix(".lthist.icloud") {
+            if isPlaceholder(name) {
                 try? fm.startDownloadingUbiquitousItem(at: f)
+                if isOtherDevicePlaceholder(name, ownFile: ownFile) { pendingDownloads += 1 }
                 continue
             }
             guard name.hasPrefix("history-"), name != ownFile, f.pathExtension == "lthist" else { continue }
@@ -94,10 +122,11 @@ enum Sync {
         guard let d = try? JSONEncoder().encode(history.store), let sealed = Vault.seal(d, with: key) else {
             return .failed("Couldn't encrypt the history.")
         }
+        var writeErr: Error?
         do { try sealed.write(to: folder.appendingPathComponent(ownFile), options: .atomic) }
-        catch { return .failed("Couldn't write to iCloud Drive: \(error.localizedDescription)") }
-        if unreadable > 0 { return .failed("\(unreadable) Mac(s) use a different sync passphrase; their history was skipped.") }
-        return .ok(added: changed, macs: others.count + 1)
+        catch { writeErr = error }
+        return finishResult(writeError: writeErr, unreadable: unreadable, pendingDownloads: pendingDownloads,
+                            added: changed, macs: others.count + 1)
     }
 
     static var lastSync: Date? { Settings.preferences.object(forKey: "lastSync") as? Date }
@@ -121,8 +150,8 @@ enum Sync {
             var prepare: () -> Swift.Result<Context, SyncError>
             var afterReadHook: (() -> Void)?
             var beforeWriteHook: (() -> Void)?
-            var onSuccess: () -> Void
-            var onAbort: (() -> Void)?
+            var onSuccesses: [() -> Void]
+            var onAborts: [() -> Void]
             var callbacks: [(Result) -> Void]
         }
 
@@ -137,6 +166,11 @@ enum Sync {
             return generation
         }
 
+        private func deliverAbort(_ run: QueuedRun, reason: String = "Sync cancelled.") {
+            for abort in run.onAborts { abort() }
+            for cb in run.callbacks { cb(.failed(reason)) }
+        }
+
         @discardableResult
         func invalidate() -> UInt64 {
             lock.lock()
@@ -147,7 +181,7 @@ enum Sync {
                 // Only cancel a queued run from before this invalidation; never cancel a newer replacement!
                 guard let queued = self.pendingRun, queued.enqueuedGeneration < next else { return }
                 self.pendingRun = nil
-                for cb in queued.callbacks { cb(.failed("Sync cancelled.")) }
+                self.deliverAbort(queued)
             }
             if Thread.isMainThread { cancelQueued() }
             else { DispatchQueue.main.async(execute: cancelQueued) }
@@ -170,76 +204,90 @@ enum Sync {
                 prepare: prepare,
                 afterReadHook: afterReadHook,
                 beforeWriteHook: beforeWriteHook,
-                onSuccess: onSuccess,
-                onAbort: onAbort,
+                onSuccesses: [onSuccess],
+                onAborts: onAbort.map { [$0] } ?? [],
                 callbacks: done.map { [$0] } ?? []
             )
             let launch: () -> Void = { [weak self] in
                 guard let self else { return }
                 guard self.currentGeneration() == startGen else {
-                    for cb in request.callbacks { cb(.failed("Sync cancelled.")) }
-                    request.onAbort?()
+                    self.deliverAbort(request)
                     return
                 }
                 if self.running {
                     if var existing = self.pendingRun {
-                        existing.enqueuedGeneration = max(existing.enqueuedGeneration, request.enqueuedGeneration)
-                        existing.callbacks.append(contentsOf: request.callbacks)
-                        if request.manual || !existing.manual {
-                            existing.manual = existing.manual || request.manual
-                            existing.isAllowed = existing.manual ? { true } : request.isAllowed
-                            existing.prepare = request.prepare
-                            existing.afterReadHook = request.afterReadHook
-                            existing.beforeWriteHook = request.beforeWriteHook
-                            existing.onSuccess = request.onSuccess
-                            existing.onAbort = request.onAbort
+                        if existing.enqueuedGeneration < request.enqueuedGeneration {
+                            self.pendingRun = request
+                            self.deliverAbort(existing)
+                        } else {
+                            existing.callbacks.append(contentsOf: request.callbacks)
+                            existing.onSuccesses.append(contentsOf: request.onSuccesses)
+                            existing.onAborts.append(contentsOf: request.onAborts)
+                            if request.manual || !existing.manual {
+                                existing.manual = existing.manual || request.manual
+                                existing.isAllowed = existing.manual ? { true } : request.isAllowed
+                                existing.prepare = request.prepare
+                                existing.afterReadHook = request.afterReadHook
+                                existing.beforeWriteHook = request.beforeWriteHook
+                            }
+                            self.pendingRun = existing
                         }
-                        self.pendingRun = existing
                     } else {
                         self.pendingRun = request
                     }
                     return
                 }
-                self.execute(request)
+                self.running = true
+                if !self.execute(request) {
+                    self.drainPending()
+                }
             }
             if Thread.isMainThread { launch() } else { DispatchQueue.main.async(execute: launch) }
         }
 
-        private func execute(_ run: QueuedRun) {
-            guard run.isAllowed() else {
-                for cb in run.callbacks { cb(.failed("Sync is disabled.")) }
-                run.onAbort?()
-                return
+        private func drainPending() {
+            while let next = pendingRun {
+                pendingRun = nil
+                if execute(next) { return }
             }
+            running = false
+        }
+
+        private func execute(_ run: QueuedRun) -> Bool {
             let gen = currentGeneration()
+            guard run.enqueuedGeneration == gen else {
+                deliverAbort(run)
+                return false
+            }
+            guard run.isAllowed() else {
+                deliverAbort(run, reason: "Sync is disabled.")
+                return false
+            }
             let ctx: Context
             switch run.prepare() {
             case .success(let value): ctx = value
             case .failure(let err):
                 for cb in run.callbacks { cb(.failed(err.message)) }
-                return
+                return false
             }
-            running = true
             let ownFile = "history-\(ctx.deviceID).lthist"
             let finishOnMain: (Result?, Bool) -> Void = { [weak self] result, aborted in
                 guard let self else { return }
-                self.running = false
+                // Keep running == true while delivering callbacks so re-entrant start() calls queue cleanly.
                 if aborted {
-                    for cb in run.callbacks { cb(.failed("Sync cancelled.")) }
-                    run.onAbort?()
+                    self.deliverAbort(run)
                 } else if let result {
-                    if case .ok = result { run.onSuccess() }
+                    if case .ok = result {
+                        for onSuccess in run.onSuccesses { onSuccess() }
+                    }
                     for cb in run.callbacks { cb(result) }
                 }
-                if let next = self.pendingRun {
-                    self.pendingRun = nil
-                    self.execute(next)
-                }
+                self.drainPending()
             }
 
             queue.async {
                 let fm = FileManager.default
-                var others: [History.Store] = [], unreadable = 0
+                var others: [History.Store] = [], unreadable = 0, pendingDownloads = 0
                 let files: [URL]
                 do {
                     try fm.createDirectory(at: ctx.folder, withIntermediateDirectories: true)
@@ -257,8 +305,9 @@ enum Sync {
                         return
                     }
                     let name = f.lastPathComponent
-                    if (name.hasPrefix(".history-") || name.hasPrefix("history-")) && name.hasSuffix(".lthist.icloud") {
+                    if Sync.isPlaceholder(name) {
                         try? fm.startDownloadingUbiquitousItem(at: f)
+                        if Sync.isOtherDevicePlaceholder(name, ownFile: ownFile) { pendingDownloads += 1 }
                         continue
                     }
                     guard name.hasPrefix("history-"), name != ownFile, f.pathExtension == "lthist" else { continue }
@@ -313,14 +362,8 @@ enum Sync {
                             DispatchQueue.main.async { finishOnMain(nil, true) }
                             return
                         }
-                        let result: Result
-                        if let writeErr {
-                            result = .failed("Couldn't write to iCloud Drive: \(writeErr.localizedDescription)")
-                        } else if unreadable > 0 {
-                            result = .failed("\(unreadable) Mac(s) use a different sync passphrase; their history was skipped.")
-                        } else {
-                            result = .ok(added: changed, macs: macs)
-                        }
+                        let result = Sync.finishResult(writeError: writeErr, unreadable: unreadable,
+                                                       pendingDownloads: pendingDownloads, added: changed, macs: macs)
                         DispatchQueue.main.async {
                             let aborted = self.currentGeneration() != gen || !run.isAllowed()
                             finishOnMain(aborted ? nil : result, aborted)
@@ -328,6 +371,7 @@ enum Sync {
                     }
                 }
             }
+            return true
         }
     }
 

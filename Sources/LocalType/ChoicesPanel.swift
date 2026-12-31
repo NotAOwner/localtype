@@ -12,6 +12,8 @@ final class ChoicesPanel {
     private(set) var selectedIndex: Int?
     var onSelect: ((Int) -> Void)?
     var isVisible: Bool { panel.isVisible }
+    var frame: NSRect { panel.frame }
+    var hasRenderedRows: Bool { !stack.arrangedSubviews.isEmpty }
 
     init() {
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -85,9 +87,14 @@ final class ChoicesPanel {
         stack.setCustomSpacing(LT.Space.sm, after: header)
         for (i, item) in items.enumerated() {
             let row = ChoiceRowView(index: i, text: item.trimmingCharacters(in: .whitespaces),
-                                    onHover: { [weak self] hovered in
+                                    onEnter: { [weak self] entered in
                                         guard let self else { return }
-                                        self.selectedIndex = hovered
+                                        self.selectedIndex = entered
+                                        self.updateHighlights()
+                                    },
+                                    onExit: { [weak self] exited in
+                                        guard let self, self.selectedIndex == exited else { return }
+                                        self.selectedIndex = nil
                                         self.updateHighlights()
                                     },
                                     onClick: { [weak self] index in
@@ -100,8 +107,11 @@ final class ChoicesPanel {
         let size = stack.fittingSize
         var origin = NSPoint(x: anchor.minX - 9, y: anchor.minY - size.height - 4)
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.midX, y: anchor.midY)) }) ?? NSScreen.main {
-            origin.x = min(max(origin.x, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - size.width - 8)
-            if origin.y < screen.visibleFrame.minY + 8 { origin.y = anchor.maxY + 4 }   // no room below: show above
+            let vis = screen.visibleFrame
+            origin.x = min(max(origin.x, vis.minX + 8), vis.maxX - size.width - 8)
+            if origin.y < vis.minY + 8 { origin.y = anchor.maxY + 4 }   // no room below: show above
+            origin.y = min(origin.y, vis.maxY - size.height - 8)
+            origin.y = max(origin.y, vis.minY + 8)
         }
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         guard !panel.isVisible else { return }
@@ -117,15 +127,27 @@ final class ChoicesPanel {
 
     func hide() {
         panel.orderOut(nil)
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         items = []
         rows = []
         selectedIndex = nil
+    }
+
+    func simulateHoverEnter(row index: Int) {
+        guard rows.indices.contains(index) else { return }
+        rows[index].triggerEnter()
+    }
+
+    func simulateHoverExit(row index: Int) {
+        guard rows.indices.contains(index) else { return }
+        rows[index].triggerExit()
     }
 }
 
 private final class ChoiceRowView: NSView {
     private let index: Int
-    private let onHover: (Int?) -> Void
+    private let onEnter: (Int) -> Void
+    private let onExit: (Int) -> Void
     private let onClick: (Int) -> Void
     private var tracking: NSTrackingArea?
 
@@ -136,9 +158,10 @@ private final class ChoiceRowView: NSView {
         }
     }
 
-    init(index: Int, text: String, onHover: @escaping (Int?) -> Void, onClick: @escaping (Int) -> Void) {
+    init(index: Int, text: String, onEnter: @escaping (Int) -> Void, onExit: @escaping (Int) -> Void, onClick: @escaping (Int) -> Void) {
         self.index = index
-        self.onHover = onHover
+        self.onEnter = onEnter
+        self.onExit = onExit
         self.onClick = onClick
         super.init(frame: .zero)
         wantsLayer = true
@@ -185,8 +208,11 @@ private final class ChoiceRowView: NSView {
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) { onHover(index) }
-    override func mouseExited(with event: NSEvent) { onHover(nil) }
+    func triggerEnter() { onEnter(index) }
+    func triggerExit() { onExit(index) }
+
+    override func mouseEntered(with event: NSEvent) { onEnter(index) }
+    override func mouseExited(with event: NSEvent) { onExit(index) }
     override func mouseDown(with event: NSEvent) { onClick(index) }
 
     override func viewDidChangeEffectiveAppearance() {

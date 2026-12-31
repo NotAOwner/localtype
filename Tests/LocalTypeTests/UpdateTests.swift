@@ -109,4 +109,80 @@ final class UpdateTests: XCTestCase {
         await withCheckedContinuation { resume in DispatchQueue.main.async { resume.resume() } }
         XCTAssertEqual(stepsAfterCancel, 0)
     }
+
+    func testUpdateCheckFailsClosedOnChecksumErrorAndPreservesLastCheckDate() throws {
+        final class StubProtocol: URLProtocol {
+            static var handler: ((URLRequest) -> (Int, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let url = request.url, let (code, data) = Self.handler?(request) else { return }
+                let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let savedPrefs = Settings.preferences
+        let prefs = SessionPreferences()
+        Settings.preferences = prefs
+        defer { Settings.preferences = savedPrefs; StubProtocol.handler = nil }
+
+        let oldDate = Date(timeIntervalSince1970: 1_700_000_000)
+        Settings.lastUpdateCheck = oldDate
+        let newerArchive = "LocalType-99.0.0.zip"
+        let manifest = try data([newerArchive, newerArchive + ".sha256"], tag: "v99.0.0",
+                                notes: "SHA-256 of the zip: `\(expected)`")
+        StubProtocol.handler = { req in
+            if req.url?.lastPathComponent.hasSuffix(".sha256") == true { return (503, Data()) }
+            return (200, manifest)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let session = URLSession(configuration: config)
+        let done = expectation(description: "Checksum fetch failure reported")
+        Updates.check(recordDate: true, session: session) { outcome in
+            if case .failed = outcome { } else { XCTFail("Expected checksum download failure") }
+            XCTAssertEqual(Settings.lastUpdateCheck, oldDate)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 3)
+    }
+
+    @MainActor
+    func testUpdaterFailsOnExternalCancelAndUpdateWindowScalesAndCancelsDownload() throws {
+        final class CancelProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            }
+            override func stopLoading() {}
+        }
+
+        _ = NSApplication.shared
+        let updater = Updater()
+        let release = Updates.Release(version: "1.2.3", url: Updates.repoURL, notes: "",
+                                      zip: URL(string: "https://example.invalid/\(archive)"), sha256: expected)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CancelProtocol.self]
+        let failed = expectation(description: "External cancellation reports failure instead of wedging UI")
+        var sawFailed = false
+        updater.install(release, configuration: config) { step in
+            if case .failed = step, !sawFailed {
+                sawFailed = true
+                failed.fulfill()
+            }
+        }
+        wait(for: [failed], timeout: 3)
+
+        let windowController = UpdateWindow()
+        let window = try XCTUnwrap(windowController.prepare(release))
+        XCTAssertEqual(windowController.progressBarMaxValue, 1.0)
+        windowController.applyStep(.downloading(0.5))
+        XCTAssertEqual(windowController.progressBarValue, 0.5)
+        XCTAssertTrue(windowController.windowShouldClose(window))
+    }
 }

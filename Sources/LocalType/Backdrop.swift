@@ -17,7 +17,7 @@ enum Backdrop {
 
     /// `rect` in global top-left coordinates (Accessibility space). Calls back on the main thread.
     static func sample(_ rect: CGRect, pid: pid_t, title: String?, done: @escaping (NSColor?) -> Void) {
-        guard ScreenContext.permitted, rect.width >= 1, rect.height >= 1 else { return done(nil) }
+        guard !SecureInput.isEnabled, ScreenContext.permitted, rect.width >= 1, rect.height >= 1 else { return done(nil) }
         if let c = cached, c.pid == pid, c.title == title,
            (0..<cacheTTL).contains(Date().timeIntervalSince(c.date)),
            abs(c.point.x - rect.minX) < 120, abs(c.point.y - rect.midY) < 60 {
@@ -29,7 +29,7 @@ enum Backdrop {
         Task.detached(priority: .userInitiated) {
             let color = await capture(rect, pid: pid, caret: anchor, title: title)
             await MainActor.run {
-                guard stamp == generation, ScreenContext.permitted else { return done(nil) }
+                guard stamp == generation, !SecureInput.isEnabled, ScreenContext.permitted else { return done(nil) }
                 if let color { cached = (pid, title, anchor, Date(), color) }
                 done(color)
             }
@@ -48,7 +48,8 @@ enum Backdrop {
         cfg.width = max(1, Int(r.width))     // one pixel per point is plenty for a color
         cfg.height = max(1, Int(r.height))
         cfg.showsCursor = false
-        guard let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return nil }
+        guard !SecureInput.isEnabled,
+              let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return nil }
         return dominant(img)
     }
 

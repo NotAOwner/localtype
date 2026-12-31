@@ -4,6 +4,36 @@ import XCTest
 @testable import LocalType
 
 final class StressAndStateMachineTests: IsolatedSettingsTestCase {
+    func testSpellingCacheEvictsOneOldResultAndKeepsMissingValues() {
+        let memo = Memo<String, Int?>(limit: 3)
+        var calls = 0
+        func read(_ key: String) -> Int? {
+            memo.value(key) {
+                calls += 1
+                return key == "missing" ? nil : calls
+            }
+        }
+        XCTAssertEqual(read("a"), 1)
+        XCTAssertNil(read("missing"))
+        XCTAssertNil(read("missing"))
+        XCTAssertEqual(read("b"), 3)
+        XCTAssertEqual(read("c"), 4)
+        XCTAssertEqual(read("b"), 3)
+        XCTAssertNil(read("missing"))
+        XCTAssertEqual(calls, 4)
+        XCTAssertEqual(read("a"), 5)
+        XCTAssertEqual(read("b"), 3)
+    }
+
+    func testConcurrentCacheReadsAndNestedComputationsAreIndependent() {
+        let memo = Memo<Int, Int>(limit: 7)
+        DispatchQueue.concurrentPerform(iterations: 2000) { i in
+            let key = i % 23
+            let value = memo.value(key) { memo.value(key + 50) { key + 50 } - 50 }
+            XCTAssertEqual(value, key)
+        }
+    }
+
     private final class MockEditor: SuggestionSource {
         var field: FieldContext
         var previews: [((String) -> Void)?] = []

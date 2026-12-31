@@ -40,9 +40,18 @@ struct FieldContext {
     var fieldMaxX: CGFloat? = nil
     /// True when the field sits inside a browser AXWebArea (even if URL lookup fails).
     var isWebField = false
+    /// Cached Accessibility field frame (global top-left coordinates) read alongside context to avoid duplicate IPC.
+    var fieldFrame: CGRect? = nil
+    /// Whether `fieldFrame` was already queried (distinguishing an AXWebArea with nil frame from an unread frame).
+    var hasFieldFrame = false
+    /// Cached window title read alongside web-context lookup to avoid duplicate IPC.
+    var windowTitle: String? = nil
+    /// Whether `windowTitle` was already queried during `readContext`.
+    var hasWindowTitle = false
 
     func sameField(as other: FieldContext) -> Bool {
-        pid == other.pid && bundleID == other.bundleID && domain == other.domain && isPractice == other.isPractice
+        pid == other.pid && bundleID == other.bundleID && domain == other.domain && isWebField == other.isWebField
+            && isPractice == other.isPractice
             && (isPractice || CFEqual(element, other.element))
     }
 
@@ -51,10 +60,29 @@ struct FieldContext {
             && rawPrefix == other.rawPrefix && prefix == other.prefix && suffix == other.suffix
     }
 
+    /// Replacing a long word with a shorter one can reveal text before the previous 1,500-unit window.
+    /// Ignore only the newly revealed units. The entire predicted text and absolute caret must still match.
+    func matchesAfterReplacement(_ current: FieldContext, shortenedBy units: Int) -> Bool {
+        if matches(current) { return true }
+        let known = rawPrefix.utf16.count
+        guard units > 0, known == Self.windowSize - units,
+              current.rawPrefix.utf16.count == min(Self.windowSize, caretIndex),
+              current.rawPrefix.utf16.count > known, current.prefix == Self.visiblePrefix(current.rawPrefix) else { return false }
+        var aligned = current
+        aligned.rawPrefix = String(decoding: current.rawPrefix.utf16.suffix(known), as: UTF16.self)
+        aligned.prefix = Self.visiblePrefix(aligned.rawPrefix)
+        return matches(aligned)
+    }
+
     /// Rich web editors store invisible characters in the field. They count toward the caret offset only.
     static func visiblePrefix(_ raw: String) -> String {
         let invisible: Set<Character> = ["\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}"]
         return raw.filter { !invisible.contains($0) }
+    }
+
+    // A replacement counts visible characters. An invisible editor marker can make that count unsafe.
+    func canReplaceVisibleSuffix(_ count: Int) -> Bool {
+        count > 0 && prefix.count >= count && rawPrefix.suffix(count) == prefix.suffix(count)
     }
 
     /// Expected state after synthetic typing, before the next Accessibility read.
@@ -221,7 +249,7 @@ enum AX {
     }
 
     /// Check the field and process identity before requesting any text from an external process.
-    private static func checkEligibility(_ el: AXUIElement, pid: pid_t, allowWebArea: Bool) -> (eligibility: FieldEligibility, app: NSRunningApplication?, bundleID: String?) {
+    private static func checkEligibility(_ el: AXUIElement, pid: pid_t, allowWebArea: Bool) -> (eligibility: FieldEligibility, app: NSRunningApplication?, bundleID: String?, role: String?) {
         let app = NSRunningApplication(processIdentifier: pid)
         let bundleID = app?.bundleIdentifier
         let appName = app?.localizedName
@@ -236,7 +264,7 @@ enum AX {
                     valueSettableStatus: .attributeUnsupported, valueSettable: false,
                     allowWebArea: allowWebArea, bundleID: bundleID, appName: appName
                 )
-                return (result, app, bundleID)
+                return (result, app, bundleID, nil)
             }
         }
 
@@ -252,7 +280,7 @@ enum AX {
                 valueSettableStatus: .attributeUnsupported, valueSettable: false,
                 allowWebArea: allowWebArea, bundleID: bundleID, appName: appName
             )
-            return (result, app, bundleID)
+            return (result, app, bundleID, roleResult.value)
         }
 
         var settable: DarwinBoolean = false
@@ -281,7 +309,7 @@ enum AX {
             editableStatus: editableResult.status, isEditable: editableResult.value,
             allowWebArea: allowWebArea, bundleID: bundleID, appName: appName
         )
-        return (result, app, bundleID)
+        return (result, app, bundleID, roleResult.value)
     }
 
     /// Reads the focused text field. Returns nil for secure fields, selections, mid-line carets, etc.
@@ -299,78 +327,102 @@ enum AX {
         let checked = checkEligibility(el, pid: pid, allowWebArea: true)
         guard checked.eligibility.isEligible, let bundleID = checked.bundleID else { return nil }
         let app = checked.app
-        let web = webInfo(of: el)
+        let webResult = webInfoAndTitle(of: el, knownRole: checked.role)
+        let web = webResult.context
         let domain = web.domain
         guard allowing(bundleID, domain, web.isWebOrUnknown) else { return nil }
 
-        // Read numeric selection range first; fall back to WebKit/Chromium text markers when unavailable.
-        let caret: Int
-        let rawPrefix: String
-        let after: String
-        let trailingLength: Int
-        var rangeRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-           let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
-            var range = CFRange()
-            guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range), range.length == 0 else { return nil }
-            caret = range.location
-            guard caret > 0 else { return nil }
-
-            // Read only a small window around the caret over Accessibility IPC when supported, avoiding full-document copies.
-            let start = max(0, caret - FieldContext.windowSize)
-            if let total: Int = attr(el, kAXNumberOfCharactersAttribute), caret <= total,
-               let windowPrefix = stringForRange(el, location: start, length: caret - start) {
-                rawPrefix = windowPrefix
-                trailingLength = total - caret
-                guard let suffix = stringForRange(el, location: caret, length: min(trailingLength, 256)) else { return nil }
-                after = suffix
-            } else {
-                guard let value: String = attr(el, kAXValueAttribute) else { return nil }
-                let ns = value as NSString
-                guard caret <= ns.length else { return nil }
-                rawPrefix = ns.substring(with: NSRange(location: start, length: caret - start))
-                trailingLength = ns.length - caret
-                after = trailingLength > 0 ? ns.substring(with: NSRange(location: caret, length: min(trailingLength, 256))) : ""
-            }
-        } else if let marker = readMarkerText(el) {
-            caret = marker.caret
-            rawPrefix = marker.rawPrefix
-            after = marker.after
-            trailingLength = marker.trailingLength
-            guard caret > 0 else { return nil }
-        } else {
+        guard case let .ready(window, prefix, suffix, rect, h) = checkedCaret(el, completeInside: completeInside) else {
             return nil
         }
-
-        // Only complete at end of line (nothing but whitespace after caret on this line),
-        // and never split an existing word when completing mid-line.
+        let (caret, rawPrefix, after, trailingLength) = window
         let restOfLine = after.prefix { !$0.isNewline }
-        guard completeInside || restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }) else { return nil }
-
-        let prefix = FieldContext.visiblePrefix(rawPrefix)
-        guard prefix.contains(where: { !$0.isWhitespace }) else { return nil }
-        let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
-        guard !isInsideWord(prefix: prefix, suffix: suffix) else { return nil }
-
+        let hasTextAfter = !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" })
         let prevLen = lastCharacterUTF16Length(in: rawPrefix, caret: caret)
-        let isRTL = ChatCompletion.isRightToLeftNearCaret(rawPrefix)
-        guard let (rect, h) = caretRect(el, caret: caret, prevChar: rawPrefix.utf16.last, prevLen: prevLen,
-                                        isRTL: isRTL, nextChar: after.utf16.first, hasNext: trailingLength > 0)
-                ?? markerCaretRect(el)
-        else { return nil }
-        let fieldRect = fieldFrame(of: el)
+        let fieldRect = fieldFrame(of: el, knownRole: checked.role)
         return FieldContext(element: el, prefix: prefix, rawPrefix: rawPrefix,
                             caretRect: rect, lineHeight: h,
                             bundleID: app?.bundleIdentifier, appName: app?.localizedName, pid: pid, domain: domain,
                             caretIndex: caret, style: textStyle(el, at: caret - prevLen, length: prevLen),
-                            hasTextAfter: !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }),
-                            textAfterMaxX: restOfLine.isEmpty ? nil
+                            hasTextAfter: hasTextAfter,
+                            textAfterMaxX: !hasTextAfter ? nil
                                 : screenRect(el, location: caret, length: (String(restOfLine) as NSString).length)?.maxX,
                             trailingLength: trailingLength,
                             suffix: suffix,
                             fieldMinX: fieldRect?.minX,
                             fieldMaxX: fieldRect?.maxX,
-                            isWebField: web.isWebOrUnknown)
+                            isWebField: web.isWebOrUnknown,
+                            fieldFrame: fieldRect,
+                            hasFieldFrame: true,
+                            windowTitle: webResult.title,
+                            hasWindowTitle: webResult.didReadTitle)
+    }
+
+    typealias TextWindow = (caret: Int, rawPrefix: String, after: String, trailingLength: Int)
+
+    /// Use bounded reads when possible. A partial reply cannot establish where an edit would land.
+    static func textWindow(caret: Int, total: Int?, read: (Int, Int) -> String?, fullText: () -> String?) -> TextWindow? {
+        guard caret > 0, caret <= Int.max - FieldContext.windowSize else { return nil }
+        let start = max(0, caret - FieldContext.windowSize)
+        if let total, total >= caret, total != NSNotFound {
+            let trailing = total - caret
+            let length = min(trailing, 256)
+            if let before = read(start, caret - start), before.utf16.count == caret - start,
+               let after = length == 0 ? "" : read(caret, length), after.utf16.count == length {
+                return (caret, before, after, trailing)
+            }
+        }
+        guard let value = fullText() else { return nil }
+        let ns = value as NSString
+        guard caret <= ns.length else { return nil }
+        let before = ns.substring(with: NSRange(location: start, length: caret - start))
+        let after = ns.substring(with: NSRange(location: caret, length: min(ns.length - caret, 256)))
+        return (caret, before, after, ns.length - caret)
+    }
+
+    private enum CaretRead {
+        case inactive(FieldDiagnostic)
+        case ready(TextWindow, prefix: String, suffix: String, rect: NSRect, height: CGFloat)
+    }
+
+    /// The menu and the keyboard must agree about the same field. Check permissions before calling this.
+    private static func checkedCaret(_ el: AXUIElement, completeInside: Bool) -> CaretRead {
+        let window: TextWindow
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            var range = CFRange()
+            guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range), range.length >= 0 else {
+                return .inactive(.noCaretBounds)
+            }
+            if range.length > 0 { return .inactive(.hasSelection) }
+            if range.location == 0 { return .inactive(.emptyField) }
+            guard let text = textWindow(caret: range.location, total: attr(el, kAXNumberOfCharactersAttribute),
+                                        read: { stringForRange(el, location: $0, length: $1) },
+                                        fullText: { attr(el, kAXValueAttribute) }) else { return .inactive(.noCaretBounds) }
+            window = text
+        } else if let marker = readMarkerText(el) {
+            guard marker.caret > 0 else { return .inactive(.emptyField) }
+            window = (marker.caret, marker.rawPrefix, marker.after, marker.trailingLength)
+        } else {
+            return .inactive(.noCaretBounds)
+        }
+        let (caret, rawPrefix, after, trailingLength) = window
+        let restOfLine = after.prefix { !$0.isNewline }
+        if !completeInside && !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }) { return .inactive(.midLineBlocked) }
+        let prefix = FieldContext.visiblePrefix(rawPrefix)
+        guard prefix.contains(where: { !$0.isWhitespace }) else { return .inactive(.emptyField) }
+        let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
+        if isInsideWord(prefix: prefix, suffix: suffix) { return .inactive(.insideWord) }
+        if SensitiveText.containsCredential(before: prefix, after: suffix) {
+            return .inactive(.protectedField(kind: "private text"))
+        }
+        let prevLen = lastCharacterUTF16Length(in: rawPrefix, caret: caret)
+        let isRTL = ChatCompletion.isRightToLeftNearCaret(rawPrefix)
+        guard let (rect, h) = caretRect(el, caret: caret, prevChar: rawPrefix.utf16.last, prevLen: prevLen,
+                                        isRTL: isRTL, nextChar: after.utf16.first, hasNext: trailingLength > 0)
+                ?? markerCaretRect(el) else { return .inactive(.noCaretBounds) }
+        return .ready(window, prefix: prefix, suffix: suffix, rect: rect, height: h)
     }
 
     private static func stringForRange(_ el: AXUIElement, location: Int, length: Int) -> String? {
@@ -387,7 +439,12 @@ enum AX {
     /// Frame of a text field in global top-left coordinates; nil for a whole web page (a rich editor that is the
     /// page itself), whose frame says nothing about where the field is.
     static func fieldFrame(of el: AXUIElement) -> CGRect? {
-        guard (attr(el, kAXRoleAttribute) as String?) != "AXWebArea",
+        fieldFrame(of: el, knownRole: nil)
+    }
+
+    private static func fieldFrame(of el: AXUIElement, knownRole: String?) -> CGRect? {
+        let role = knownRole ?? (attr(el, kAXRoleAttribute) as String?)
+        guard role != "AXWebArea",
               let p: AXValue = attr(el, kAXPositionAttribute), let s: AXValue = attr(el, kAXSizeAttribute) else { return nil }
         var origin = CGPoint.zero, size = CGSize.zero
         guard AXValueGetValue(p, .cgPoint, &origin), AXValueGetValue(s, .cgSize, &size), size.width > 0, size.height > 0 else { return nil }
@@ -431,10 +488,11 @@ enum AX {
 
     static func invalidateDomainCache() { domainCache = nil }
 
-    static var hasAnyWebsiteExclusion: Bool {
-        Settings.hasDomainCompletionExclusion
-            || Settings.hasDomainScreenExclusion
-            || Settings.hasDomainRecordingExclusion
+    // A browser can reuse both the editor and its title on another site. Even a positive exception
+    // could enable completions or recording where the app's default would prohibit them.
+    static var hasWebsiteOverrides: Bool {
+        !Settings.domainRules.isEmpty || !Settings.domainScreenRules.isEmpty || !Settings.domainRecordRules.isEmpty
+            || !Settings.domainInstructions.isEmpty || !Settings.domainLengths.isEmpty
     }
 
     /// Classifies an element's ancestor chain. Only a chain that cleanly reaches AXWindow/AXApplication is `.native`.
@@ -446,15 +504,18 @@ enum AX {
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         step: () -> (role: String?, url: URL?, hasNext: Bool)?
     ) -> WebContext {
+        guard maxDepth > 0, deadline.isFinite, deadline > 0 else { return .unknown }
         let start = now()
         for _ in 0..<maxDepth {
-            if now() - start > deadline { return .unknown }
+            guard now() - start < deadline else { return .unknown }
             guard let node = step(), let role = node.role else { return .unknown }
-            if now() - start > deadline { return .unknown }
+            guard now() - start < deadline else { return .unknown }
             if role == "AXWebArea" {
                 if let url = node.url, let scheme = url.scheme?.lowercased(),
-                   scheme == "http" || scheme == "https", let host = url.host {
-                    return .web(domain: Settings.canonicalHost(host))
+                   scheme == "http" || scheme == "https", let host = url.host,
+                   !host.hasPrefix("."), !host.contains("..") {
+                    let domain = Settings.canonicalHost(host)
+                    if !domain.isEmpty { return .web(domain: domain) }
                 }
                 return .unknown
             }
@@ -464,65 +525,78 @@ enum AX {
         return .unknown
     }
 
-    /// Resolves web context using `domainCache` only when no website exclusion exists.
+    /// Only a readable title and the absence of website overrides permit a cached result.
     static func resolveWebInfo(
         of el: AXUIElement,
         title: String?,
-        bypassCache: Bool = hasAnyWebsiteExclusion,
+        bypassCache: Bool = hasWebsiteOverrides,
         now: Date = Date(),
         lookup: () -> WebContext
     ) -> WebContext {
-        if !bypassCache, let cached = domainCache, CFEqual(cached.element, el), cached.title == title,
+        let mayCache = !bypassCache && title?.contains(where: { !$0.isWhitespace }) == true
+        if mayCache, let cached = domainCache, CFEqual(cached.element, el), cached.title == title,
            (0..<1.5).contains(now.timeIntervalSince(cached.date)) {
             return cached.context
         }
         let result = lookup()
-        if !bypassCache && result != .unknown {
-            domainCache = (el, title, result, now)
-        } else if bypassCache {
-            domainCache = nil
-        }
+        domainCache = mayCache && result != .unknown ? (el, title, result, now) : nil
         return result
     }
 
+    static func webLookupTimeout(remaining: TimeInterval) -> Float? {
+        // A zero AX timeout resets the default. Stop instead when less than a millisecond remains.
+        guard remaining.isFinite, remaining >= 0.001 else { return nil }
+        return min(axTimeoutSeconds, Float(remaining))
+    }
+
     /// Detects whether `el` is a confirmed native field, a known web page, or an unknown ancestry/URL.
-    /// Never caches `.unknown`, bounds each hop to the remaining lookup deadline, and bypasses cache whenever any website exclusion exists.
+    /// Share one deadline across title, role, URL and parent reads.
     static func webInfo(of el: AXUIElement) -> WebContext {
-        let start = ProcessInfo.processInfo.systemUptime
-        AXUIElementSetMessagingTimeout(el, Float(min(Double(axTimeoutSeconds), webLookupDeadlineSeconds)))
-        let bypass = hasAnyWebsiteExclusion
-        let title = bypass ? nil : windowTitle(of: el)
-        return resolveWebInfo(of: el, title: title, bypassCache: bypass) {
+        webInfoAndTitle(of: el).context
+    }
+
+    private static func webInfoAndTitle(of el: AXUIElement, knownRole: String? = nil) -> (context: WebContext, title: String?, didReadTitle: Bool) {
+        let deadline = ProcessInfo.processInfo.systemUptime + webLookupDeadlineSeconds
+        func remaining() -> TimeInterval { deadline - ProcessInfo.processInfo.systemUptime }
+        func prepare(_ element: AXUIElement) -> Bool {
+            guard let timeout = webLookupTimeout(remaining: remaining()) else { return false }
+            return AXUIElementSetMessagingTimeout(element, timeout) == .success
+        }
+        defer { AXUIElementSetMessagingTimeout(el, axTimeoutSeconds) }
+        let bypass = hasWebsiteOverrides
+        var title: String?
+        var didReadTitle = false
+        if !bypass, prepare(el), let window: AXUIElement = attr(el, kAXWindowAttribute), prepare(window) {
+            title = attr(window, kAXTitleAttribute)
+            didReadTitle = true
+        }
+        guard remaining() > 0 else {
+            invalidateDomainCache()
+            return (.unknown, nil, false)
+        }
+        let context = resolveWebInfo(of: el, title: title, bypassCache: bypass) {
             var cur: AXUIElement? = el
-            return classifyWebAncestry(maxDepth: 40, deadline: webLookupDeadlineSeconds) {
+            var firstRole = knownRole
+            return classifyWebAncestry(deadline: remaining()) {
                 guard let e = cur else { return nil }
-                let remaining = webLookupDeadlineSeconds - (ProcessInfo.processInfo.systemUptime - start)
-                guard remaining > 0 else { return nil }
-                let hopTimeout = Float(max(0.01, min(Double(axTimeoutSeconds), remaining)))
-                AXUIElementSetMessagingTimeout(e, hopTimeout)
-                let role: String? = attr(e, kAXRoleAttribute)
-                let remainingAfterRole = webLookupDeadlineSeconds - (ProcessInfo.processInfo.systemUptime - start)
-                guard remainingAfterRole > 0 else { return nil }
-                let url: URL?
+                let role: String
+                if let cachedRole = firstRole {
+                    firstRole = nil
+                    role = cachedRole
+                } else {
+                    guard prepare(e), let fetched: String = attr(e, kAXRoleAttribute) else { return nil }
+                    role = fetched
+                }
+                if role == kAXWindowRole || role == kAXApplicationRole { return (role, nil, false) }
+                guard prepare(e) else { return nil }
                 if role == "AXWebArea" {
-                    AXUIElementSetMessagingTimeout(e, Float(max(0.01, min(Double(axTimeoutSeconds), remainingAfterRole))))
-                    url = attr(e, kAXURLAttribute)
-                } else {
-                    url = nil
+                    return (role, attr(e, kAXURLAttribute), false)
                 }
-                let parent: AXUIElement?
-                if role == "AXWebArea" || role == kAXWindowRole || role == kAXApplicationRole {
-                    parent = nil
-                } else {
-                    let remainingAfterURL = webLookupDeadlineSeconds - (ProcessInfo.processInfo.systemUptime - start)
-                    guard remainingAfterURL > 0 else { return nil }
-                    AXUIElementSetMessagingTimeout(e, Float(max(0.01, min(Double(axTimeoutSeconds), remainingAfterURL))))
-                    parent = attr(e, kAXParentAttribute)
-                }
-                cur = parent
-                return (role, url, parent != nil)
+                cur = attr(e, kAXParentAttribute)
+                return (role, nil, cur != nil)
             }
         }
+        return (context, title, didReadTitle)
     }
 
     static func webDomain(of el: AXUIElement) -> String? { webInfo(of: el).domain }
@@ -664,12 +738,22 @@ enum AX {
         AXUIElementSetMessagingTimeout(el, axTimeoutSeconds)
         var pid: pid_t = 0
         guard AXUIElementGetPid(el, &pid) == .success, pid > 0, pid != getpid() else { return nil }
-        guard checkEligibility(el, pid: pid, allowWebArea: false).eligibility.isEligible else { return nil }
-        return fieldFrame(of: el)
+        let checked = checkEligibility(el, pid: pid, allowWebArea: false)
+        guard checked.eligibility.isEligible else { return nil }
+        return fieldFrame(of: el, knownRole: checked.role)
     }
 
     static func isInsideWord(prefix: String, suffix: String) -> Bool {
-        prefix.last?.isLetter == true && suffix.first?.isLetter == true
+        guard let left = prefix.last, let right = suffix.first else { return false }
+        func part(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" }
+        func connects(_ a: Character, _ middle: Character, _ b: Character) -> Bool {
+            if "'’-".contains(middle) { return part(a) && part(b) }
+            return ".,:٫٬".contains(middle) && a.isNumber && b.isNumber
+        }
+        if part(left) && part(right) { return true }
+        if part(left), let after = suffix.dropFirst().first, connects(left, right, after) { return true }
+        if part(right), let before = prefix.dropLast().last, connects(before, left, right) { return true }
+        return false
     }
 
     /// Number of UTF-16 code units occupied by the final grapheme cluster before `caret`.
@@ -688,6 +772,7 @@ enum AX {
         let sel = tv.selectedRange()
         guard sel.length == 0, sel.location > 0 else { return nil }
         let ns = tv.string as NSString
+        guard sel.location <= ns.length else { return nil }
         let restOfLine = ns.substring(from: sel.location).prefix { !$0.isNewline }
         guard Settings.completeInside || restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }) else { return nil }
         let start = max(0, sel.location - FieldContext.windowSize)
@@ -695,7 +780,8 @@ enum AX {
         let prefix = FieldContext.visiblePrefix(rawPrefix)
         guard prefix.contains(where: { !$0.isWhitespace }) else { return nil }
         let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
-        guard !isInsideWord(prefix: prefix, suffix: suffix) else { return nil }
+        guard !isInsideWord(prefix: prefix, suffix: suffix),
+              !SensitiveText.containsCredential(before: prefix, after: suffix) else { return nil }
         let rect = tv.firstRect(forCharacterRange: NSRange(location: sel.location, length: 0), actualRange: nil)
         guard rect.height > 0 else { return nil }
         let me = ProcessInfo.processInfo.processIdentifier
@@ -755,7 +841,7 @@ enum AX {
         guard AXUIElementGetPid(el, &pid) == .success, pid > 0, pid != getpid() else { return nil }
         let checked = checkEligibility(el, pid: pid, allowWebArea: false)
         guard checked.eligibility.isEligible, let bundleID = checked.bundleID else { return nil }
-        let web = webInfo(of: el)
+        let web = webInfoAndTitle(of: el, knownRole: checked.role).context
         let domain = web.domain
         guard allowing(bundleID, domain, web.isWebOrUnknown),
               let rv: AXValue = attr(el, kAXSelectedTextRangeAttribute) else { return nil }
@@ -770,8 +856,13 @@ enum AX {
             selected = text
             let beforeStart = max(0, range.location - 200)
             let afterEnd = min(total, range.location + range.length + 120)
-            before = stringForRange(el, location: beforeStart, length: range.location - beforeStart) ?? ""
-            after = stringForRange(el, location: range.location + range.length, length: afterEnd - range.location - range.length) ?? ""
+            guard text.utf16.count == range.length,
+                  let left = stringForRange(el, location: beforeStart, length: range.location - beforeStart),
+                  let right = stringForRange(el, location: range.location + range.length, length: afterEnd - range.location - range.length),
+                  left.utf16.count == range.location - beforeStart,
+                  right.utf16.count == afterEnd - range.location - range.length else { return nil }
+            before = left
+            after = right
         } else {
             guard let value: String = attr(el, kAXValueAttribute) else { return nil }
             let ns = value as NSString
@@ -782,6 +873,7 @@ enum AX {
             after = ns.substring(with: NSRange(location: range.location + range.length, length: afterEnd - range.location - range.length))
         }
         let text = selected.trimmingCharacters(in: .whitespaces)
+        guard !SensitiveText.containsCredential(before: before, selected: selected, after: after) else { return nil }
         guard !text.isEmpty, !text.contains(where: \.isNewline), text.split(whereSeparator: \.isWhitespace).count <= 4,
               text.contains(where: \.isLetter),
               let rect = screenRect(el, location: range.location, length: range.length) else { return nil }
@@ -835,6 +927,7 @@ enum AX {
     /// Explains why LocalType can or cannot suggest in `element` (or the focused field of `pid`), without returning any text.
     static func diagnoseField(element: AXUIElement? = nil, pid targetPID: pid_t? = nil,
                               completeInside: Bool = Settings.completeInside,
+                              webContext: WebContext? = nil,
                               allowing: (String?, String?, Bool) -> Bool = { Settings.allowed(bundleID: $0, domain: $1, isWebField: $2) }) -> FieldDiagnostic {
         if element == nil, targetPID == nil, !trusted(prompt: false) { return .notTrusted }
         if element == nil, targetPID == nil, NSApp.isActive { return .ownApp }
@@ -858,7 +951,7 @@ enum AX {
         }
         let app = checked.app
         let appName = app?.localizedName ?? bundleID
-        let web = webInfo(of: el)
+        let web = webContext ?? webInfoAndTitle(of: el, knownRole: checked.role).context
         let domain = web.domain
         if !allowing(bundleID, domain, web.isWebOrUnknown) {
             if Settings.isSensitive(bundleID), Settings.appRules[bundleID] != true {
@@ -873,57 +966,10 @@ enum AX {
             return .blockedApp(name: appName, sensitive: false)
         }
 
-        let caret: Int
-        let rawPrefix: String
-        let after: String
-        let trailingLength: Int
-        var rangeRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-           let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
-            var range = CFRange()
-            guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range) else { return .noCaretBounds }
-            if range.length > 0 { return .hasSelection }
-            caret = range.location
-            if caret <= 0 { return .emptyField }
-            let start = max(0, caret - FieldContext.windowSize)
-            if let total: Int = attr(el, kAXNumberOfCharactersAttribute), caret <= total,
-               let windowPrefix = stringForRange(el, location: start, length: caret - start),
-               let suffix = stringForRange(el, location: caret, length: min(total - caret, 256)) {
-                rawPrefix = windowPrefix
-                trailingLength = total - caret
-                after = suffix
-            } else if let value: String = attr(el, kAXValueAttribute) {
-                let ns = value as NSString
-                guard caret <= ns.length else { return .noCaretBounds }
-                rawPrefix = ns.substring(with: NSRange(location: start, length: caret - start))
-                trailingLength = ns.length - caret
-                after = trailingLength > 0 ? ns.substring(with: NSRange(location: caret, length: min(trailingLength, 256))) : ""
-            } else {
-                return .noCaretBounds
-            }
-        } else if let marker = readMarkerText(el) {
-            caret = marker.caret
-            rawPrefix = marker.rawPrefix
-            after = marker.after
-            trailingLength = marker.trailingLength
-            if caret <= 0 { return .emptyField }
-        } else {
-            return .noCaretBounds
+        switch checkedCaret(el, completeInside: completeInside) {
+        case .inactive(let reason): return reason
+        case .ready: return .ready(appName: appName, domain: domain)
         }
-
-        let restOfLine = after.prefix { !$0.isNewline }
-        if !completeInside && !restOfLine.allSatisfy({ $0 == " " || $0 == "\t" }) { return .midLineBlocked }
-        let prefix = FieldContext.visiblePrefix(rawPrefix)
-        guard prefix.contains(where: { !$0.isWhitespace }) else { return .emptyField }
-        let suffix = FieldContext.visiblePrefix(String(restOfLine.prefix(200)))
-        if isInsideWord(prefix: prefix, suffix: suffix) { return .insideWord }
-
-        let prevLen = lastCharacterUTF16Length(in: rawPrefix, caret: caret)
-        let isRTL = ChatCompletion.isRightToLeftNearCaret(rawPrefix)
-        let hasBounds = caretRect(el, caret: caret, prevChar: rawPrefix.utf16.last, prevLen: prevLen,
-                                  isRTL: isRTL, nextChar: after.utf16.first, hasNext: trailingLength > 0) != nil
-            || markerCaretRect(el) != nil
-        return hasBounds ? .ready(appName: appName, domain: domain) : .noCaretBounds
     }
 
     enum WindowEvent {

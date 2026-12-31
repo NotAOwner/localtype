@@ -59,15 +59,25 @@ Run these commands from the project directory.
 - `swift test --parallel --num-workers 4` runs four test processes at a time.
 - `scripts/test.sh` tests debug and release builds. It checks the app signature, update archive, settings, emoji, typing speed, and simulated history sync.
 - `scripts/test.sh --full` also checks GitHub for updates and imports a temporary copy of the model.
-  It tests screen reading and Accessibility with a temporary editor and a sample chat window.
+  It tests screen reading and Accessibility with temporary editors and a sample chat window.
+  It checks that LocalType reads a normal window and withholds the text when it detects a sample password.
 - `scripts/test.sh --full --coverage` uses the debug app for the app checks. It combines unit and app coverage in `.build/coverage/index.html`.
 
 The script uses a temporary app and a separate writer profile. It leaves the installed app, saved writing, and clipboard unchanged.
 It uses the first installed `.litertlm` model it finds. To select a model, run `scripts/test.sh --full /path/to/model.litertlm`.
 
-The model tests check English and Spanish suggestions, partial words, text after the cursor, alternative words, synonyms, and cancellation.
-The practice test sends Tab and Option-Tab to the keyboard handler. It checks the inserted text, cursor position, and statistics.
-They require a compatible model and English and Spanish spelling dictionaries. Results can vary with the model.
+The model tests check partial words, text after the cursor, alternative words, synonyms, and cancellation.
+The chat tests cover English, Spanish, French, German, Italian, Portuguese, Arabic, and Hebrew.
+They check when the app must withhold a suggestion. They also check eight changes to the suggestion length.
+These tests require a compatible model and English and Spanish spelling dictionaries. Results can vary with the model.
+
+The practice test sends Tab and Option-Tab to the keyboard handler in the Setup editor.
+It checks the text and cursor after insertion, spelling correction, emoji replacement, and undo in short and long documents.
+It also checks that practice leaves the counters unchanged.
+
+To run a group of chat tests, set `LT_CASES` to part of a case name.
+For example, `LT_CASES=he- LocalType.app/Contents/MacOS/LocalType --selftest-diverse` runs the Hebrew cases with your configured model.
+The full test script clears the filter and uses its separate profile.
 
 The full run requires Screen Recording and Accessibility access. The script reports skipped checks. A skipped check makes the full run fail.
 The update check reads release information only. The archive test verifies a local build without installing it.
@@ -89,6 +99,16 @@ When you type again, LocalType cancels the old request.
 LocalType checks the field and the text again before it accepts a suggestion. It sends the accepted text as simulated keystrokes.
 Each press of Tab keeps a space before a word that already follows the cursor.
 LocalType counts one accepted suggestion even if you press Tab several times to insert it.
+Undo removes the words you accepted from the same suggestion. It checks the field and the cursor again before deleting text.
+
+When macOS enables Secure Input, LocalType stops reading fields and hides visible suggestions and synonym lists.
+LocalType checks for common credential formats, such as a labeled password or an API key, before it uses text for suggestions.
+It skips these sentences when it records writing or searches saved writing for examples. The filter does not delete older records.
+The filter can miss secrets. Exclude apps and websites where you handle sensitive text.
+
+If LocalType cannot read the daily statistics file, it keeps the file and holds new counts in memory.
+Use **Retry** on the Statistics page after you restore file access. LocalType also tries again after an insertion and before it quits.
+If the file remains unavailable when you quit, you can lose the unsaved counts.
 
 The app marks the cursor with ‸ in the model prompt. It includes the app, website, and likely dictionary matches for partial words.
 It checks the result for repeated text, language changes, placeholders, invented figures, and replies addressed to the writer.

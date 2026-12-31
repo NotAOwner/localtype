@@ -84,6 +84,22 @@ final class StorageTests: IsolatedSettingsTestCase {
         }
     }
 
+    func testReimportChecksInvalidFilesEvenWhenTheyAlreadyOccupyTheDestination() throws {
+        let alias = directory.appendingPathComponent("alias.litertlm")
+        let link = directory.appendingPathComponent("link.litertlm")
+        let bad = Data("damaged model".utf8)
+        try bad.write(to: model)
+        try FileManager.default.linkItem(at: model, to: alias)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: model)
+        for source in [model, alias, link] {
+            XCTAssertEqual(ModelStore.install(source, at: model, validate: checkFixture), "Invalid fixture")
+            XCTAssertEqual(try Data(contentsOf: source), bad)
+        }
+        let store = ModelStore(directory: directory)
+        XCTAssertTrue(store.importFile(model)?.contains("LiteRT-LM") == true)
+        XCTAssertEqual(try Data(contentsOf: model), bad)
+    }
+
     func testBadReplacementLeavesInstalledModelIntact() throws {
         let source = directory.appendingPathComponent("incoming")
         try fixture(1).write(to: model)
@@ -410,6 +426,134 @@ final class StorageTests: IsolatedSettingsTestCase {
         XCTAssertEqual(History(directory: directory) { self.key }.count, 0)
     }
 
+    func testFullHistoryWordCompletionsKeepRankingAndForgetDeletedWords() throws {
+        let history = History(directory: directory) { self.key }
+        let now = Date()
+        let letters = Array("abcdefghijklmnopqrstuvwxyz")
+        let samples = (0..<2000).map { i in
+            let n = i / 2
+            let suffix = String([letters[n / 676], letters[n / 26 % 26], letters[n % 26]])
+            return History.Entry(text: "I tested Nova\(suffix) and \(suffix)works for item \(i).",
+                                 date: now.addingTimeInterval(Double(i - 2000)), app: i.isMultiple(of: 2) ? "A" : "B")
+        }
+        XCTAssertEqual(history.merge([.init(entries: samples, deleted: [:])]), 2000)
+        let queries = ["No", "nov", "NOVA", "Novaa", "novaab", "Novaabc", "aa", "zz", "item", "tes"]
+        let answers = [
+            ["Novaaaa", "Novaaab", "Novaaac"], ["novaaaa", "novaaab", "novaaac"],
+            ["NOVAaaa", "NOVAaab", "NOVAaac"], ["Novaaaa", "Novaaab", "Novaaac"],
+            ["novaaba", "novaabb", "novaabc"], [], ["aaaworks", "aabworks", "aacworks"], [], [], ["tested"],
+        ]
+        XCTAssertEqual(queries.map { history.completions(of: $0) }, answers)
+        let start = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<20 {
+            XCTAssertEqual(queries.map { history.completions(of: $0) }, answers)
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        print("Full history word completion (mean of 200): \(elapsed * 5) ms")
+        XCTAssertEqual(history.completions(of: "Nova", limit: 1), ["Novaaaa"])
+        XCTAssertEqual(history.completions(of: "Nova", limit: 0), [])
+        XCTAssertEqual(history.completions(of: "N"), [])
+        history.delete(app: "B")
+        XCTAssertEqual(history.completions(of: "Nova"), [])
+        history.add("I tested Novabbb with a new collaborator today.", app: "C")
+        XCTAssertEqual(history.completions(of: "Nova"), ["Novabbb"])
+    }
+
+    func testHistoryAtCapacityRemovesOldWordsAndPhrasesAfterEachSave() {
+        let history = History(directory: directory) { self.key }
+        let now = Date()
+        let samples = (0..<2000).map { i in
+            let topic = i < 2 ? "Ravenwood" : "Elmwood"
+            return History.Entry(text: "I reviewed the \(topic) project checklist for task \(i).",
+                                 date: now.addingTimeInterval(Double(i - 2000)), app: "A")
+        }
+        XCTAssertEqual(history.merge([.init(entries: samples, deleted: [:])]), 2000)
+        func checkHistory(_ added: Int) {
+            XCTAssertEqual(history.count, 2000)
+            XCTAssertEqual(history.knowsWord("Ravenwood"), added == 0)
+            XCTAssertEqual(history.completions(of: "Ra"), added == 0 ? ["Ravenwood"] : [])
+            XCTAssertEqual(history.relevant(to: "Ravenwood", limit: 3), samples.prefix(2).dropFirst(added).reversed().map(\.text))
+            XCTAssertEqual(history.completions(of: "Ba"), added >= 2 ? ["Bayview"] : [])
+            XCTAssertEqual(history.relevant(to: "Bayview", limit: 3), history.entries.suffix(min(3, added)).reversed().map(\.text))
+        }
+        checkHistory(0)
+        var saveTime = 0.0, searchTime = 0.0
+        let passes = 6
+        for i in 1...passes {
+            let start = ProcessInfo.processInfo.systemUptime
+            history.add("I reviewed the Bayview project checklist for task \(i).", app: "B")
+            let saved = ProcessInfo.processInfo.systemUptime
+            checkHistory(i)
+            saveTime += saved - start
+            searchTime += ProcessInfo.processInfo.systemUptime - saved
+        }
+        print("Full history update (mean of \(passes)): save \(saveTime * 1000 / Double(passes)) ms, next queries \(searchTime * 1000 / Double(passes)) ms")
+    }
+
+    func testIncrementalHistoryMatchesReloadAfterEvictionDeletionAndMerge() {
+        let history = History(directory: directory) { self.key }
+        let topics = ["NorthStar", "NORTHSTAR", "Café", "Cafetería", "élève", "co-worker", "d’accord", "صباح", "נפגש"]
+        func sample(_ i: Int) -> String {
+            if i == 1 { return "Password: synthetic sample only." } // Legacy entry omitted from search.
+            let topic = topics[i % topics.count]
+            return "Revisar \(topic) and \(topic) with our team, item \(i)."
+        }
+        let now = Date()
+        let originals = (0..<2000).map { i in
+            History.Entry(text: sample(i), date: now.addingTimeInterval(Double(i - 2000)), app: "Mail")
+        }
+        XCTAssertEqual(history.merge([.init(entries: originals, deleted: [:])]), 2000)
+        func compareToDisk() {
+            let reloaded = History(directory: directory) { self.key }
+            for topic in topics + ["synthetic", "our team", "Revisar NorthStar"] {
+                let prefix = String(topic.prefix(2))
+                XCTAssertEqual(history.knowsWord(topic), reloaded.knowsWord(topic), topic)
+                XCTAssertEqual(history.completions(of: prefix), reloaded.completions(of: prefix), prefix)
+                XCTAssertEqual(history.relevant(to: topic, app: "Mail", limit: 5),
+                               reloaded.relevant(to: topic, app: "Mail", limit: 5), topic)
+            }
+        }
+        XCTAssertTrue(history.knowsWord("Café"))
+        for i in 2000..<2020 {
+            history.add(sample(i), app: "Chat", domain: "team.test")
+            if [2000, 2001, 2019].contains(i) { compareToDisk() }
+        }
+        XCTAssertTrue(history.delete(domain: "team.test"))
+        history.add(sample(2020), app: "Mail")
+        compareToDisk()
+        let synced = History.Entry(text: sample(2021), date: Date(), app: "Mail")
+        XCTAssertEqual(history.merge([.init(entries: [synced], deleted: [:])]), 1)
+        compareToDisk()
+    }
+
+    func testWordCompletionRankIncludesFrequencyLengthAndTypedCase() {
+        let history = History(directory: directory) { self.key }
+        history.add("Café Cafeteria Castle Casting Camp, first meeting.", app: "A")
+        history.add("A café cafeteria castle casting camp comes next.", app: "A")
+        history.add("The Cafeteria owner works with us.", app: "B")
+        XCTAssertEqual(history.completions(of: "CA", limit: 5), ["CAfeteria", "CAfé", "CAmp", "CAstle", "CAsting"])
+        XCTAssertEqual(history.completions(of: "caF"), ["caFeteria", "caFé"])
+        XCTAssertEqual(history.completions(of: "café"), [])
+    }
+
+    func testEqualDateHistoryMergesAgreeRegardlessOfArrivalOrder() throws {
+        let now = Date()
+        let entries = [
+            History.Entry(text: "Write down the review.", date: now, app: "Z", domain: "z.example"),
+            History.Entry(text: "An earlier item by name.", date: now, app: "B"),
+            History.Entry(text: "Write down the review.", date: now, app: "A", domain: "a.example"),
+            History.Entry(text: "Write down the review.", date: now, app: "Z", domain: "a.example"),
+        ]
+        let a = History(directory: directory.appendingPathComponent("a")) { self.key }
+        let b = History(directory: directory.appendingPathComponent("b")) { self.key }
+        XCTAssertEqual(a.merge([.init(entries: entries, deleted: [:])]), 2)
+        XCTAssertEqual(b.merge([.init(entries: entries.reversed(), deleted: [:])]), 2)
+        XCTAssertEqual(a.entries, b.entries)
+        XCTAssertEqual(a.entries.map(\.text), [entries[1].text, entries[0].text])
+        XCTAssertEqual(a.merge([b.store]), 0)
+        XCTAssertEqual(a.entries, b.entries)
+    }
+
     func testPersonalizationPrefersSameAppBigramsAndLearnsRecurringVocabulary() {
         let history = History(directory: directory.appendingPathComponent(UUID().uuidString)) { self.key }
         history.add("Please review the deployment checklist before noon.", app: "com.apple.mail")
@@ -432,6 +576,24 @@ final class StorageTests: IsolatedSettingsTestCase {
         XCTAssertEqual(slackMatches.first, "Let me know if you want to pair on LocalType today.")
     }
 
+    func testCredentialsStayOutOfNewWritingAndOldPersonalizationExamples() {
+        let history = History(directory: directory) { self.key }
+        let labels = ["WiFi password: exampleword only.", "The verification code is 123456.",
+                      "API_KEY=exampleword for the sample.", "Mi contraseña: sólo para las pruebas."]
+        for text in labels { history.add(text, app: "fixture") }
+        XCTAssertEqual(history.entries, [])
+        // A previous app version or another device might already have saved these sentences.
+        let old = labels.map { History.Entry(text: $0, date: Date(), app: "older") }
+        XCTAssertEqual(history.merge([.init(entries: old, deleted: [:])]), labels.count)
+        XCTAssertFalse(history.knowsWord("exampleword"))
+        XCTAssertTrue(history.completions(of: "exampl").isEmpty)
+        XCTAssertEqual(history.relevant(to: "verification code", app: "older", limit: 3), [])
+        XCTAssertEqual(history.count, labels.count)
+        let safe = "Please reset your password before Friday."
+        history.add(safe, app: "fixture")
+        XCTAssertEqual(history.relevant(to: "reset your password", app: "fixture", limit: 3), [safe])
+    }
+
     func testDeletionTombstonesPersistBeyondNinetyDays() {
         let history = History(directory: directory.appendingPathComponent(UUID().uuidString)) { self.key }
         let text = "Deleted sentence from a year ago."
@@ -444,6 +606,38 @@ final class StorageTests: IsolatedSettingsTestCase {
         XCTAssertEqual(history.merge([.init(entries: [olderEntry], deleted: [:])]), 0)
         XCTAssertTrue(history.entries.isEmpty)
         XCTAssertNotNil(history.deleted[History.fingerprint(text)])
+    }
+
+    func testSyncedDeletionCoversEquivalentUnicodeFromDifferentEditors() throws {
+        let composed = "El café de mañana abre a las siete."
+        let decomposed = composed.decomposedStringWithCanonicalMapping
+        let history = History(directory: directory) { self.key }
+        history.add(composed, app: "A")
+        let first = try XCTUnwrap(history.entries.first)
+        let offline = History.Entry(text: decomposed, date: first.date, app: "B")
+        XCTAssertTrue(history.delete(first))
+        let reopened = History(directory: directory) { self.key }
+        XCTAssertEqual(reopened.merge([.init(entries: [offline], deleted: [:])]), 0)
+        XCTAssertTrue(reopened.entries.isEmpty)
+        let deletion = try XCTUnwrap(reopened.deleted[History.fingerprint(composed)])
+        // An older version on another Mac matches the original bytes only.
+        XCTAssertEqual(reopened.deleted[History.fingerprint(decomposed)], deletion)
+        let rewritten = History.Entry(text: decomposed, date: deletion.addingTimeInterval(1), app: "C")
+        XCTAssertEqual(reopened.merge([.init(entries: [rewritten, offline], deleted: [:])]), 1)
+        XCTAssertEqual(reopened.entries, [rewritten])
+    }
+
+    func testLegacyDeletionUsesTheNewestTimeAcrossBothAccentEncodings() {
+        let sentence = "Réunion prévue vendredi après-midi."
+        let now = Date()
+        let older = History.Entry(text: sentence, date: now.addingTimeInterval(-5), app: "A")
+        let deleted = [History.fingerprint(sentence): now.addingTimeInterval(-10),
+                       History.fingerprint(sentence.decomposedStringWithCanonicalMapping): now]
+        let history = History(directory: directory) { self.key }
+        XCTAssertEqual(history.merge([.init(entries: [older], deleted: deleted)]), 0)
+        XCTAssertTrue(history.entries.isEmpty)
+        XCTAssertEqual(history.merge([.init(entries: [older], deleted: [:])]), 0)
+        XCTAssertTrue(history.entries.isEmpty)
     }
 
     func testHistorySeparatesPersonalizationByWebsiteDomainAndRecordingRules() {
@@ -749,6 +943,66 @@ final class StorageTests: IsolatedSettingsTestCase {
         )
     }
 
+    func testWebsiteOverridesNeverFollowAnEditorToADifferentTabWithTheSameTitle() {
+        defer { AX.invalidateDomainCache() }
+        let el = AXUIElementCreateApplication(getpid())
+        let origin = AX.WebContext.web(domain: "allowed.example")
+        let other = AX.WebContext.web(domain: "another.example")
+        let setups: [() -> Void] = [
+            { Settings.domainRules = ["allowed.example": true] },
+            { Settings.domainScreenRules = ["allowed.example": true] },
+            { Settings.domainRecordRules = ["allowed.example": true] },
+            { Settings.domainInstructions = ["allowed.example": "Only for this website"] },
+            { Settings.domainLengths = ["allowed.example": 6] },
+        ]
+        for configure in setups {
+            Settings.domainRules = [:]
+            Settings.domainScreenRules = [:]
+            Settings.domainRecordRules = [:]
+            Settings.domainInstructions = [:]
+            Settings.domainLengths = [:]
+            AX.invalidateDomainCache()
+            XCTAssertEqual(AX.resolveWebInfo(of: el, title: "Editor") { origin }, origin)
+            configure()
+            XCTAssertEqual(AX.resolveWebInfo(of: el, title: "Editor") { other }, other)
+        }
+    }
+
+    func testAnUnreadableWindowTitleOrFailedLookupDiscardsTheOldDomain() {
+        defer { AX.invalidateDomainCache() }
+        let el = AXUIElementCreateApplication(getpid())
+        for missing: String? in [nil, "", "   "] {
+            AX.invalidateDomainCache()
+            let first = AX.WebContext.web(domain: "initial.example")
+            XCTAssertEqual(AX.resolveWebInfo(of: el, title: missing) { first }, first)
+            XCTAssertEqual(AX.resolveWebInfo(of: el, title: missing) { .unknown }, .unknown)
+            XCTAssertEqual(AX.resolveWebInfo(of: el, title: "Inbox") { first }, first)
+            XCTAssertEqual(AX.resolveWebInfo(of: el, title: "Other") { .unknown }, .unknown)
+            XCTAssertEqual(AX.resolveWebInfo(of: el, title: "Inbox") { .native }, .native)
+        }
+    }
+
+    func testAnExpiredLookupNeverStartsAReadAndRejectsLateWebResults() {
+        for invalid in [0, -0.5, 0.0009, Double.infinity, Double.nan] {
+            XCTAssertNil(AX.webLookupTimeout(remaining: invalid))
+        }
+        XCTAssertEqual(AX.webLookupTimeout(remaining: 0.003), 0.003)
+        XCTAssertEqual(AX.webLookupTimeout(remaining: 1), 0.25)
+        var clock: TimeInterval = 10
+        let url = URL(string: "https://example.com/")
+        XCTAssertEqual(AX.classifyWebAncestry(deadline: 0, now: { clock }) {
+            XCTFail("No time left to read an element")
+            return ("AXWebArea", url, false)
+        }, .unknown)
+        XCTAssertEqual(AX.classifyWebAncestry(deadline: 0.125, now: { clock }) {
+            clock += 0.125
+            return ("AXWebArea", url, false)
+        }, .unknown)
+        for address in ["https://./", "https://..invalid/", "https://domain..example/"] {
+            XCTAssertEqual(AX.classifyWebAncestry { ("AXWebArea", URL(string: address), false) }, .unknown)
+        }
+    }
+
     func testDomainCacheBypassedWhenWebsiteExclusionsExistAndWebAncestryDeadlineFailsClosed() {
         let savedDomain = Settings.domainRules
         let savedScreen = Settings.domainScreenRules
@@ -769,7 +1023,7 @@ final class StorageTests: IsolatedSettingsTestCase {
         var calls = 0
 
         // Without website exclusions, repeated lookups within 1.5 s reuse domainCache.
-        XCTAssertFalse(AX.hasAnyWebsiteExclusion)
+        XCTAssertFalse(AX.hasWebsiteOverrides)
         let cached1 = AX.resolveWebInfo(of: el, title: "Browser", now: t0) {
             calls += 1
             return .web(domain: "docs.example")
@@ -791,7 +1045,7 @@ final class StorageTests: IsolatedSettingsTestCase {
         ]
         for setup in exclusionSetups {
             setup()
-            XCTAssertTrue(AX.hasAnyWebsiteExclusion)
+            XCTAssertTrue(AX.hasWebsiteOverrides)
             let before = calls
             let fresh = AX.resolveWebInfo(of: el, title: "Browser", now: t0.addingTimeInterval(0.6)) {
                 calls += 1

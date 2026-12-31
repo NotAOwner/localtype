@@ -399,6 +399,37 @@ final class ControllerTests: IsolatedSettingsTestCase {
     }
 
     @MainActor
+    func testChoiceNavigationPassesThroughAfterAFieldOrSelectionChange() async throws {
+        enableChoiceShortcuts()
+        for code: CGKeyCode in [125, 126, 53] {
+            let editor = Editor("We should")
+            let ctrl = controller(editor)
+            ctrl.trigger()
+            try XCTUnwrap(editor.replies.first)(" call")
+            await drainMainQueue()
+            XCTAssertTrue(try consumes(0, in: ctrl, flags: .maskControl))
+            await drainMainQueue()
+            try XCTUnwrap(editor.lists.first)(["call", "review the notes", "check again"])
+            await drainMainQueue()
+            editor.field = Editor("Another draft").field
+            XCTAssertFalse(try consumes(code, in: ctrl))
+            XCTAssertNil(ctrl.suggestion)
+            XCTAssertFalse(try consumes(18, in: ctrl))
+
+            editor.selection = AX.Selection(element: editor.field.element, domain: "editor.test", location: 0,
+                                            selected: "Another", rect: editor.field.caretRect, before: "", after: " draft")
+            XCTAssertTrue(try consumes(1, in: ctrl, flags: .maskControl))
+            await drainMainQueue()
+            try XCTUnwrap(editor.lists.last)(["another", "different", "other"])
+            await drainMainQueue()
+            editor.selection = nil
+            XCTAssertFalse(try consumes(code, in: ctrl))
+            XCTAssertFalse(try consumes(19, in: ctrl))
+            XCTAssertEqual(editor.inserted, "")
+        }
+    }
+
+    @MainActor
     func testChoicesPanelSupportsArrowNavigationAndReturnAcceptance() async throws {
         enableChoiceShortcuts()
         let editor = Editor("We should")
@@ -503,6 +534,239 @@ final class ControllerTests: IsolatedSettingsTestCase {
     }
 
     @MainActor
+    func testUndoShorterReplacementInLongDocumentChecksAllKnownText() throws {
+        let earlier = String(repeating: "📝ab", count: 420)
+        func field(_ ending: String) -> FieldContext {
+            // A new Accessibility snapshot fills the entire window from earlier in the document.
+            Editor(earlier + ending).field.inserting("")
+        }
+        for changed in [false, true] {
+            let editor = Editor("")
+            editor.field = field("Look :fire:")
+            let ctrl = controller(editor)
+            ctrl.trigger()
+            XCTAssertTrue(try consumes(48, in: ctrl))
+            XCTAssertEqual(editor.inserted, "🔥")
+            editor.field = field(changed ? "Book 🔥" : "Look 🔥")
+            XCTAssertEqual(editor.field.rawPrefix.utf16.count, FieldContext.windowSize)
+            editor.inserted = ""
+            editor.backspaces = 0
+            XCTAssertEqual(ctrl.undoLastAcceptance(), !changed)
+            XCTAssertEqual(editor.inserted, changed ? "" : ":fire:")
+            XCTAssertEqual(editor.backspaces, changed ? 0 : 1)
+        }
+    }
+
+    @MainActor
+    func testTemporaryPauseCancelsAnUnconfirmedEditAndOldUndo() async throws {
+        let editor = Editor("We should", isPractice: false)
+        let ctrl = controller(editor)
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.last)(" check this")
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(48, in: ctrl))
+        editor.field = editor.field.inserting(" check")
+        ctrl.pauseGlobally(for: 60)
+        ctrl.resumeGlobalPause()
+        ctrl.verifyPendingCommits()
+        XCTAssertFalse(ctrl.undoLastAcceptance())
+        XCTAssertEqual(Settings.accepted, 0)
+        XCTAssertEqual(editor.backspaces, 0)
+    }
+
+    @MainActor
+    func testUndoStopsAtTheMostRecentSuggestionEvenWhenTheEditorRefills() async throws {
+        let editor = Editor("We should")
+        let ctrl = controller(editor)
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.last)(" check this")
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(48, in: ctrl, flags: .maskAlternate))
+        editor.field = editor.field.inserting(" check this")
+        // The automatic refill starts a new suggestion with no intervening user keystroke.
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.last)(" again tomorrow")
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(48, in: ctrl))
+        editor.field = editor.field.inserting(" again")
+        XCTAssertTrue(try consumes(48, in: ctrl))
+        editor.field = editor.field.inserting(" tomorrow")
+        XCTAssertTrue(ctrl.undoLastAcceptance())
+        XCTAssertEqual(editor.backspaces, " again tomorrow".count)
+        XCTAssertFalse(ctrl.undoLastAcceptance())
+    }
+
+    @MainActor
+    func testImmediateUndoDiscardsUnconfirmedAcceptanceBeforeRetyping() async throws {
+        Settings.matchAppearance = false
+        let editor = Editor("We should", isPractice: false)
+        let ctrl = Controller(llm: editor, readContext: { editor.field }, isSecureInput: { false },
+                              commitDelayMs: 60_000, postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.last)(" check")
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(48, in: ctrl))
+        editor.field = editor.field.inserting(" check")
+        XCTAssertTrue(ctrl.undoLastAcceptance())
+        // The writer retypes the same word before the delayed verification runs.
+        editor.field = Editor("We should check", isPractice: false).field
+        ctrl.verifyPendingCommits()
+        XCTAssertEqual(Settings.accepted, 0)
+        XCTAssertEqual(Settings.wordsAccepted, 0)
+    }
+
+    @MainActor
+    func testInterruptedKeyEventsDiscardPendingRepliesUntilAFreshTrigger() async throws {
+        for interruption: CGEventType in [.tapDisabledByTimeout, .tapDisabledByUserInput] {
+            let editor = Editor("We should")
+            let ctrl = controller(editor)
+            ctrl.trigger()
+            let preview = try XCTUnwrap(editor.previews.first ?? nil)
+            preview(" check")
+            await drainMainQueue()
+            XCTAssertEqual(ctrl.suggestion, " check")
+            let event = try XCTUnwrap(CGEvent(source: nil))
+            XCTAssertNotNil(ctrl.handle(type: interruption, event: event))
+            XCTAssertNil(ctrl.suggestion)
+            try XCTUnwrap(editor.replies.first)(" check the report")
+            await drainMainQueue()
+            XCTAssertFalse(try consumes(48, in: ctrl))
+            XCTAssertTrue(editor.inserted.isEmpty)
+            ctrl.trigger()
+            try XCTUnwrap(editor.replies.last)(" review the plan")
+            await drainMainQueue()
+            XCTAssertEqual(ctrl.suggestion, " review the plan")
+        }
+    }
+
+    @MainActor
+    func testSecureInputStopsWindowReadsAndPassesGlobalShortcutThrough() async throws {
+        var secure = false
+        let editor = Editor("We should", isPractice: false)
+        let ctrl = Controller(llm: editor, readContext: { editor.field }, isSecureInput: { secure },
+                              sameWindow: { _, _ in XCTFail("Read a window during Secure Input"); return true },
+                              postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+        Settings.keyToggleGlobal = Shortcut(code: 8, flags: [.control, .option], label: "C")
+        for event: AX.WindowEvent in [.focusedElementChanged(editor.field.element), .windowMoved(editor.field.element)] {
+            secure = false
+            ctrl.trigger()
+            try XCTUnwrap(editor.replies.last)(" check this")
+            await drainMainQueue()
+            XCTAssertNotNil(ctrl.suggestion)
+            secure = true
+            ctrl.handleWindowEvent(event)
+            XCTAssertNil(ctrl.suggestion)
+            XCTAssertFalse(try consumes(8, in: ctrl, flags: [.maskControl, .maskAlternate]))
+            await drainMainQueue()
+            XCTAssertTrue(Settings.enabled)
+        }
+    }
+
+    @MainActor
+    func testSecureInputHidesSuggestionsAndSynonymsWithoutFurtherKeyEvents() async throws {
+        enableChoiceShortcuts()
+        let editor = Editor("We should")
+        var secure = false
+        var reads = 0
+        var secureChecks = 0
+        let ctrl = Controller(llm: editor, readContext: { reads += 1; return editor.field },
+                              readSelection: { reads += 1; return editor.selection },
+                              isSecureInput: { secureChecks += 1; return secure }, postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+        ctrl.trigger()
+        try XCTUnwrap(editor.replies.first)(" check this")
+        await drainMainQueue()
+        XCTAssertNotNil(ctrl.suggestion)
+        let before = reads
+        secure = true
+        for _ in 0..<100 where ctrl.suggestion != nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertNil(ctrl.suggestion)
+        XCTAssertEqual(reads, before)
+
+        secure = false
+        editor.selection = AX.Selection(element: editor.field.element, domain: "editor.test", location: 3,
+                                        selected: "should", rect: editor.field.caretRect, before: "We ", after: "")
+        XCTAssertTrue(try consumes(1, in: ctrl, flags: .maskControl))
+        await drainMainQueue()
+        try XCTUnwrap(editor.lists.last)(["could", "must"])
+        await drainMainQueue()
+        XCTAssertTrue(try consumes(125, in: ctrl))
+        let selectionReads = reads, initialChecks = secureChecks
+        secure = true
+        for _ in 0..<100 where secureChecks == initialChecks { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertGreaterThan(secureChecks, initialChecks)
+        XCTAssertEqual(reads, selectionReads)
+        let afterDismissal = secureChecks
+        secure = false
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertEqual(secureChecks, afterDismissal, "The monitor must stop when no suggestion or list is visible")
+        XCTAssertFalse(try consumes(36, in: ctrl))
+        XCTAssertTrue(editor.inserted.isEmpty)
+    }
+
+    @MainActor
+    func testSecureInputDuringAVisiblePreviewImmediatelyDropsItAndItsReply() async throws {
+        var secure = false
+        var reads = 0
+        let editor = Editor("We should")
+        let ctrl = Controller(llm: editor, readContext: { reads += 1; return editor.field },
+                              isSecureInput: { secure }, postEvent: editor.receive)
+        defer { ctrl.dismiss() }
+        ctrl.trigger()
+        let preview = try XCTUnwrap(editor.previews.first ?? nil)
+        preview(" check")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " check")
+        let before = reads
+        secure = true
+        XCTAssertFalse(try consumes(48, in: ctrl))
+        XCTAssertNil(ctrl.suggestion)
+        XCTAssertEqual(reads, before)
+        secure = false
+        try XCTUnwrap(editor.replies.last)(" check this")
+        await drainMainQueue()
+        XCTAssertNil(ctrl.suggestion)
+        XCTAssertFalse(try consumes(48, in: ctrl))
+        XCTAssertTrue(editor.inserted.isEmpty)
+    }
+
+    @MainActor
+    func testPreviewCannotPersistOrReappearAfterFieldChanges() async throws {
+        let editor = Editor("We should")
+        let ctrl = controller(editor)
+        ctrl.trigger()
+        let preview = try XCTUnwrap(editor.previews.first ?? nil)
+        preview(" check")
+        await drainMainQueue()
+        XCTAssertEqual(ctrl.suggestion, " check")
+        let original = editor.field
+        editor.field = Editor("A new draft").field
+        preview(" check this")
+        await drainMainQueue()
+        XCTAssertNil(ctrl.suggestion)
+        editor.field = original
+        try XCTUnwrap(editor.replies.last)(" check this again")
+        await drainMainQueue()
+        XCTAssertNil(ctrl.suggestion)
+    }
+
+    @MainActor
+    func testInvisibleEditorMarkersInsideAReplacementCannotDeleteUnrelatedText() throws {
+        for raw in ["Look :fi\u{200B}re:", "I will rec\u{200B}ieve ", "Look :\u{200B}-)"] {
+            let editor = Editor("")
+            editor.field = editor.field.inserting(raw)
+            let ctrl = controller(editor)
+            ctrl.trigger()
+            XCTAssertNil(ctrl.suggestion, raw)
+            XCTAssertFalse(try consumes(48, in: ctrl))
+            XCTAssertEqual(editor.backspaces, 0)
+            XCTAssertTrue(editor.inserted.isEmpty)
+        }
+    }
+
+    @MainActor
     func testCriticalThermalStateSkipsAutomaticTriggersButAllowsForced() {
         let editor = Editor("We should")
         let ctrl = Controller(llm: editor, readContext: { editor.field }, readSelection: { nil },
@@ -518,6 +782,67 @@ final class ControllerTests: IsolatedSettingsTestCase {
         XCTAssertTrue(editor.replies.isEmpty)
         ctrl.trigger(force: true)
         XCTAssertEqual(editor.replies.count, 1)
+    }
+
+    @MainActor
+    func testOrdinaryTextFieldsWithCredentialsDoNotRequestSuggestionsOrSynonyms() async throws {
+        enableChoiceShortcuts()
+        for (prefix, suffix) in [("My password: ", ""), ("Here is the API key = ", ""), ("OTP:", " 123456"),
+                                 ("Mi contraseña: ", ""), ("A note. ", "Access token: demo-value")] {
+            let editor = Editor(prefix, suffix: suffix)
+            let ctrl = controller(editor)
+            ctrl.trigger(force: true)
+            XCTAssertTrue(editor.replies.isEmpty, prefix)
+            XCTAssertNil(ctrl.suggestion)
+            editor.selection = AX.Selection(element: editor.field.element, domain: nil, location: prefix.utf16.count,
+                                            selected: "exampleword", rect: editor.field.caretRect, before: prefix, after: suffix)
+            _ = try consumes(1, in: ctrl, flags: .maskControl)
+            await drainMainQueue()
+            XCTAssertTrue(editor.lists.isEmpty, prefix + " | " + suffix)
+        }
+    }
+
+    @MainActor
+    func testWordOnlySkipsModelWorkAtBoundariesButKeepsFixesAndEmoji() async throws {
+        Settings.maxTokens = 12
+        Settings.domainLengths = ["example.test": 0]
+        for prefix in ["We can ", "Well done!", "Number 4", "One more\n", "😊", "Report: "] {
+            let editor = Editor(prefix, domain: "mail.example.test")
+            let ctrl = controller(editor)
+            ctrl.trigger()
+            XCTAssertTrue(editor.replies.isEmpty, prefix)
+            XCTAssertNil(ctrl.suggestion, prefix)
+        }
+        let emoji = Editor("Hi :fire:", domain: "example.test")
+        let emojiCtrl = controller(emoji)
+        emojiCtrl.trigger()
+        XCTAssertEqual(emojiCtrl.suggestion, "🔥")
+        XCTAssertTrue(emoji.replies.isEmpty)
+        let typo = Editor("I will recieve ", domain: "example.test")
+        let typoCtrl = controller(typo)
+        typoCtrl.trigger()
+        XCTAssertEqual(typoCtrl.suggestion, "receive")
+        XCTAssertTrue(typo.replies.isEmpty)
+        let contraction = Editor("I don’", domain: "example.test")
+        let wordCtrl = controller(contraction)
+        wordCtrl.trigger()
+        try XCTUnwrap(contraction.replies.first)("t agree.")
+        await drainMainQueue()
+        XCTAssertEqual(wordCtrl.suggestion, "t")
+    }
+
+    @MainActor
+    func testEscapeInAnotherFieldDoesNotIgnoreATypoOrConsumeTheKey() throws {
+        let editor = Editor("I will recieve ")
+        let ctrl = controller(editor)
+        ctrl.trigger()
+        XCTAssertEqual(ctrl.suggestion, "receive")
+        editor.field = Editor("Other field").field
+        XCTAssertFalse(try consumes(53, in: ctrl))
+        XCTAssertNil(ctrl.suggestion)
+        editor.field = Editor("I will recieve ").field
+        ctrl.trigger(force: true)
+        XCTAssertEqual(ctrl.suggestion, "receive")
     }
 
     @MainActor
